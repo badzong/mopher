@@ -20,7 +20,7 @@ static dbt_t counter_penpal;
 
 
 static int
-counter_lookup(milter_stage_t stage, char *name, var_t *mailspec)
+counter_lookup(proxy_stage_t stage, char *name, var_t *mailspec)
 {
 	dbt_t *dbt;
 	VAR_INT_T *recipients;
@@ -358,23 +358,16 @@ error:
 
 
 static int
-counter_update(milter_stage_t stage, acl_action_type_t action, var_t *mailspec)
+counter_update(proxy_stage_t stage, acl_action_type_t action, var_t *mailspec)
 {
 	int count;
 
+	(void)action;
+
 	/*
-	 * Action needs to be ACCEPT in any stage or CONTINUE or NONE at EOM
+	 * Only increment counters once the receiving MTA accepted delivery.
 	 */
-	switch(action)
-	{
-	case ACL_ACCEPT:
-	case ACL_CONTINUE:
-	case ACL_NONE:
-		break;
-	default:
-		return 0;
-	}
-	if (action != ACL_ACCEPT && stage != MS_EOM)
+	if (stage != MS_DELIVERED)
 	{
 		return 0;
 	}

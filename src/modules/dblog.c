@@ -44,7 +44,7 @@ dblog_dump_string(var_t *mailspec, char *key)
 }
 
 static int
-dblog_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
+dblog_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 {
 	var_t *record = NULL;
 	VAR_INT_T expire;

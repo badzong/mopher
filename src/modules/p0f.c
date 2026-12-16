@@ -77,8 +77,6 @@ static char *p0f_symbols[] = {
 static char *p0f_const_keys[] = { "P0F_OK", "P0F_NO_MATCH", "P0F_BAD_QUERY", NULL };
 static VAR_INT_T p0f_const_values[] = { P0F_STATUS_OK, P0F_STATUS_NOMATCH, P0F_STATUS_BADQUERY, 0 };
 
-static pthread_mutex_t	p0f_mutex = PTHREAD_MUTEX_INITIALIZER;
-
 static int
 p0f_write_all(int sock, const void *buf, size_t len)
 {
@@ -136,12 +134,11 @@ p0f_read_all(int sock, void *buf, size_t len)
 }
 
 static int
-p0f_query(milter_stage_t stage, char *name, var_t *attrs)
+p0f_query(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	struct p0f_api_query q;
 	struct p0f_api_response r;
 	int sock = -1;
-	int locked = 0;
 	var_sockaddr_t *addr;
 	struct sockaddr_in *sin;
 	struct sockaddr_in6 *sin6;
@@ -215,14 +212,6 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 
 	q.magic = P0F_QUERY_MAGIC;
 
-	// Do not query p0f parallel
-	if (pthread_mutex_lock(&p0f_mutex))
-	{
-		log_error("p0f_query: pthread_mutex_lock failed");
-		goto exit;
-	}
-	locked = 1;
-
 	sock = sock_connect_config("p0f_socket");
 	if (sock == -1)
 	{
@@ -244,8 +233,6 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 	
 	close(sock);
 	sock = -1;
-	pthread_mutex_unlock(&p0f_mutex);
-	locked = 0;
 
 	/* Guarantee NUL termination for all response strings */
 	r.os_name[P0F_STR_MAX] = '\0';
@@ -397,11 +384,6 @@ exit:
 	if (sock >= 0)
 	{
 		close(sock);
-	}
-
-	if (locked)
-	{
-		pthread_mutex_unlock(&p0f_mutex);
 	}
 
 	return rcode;

@@ -50,12 +50,12 @@ static char *dkim_sign_canon;
 static char *dkim_sign_headers;
 
 static int
-dkim_verify_cb(milter_stage_t stage, char *name, var_t *attrs)
+dkim_verify_cb(proxy_stage_t stage, char *name, var_t *attrs)
 {
-	char *headers = NULL;
-	char *body = NULL;
-	VAR_INT_T *headers_size = NULL;
-	VAR_INT_T *body_size = NULL;
+	const char *headers = NULL;
+	const char *body = NULL;
+	size_t headers_size = 0;
+	size_t body_size = 0;
 	auth_dkim_out_t out;
 	var_t *domains = NULL;
 	const char *dkimstr;
@@ -70,14 +70,16 @@ dkim_verify_cb(milter_stage_t stage, char *name, var_t *attrs)
 	(void)stage;
 	(void)name;
 
-	headers = vtable_get(attrs, "headers");
-	headers_size = vtable_get(attrs, "headers_size");
-	body = vtable_get(attrs, "body");
-	body_size = vtable_get(attrs, "body_size");
+	if (proxy_get_headers(attrs, &headers, &headers_size) != 0 ||
+	    proxy_get_body(attrs, &body, &body_size) != 0)
+	{
+		log_error("dkim: failed to read headers/body");
+		return -1;
+	}
 
 	if (auth_dkim_verify(auth_dns_default(),
-	    headers, headers_size ? (size_t)*headers_size : 0,
-	    body, body_size ? (size_t)*body_size : 0,
+	    headers, headers_size,
+	    body, body_size,
 	    &dkim_opts, &out) != 0)
 	{
 		log_error("dkim: auth_dkim_verify failed");
@@ -157,13 +159,13 @@ dkim_verify_cb(milter_stage_t stage, char *name, var_t *attrs)
 }
 
 static int
-dkim_sign_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
+dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 {
-	void *ctx;
-	char *headers = NULL;
-	char *body = NULL;
-	VAR_INT_T *headers_size = NULL;
-	VAR_INT_T *body_size = NULL;
+	msgbuf_t *mb;
+	const char *headers = NULL;
+	const char *body = NULL;
+	size_t headers_size = 0;
+	size_t body_size = 0;
 	auth_dkim_sign_cfg_t cfg;
 	char *sig_value = NULL;
 
@@ -179,14 +181,16 @@ dkim_sign_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		return 0;
 	}
 
-	ctx = vtable_get(mailspec, "milter_ctx");
-	if (ctx == NULL)
+	mb = proxy_get_msgbuf(mailspec);
+	if (mb == NULL)
 		return 0;
 
-	headers = vtable_get(mailspec, "headers");
-	headers_size = vtable_get(mailspec, "headers_size");
-	body = vtable_get(mailspec, "body");
-	body_size = vtable_get(mailspec, "body_size");
+	if (proxy_get_headers(mailspec, &headers, &headers_size) != 0 ||
+	    proxy_get_body(mailspec, &body, &body_size) != 0)
+	{
+		log_error("dkim: failed to read headers/body for signing");
+		return -1;
+	}
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.domain = dkim_sign_domain;
@@ -197,16 +201,16 @@ dkim_sign_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	cfg.sign_headers = dkim_sign_headers;
 
 	if (auth_dkim_sign(&cfg,
-	    headers, headers_size ? (size_t)*headers_size : 0,
-	    body, body_size ? (size_t)*body_size : 0,
+	    headers, headers_size,
+	    body, body_size,
 	    &sig_value) != 0)
 	{
 		log_error("dkim: auth_dkim_sign failed");
 		return -1;
 	}
 
-	if (smfi_insheader(ctx, 0, "DKIM-Signature", sig_value) != MI_SUCCESS) {
-		log_error("dkim: smfi_insheader failed");
+	if (msgbuf_insert_header(mb, 0, "DKIM-Signature", sig_value) != 0) {
+		log_error("dkim: msgbuf_insert_header failed");
 		free(sig_value);
 		return -1;
 	}

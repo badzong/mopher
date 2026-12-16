@@ -27,6 +27,13 @@ int test_in_argv(test_handler_t *handler, int optind, int argc, char *argv[]);
 void test_threads(int threads, test_handler_t *handler);
 void test_run(int optind, int argc, char **argv);
 
+void msgbuf_test(int n);
+void smtp_proto_test(int n);
+int  tls_test_init(void);
+void tls_test(int n);
+void tls_test_clear(void);
+void proxy_test(int n);
+
 #define STRINGIFY(x) #x
 #define TEST_ASSERT(c) test_assert(__FILE__, __LINE__, c, STRINGIFY(c))
 

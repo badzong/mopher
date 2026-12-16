@@ -44,7 +44,6 @@ parser_t cf_parser;
 /*
  * Extern configuration symbols
  */
-VAR_INT_T	 cf_random_milter_id;
 VAR_INT_T	 cf_hashtable_buckets = BUCKETS;
 VAR_INT_T	 cf_syslog_facility;
 char		*cf_workdir_path;
@@ -54,10 +53,33 @@ char		*cf_module_path;
 VAR_INT_T	 cf_greylist_deadline;
 VAR_INT_T	 cf_greylist_visa;
 char		*cf_acl_path;
-char		*cf_milter_socket;
-VAR_INT_T	 cf_milter_socket_timeout;
-VAR_INT_T	 cf_milter_socket_permissions;
-VAR_INT_T	 cf_milter_wait;
+char		*cf_listen_socket;
+char		*cf_smtps_socket;
+char		*cf_daemon_name;
+char		*cf_tls_cert;
+char		*cf_tls_key;
+char		*cf_tls_ca;
+char		*cf_tls_ciphers;
+char		*cf_tls_min_version;
+VAR_INT_T	 cf_tls_verify_client;
+char		*cf_backend_tls;
+char		*cf_backend_tls_ca;
+char		*cf_backend_tls_sni;
+VAR_INT_T	 cf_backend_tls_verify;
+VAR_INT_T	 cf_backend_xforward;
+VAR_INT_T	 cf_backend_proxy_protocol;
+VAR_INT_T	 cf_backend_timeout;
+VAR_INT_T	 cf_smtp_timeout;
+VAR_INT_T	 cf_max_connections;
+VAR_INT_T	 cf_max_connections_per_ip;
+VAR_INT_T	 cf_thread_stack_size;
+VAR_INT_T	 cf_message_memory_limit;
+VAR_INT_T	 cf_message_max_size;
+VAR_INT_T	 cf_header_max_size;
+char		*cf_spool_dir;
+VAR_INT_T	 cf_add_received_header;
+VAR_INT_T	 cf_rdns_lookup;
+VAR_INT_T	 cf_strict_crlf;
 VAR_INT_T	 cf_acl_log_level;
 VAR_INT_T	 cf_dbt_cleanup_interval;
 VAR_INT_T        cf_dbt_fatal_errors;
@@ -80,7 +102,6 @@ VAR_INT_T	 cf_watchdog_stage_timeout;
  * Symbol table
  */
 static cf_symbol_t cf_symbols[] = {
-	{ "random_milter_id", VT_INT, &cf_random_milter_id },
 	{ "hashtable_buckets", VT_INT, &cf_hashtable_buckets },
 	{ "syslog_facility", VT_INT, &cf_syslog_facility },
 	{ "workdir_path", VT_STRING, &cf_workdir_path },
@@ -91,10 +112,33 @@ static cf_symbol_t cf_symbols[] = {
 	{ "greylist_visa", VT_INT, &cf_greylist_visa },
 	{ "acl_path", VT_STRING, &cf_acl_path },
 	{ "acl_log_level", VT_INT, &cf_acl_log_level },
-	{ "milter_socket", VT_STRING, &cf_milter_socket },
-	{ "milter_socket_timeout", VT_INT, &cf_milter_socket_timeout },
-	{ "milter_socket_permissions", VT_INT, &cf_milter_socket_permissions },
-	{ "milter_wait", VT_INT, &cf_milter_wait },
+	{ "listen_socket", VT_STRING, &cf_listen_socket },
+	{ "smtps_socket", VT_STRING, &cf_smtps_socket },
+	{ "daemon_name", VT_STRING, &cf_daemon_name },
+	{ "tls_cert", VT_STRING, &cf_tls_cert },
+	{ "tls_key", VT_STRING, &cf_tls_key },
+	{ "tls_ca", VT_STRING, &cf_tls_ca },
+	{ "tls_ciphers", VT_STRING, &cf_tls_ciphers },
+	{ "tls_min_version", VT_STRING, &cf_tls_min_version },
+	{ "tls_verify_client", VT_INT, &cf_tls_verify_client },
+	{ "backend_tls", VT_STRING, &cf_backend_tls },
+	{ "backend_tls_ca", VT_STRING, &cf_backend_tls_ca },
+	{ "backend_tls_sni", VT_STRING, &cf_backend_tls_sni },
+	{ "backend_tls_verify", VT_INT, &cf_backend_tls_verify },
+	{ "backend_xforward", VT_INT, &cf_backend_xforward },
+	{ "backend_proxy_protocol", VT_INT, &cf_backend_proxy_protocol },
+	{ "backend_timeout", VT_INT, &cf_backend_timeout },
+	{ "smtp_timeout", VT_INT, &cf_smtp_timeout },
+	{ "max_connections", VT_INT, &cf_max_connections },
+	{ "max_connections_per_ip", VT_INT, &cf_max_connections_per_ip },
+	{ "thread_stack_size", VT_INT, &cf_thread_stack_size },
+	{ "message_memory_limit", VT_INT, &cf_message_memory_limit },
+	{ "message_max_size", VT_INT, &cf_message_max_size },
+	{ "header_max_size", VT_INT, &cf_header_max_size },
+	{ "spool_dir", VT_STRING, &cf_spool_dir },
+	{ "add_received_header", VT_INT, &cf_add_received_header },
+	{ "rdns_lookup", VT_INT, &cf_rdns_lookup },
+	{ "strict_crlf", VT_INT, &cf_strict_crlf },
 	{ "cleanup_interval", VT_INT, &cf_dbt_cleanup_interval },
 	{ "fatal_database_errors", VT_INT, &cf_dbt_fatal_errors },
 	{ "hostname", VT_STRING, &cf_hostname },

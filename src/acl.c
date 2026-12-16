@@ -310,7 +310,7 @@ acl_symbol_delete(acl_symbol_t *as)
 }
 
 static acl_symbol_t *
-acl_symbol_create(acl_symbol_type_t type, char *name, milter_stage_t stages,
+acl_symbol_create(acl_symbol_type_t type, char *name, proxy_stage_t stages,
     void *data, acl_symbol_flag_t flags)
 {
 	acl_symbol_t *as;
@@ -344,7 +344,7 @@ acl_symbol_insert(char *symbol, acl_symbol_t *as)
 
 
 void
-acl_symbol_register(char *name, milter_stage_t stages,
+acl_symbol_register(char *name, proxy_stage_t stages,
     acl_symbol_callback_t callback, acl_symbol_flag_t flags)
 {
 	acl_symbol_t *as;
@@ -809,7 +809,7 @@ acl_log_level(acl_log_t *al, exp_t *level)
 
 
 acl_action_type_t
-acl_log(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
+acl_log(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	int depth)
 {
 	acl_log_t *al = data;
@@ -882,7 +882,7 @@ error:
 
 
 acl_action_type_t
-acl_jump(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
+acl_jump(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	int depth)
 {
 	char *table = data;
@@ -901,7 +901,7 @@ acl_jump(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 
 
 acl_action_type_t
-acl_call(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
+acl_call(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	int depth)
 {
 	char *table = data;
@@ -912,7 +912,7 @@ acl_call(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 
 
 acl_action_type_t
-acl_set(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
+acl_set(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	int depth)
 {
 	exp_t *exp = data;
@@ -996,7 +996,7 @@ exit:
 }
 
 void
-acl_update(milter_stage_t stage, acl_action_type_t action, var_t *mailspec)
+acl_update(proxy_stage_t stage, acl_action_type_t action, var_t *mailspec)
 {
 	acl_update_t callback;
 	ll_entry_t *pos;
@@ -1161,9 +1161,9 @@ acl_set_reply(acl_reply_t *ar, acl_action_type_t type, var_t *mailspec)
 		}
 	}
 
-	if (milter_set_reply(mailspec, code, xcode, message))
+	if (proxy_set_reply(mailspec, code, xcode, message))
 	{
-		log_error("acl_set_reply: milter_set_reply failed");
+		log_error("acl_set_reply: proxy_set_reply failed");
 		goto error;
 	}
 
@@ -1199,7 +1199,7 @@ error:
 }
 
 acl_action_type_t
-acl(milter_stage_t stage, char *stagename, var_t *mailspec, int depth)
+acl(proxy_stage_t stage, char *stagename, var_t *mailspec, int depth)
 {
 	ll_t *rules;
 	ll_entry_t *pos;

@@ -6,7 +6,7 @@
 #define TARPIT_SYMBOL "tarpit_delayed"
 
 acl_action_type_t
-tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
+tarpit(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	int depth)
 {
 	exp_t *exp = data;
@@ -15,7 +15,9 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	VAR_INT_T *stored_delay;
 	var_t *v;
 
-	SMFICTX *ctx;
+	(void)stage;
+	(void)stagename;
+	(void)depth;
 
 	v = exp_eval(exp, mailspec);
 	if (v == NULL)
@@ -38,20 +40,12 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	}
 
 	remaining = delay = * ((VAR_INT_T *) v->v_data);
-
 	exp_free(v);
 
 	if (delay <= 0)
 	{
 		log_debug("tarpit: delay=%ld", delay);
 		return ACL_NONE;
-	}
-
-	ctx = vtable_get(mailspec, "milter_ctx");
-	if (ctx == NULL)
-	{
-		log_error("tarpit: milter_ctx not set");
-		return ACL_ERROR;
 	}
 
 	log_message(LOG_ERR, mailspec, "tarpit: delay=%ld", delay);
@@ -65,39 +59,23 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 
 		remaining -= (VAR_INT_T) nap_sec;
 
-		/*
-		 * Make sure we sleep at least nap_sec seconds
-		 */
-		while ((nap_sec = sleep(nap_sec)) && milter_running);
+		while ((nap_sec = sleep(nap_sec)) && proxy_running);
 
 		if (remaining <= 0)
-		{
 			break;
-		}
 
-		/*
-		 * Milter was stopped during tarpit
-		 */
-		if (!milter_running)
+		if (!proxy_running)
 		{
 			log_error("tarpit: mopher is shutting down");
 			return ACL_ERROR;
 		}
 
-		log_message(LOG_DEBUG, mailspec, "tarpit: remaining=%ld",
-			remaining);
+		log_message(LOG_DEBUG, mailspec, "tarpit: remaining=%ld", remaining);
 
-		/*
-		 * Happens if connection is dropped
-		 */
-		if (smfi_progress(ctx) != MI_SUCCESS)
+		/* Abort tarpit early if the client closed the connection */
+		if (!proxy_client_alive(mailspec))
 		{
-			log_message(LOG_ERR, mailspec,
-				"tarpit: connection aborted");
-
-			/*
-			 * Do not continue ACL evaluation
-			 */
+			log_message(LOG_ERR, mailspec, "tarpit: connection aborted");
 			return ACL_TEMPFAIL;
 		}
 	}
@@ -120,16 +98,13 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	return ACL_NONE;
 }
 
-
 static int
-tarpit_delay(milter_stage_t stage, char *name, var_t *mailspec)
+tarpit_delay(proxy_stage_t stage, char *name, var_t *mailspec)
 {
 	VAR_INT_T zero = 0;
 
-	/*
-	 * This function is only called, when tarpit_delay is not set (tarpit
-	 * was never called)
-	 */
+	(void)stage;
+	(void)name;
 
 	if (vtable_set_new(mailspec, VT_INT, TARPIT_SYMBOL, &zero,
 	    VF_KEEPNAME | VF_COPYDATA))
@@ -144,10 +119,5 @@ tarpit_delay(milter_stage_t stage, char *name, var_t *mailspec)
 void
 tarpit_init(void)
 {
-	/*
-	 * tarpit delay is changed each time tarpit is called -> AS_CACHE.
-	 */
 	acl_symbol_register(TARPIT_SYMBOL, MS_ANY, tarpit_delay, AS_CACHE);
-
-	return;
 }

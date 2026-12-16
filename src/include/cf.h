@@ -33,7 +33,6 @@ typedef struct cf_function {
  * Global configuration variables
  */
 
-extern VAR_INT_T	 cf_random_milter_id;
 extern VAR_INT_T	 cf_hashtable_buckets;
 extern VAR_INT_T	 cf_syslog_facility;
 extern char		*cf_workdir_path;
@@ -44,10 +43,33 @@ extern VAR_INT_T	 cf_greylist_deadline;
 extern VAR_INT_T	 cf_greylist_visa;
 extern char		*cf_acl_path;
 extern VAR_INT_T	 cf_acl_log_level;
-extern char		*cf_milter_socket;
-extern VAR_INT_T	 cf_milter_socket_timeout;
-extern VAR_INT_T	 cf_milter_socket_permissions;
-extern VAR_INT_T	 cf_milter_wait;
+extern char		*cf_listen_socket;
+extern char		*cf_smtps_socket;
+extern char		*cf_daemon_name;
+extern char		*cf_tls_cert;
+extern char		*cf_tls_key;
+extern char		*cf_tls_ca;
+extern char		*cf_tls_ciphers;
+extern char		*cf_tls_min_version;
+extern VAR_INT_T	 cf_tls_verify_client;
+extern char		*cf_backend_tls;
+extern char		*cf_backend_tls_ca;
+extern char		*cf_backend_tls_sni;
+extern VAR_INT_T	 cf_backend_tls_verify;
+extern VAR_INT_T	 cf_backend_xforward;
+extern VAR_INT_T	 cf_backend_proxy_protocol;
+extern VAR_INT_T	 cf_backend_timeout;
+extern VAR_INT_T	 cf_smtp_timeout;
+extern VAR_INT_T	 cf_max_connections;
+extern VAR_INT_T	 cf_max_connections_per_ip;
+extern VAR_INT_T	 cf_thread_stack_size;
+extern VAR_INT_T	 cf_message_memory_limit;
+extern VAR_INT_T	 cf_message_max_size;
+extern VAR_INT_T	 cf_header_max_size;
+extern char		*cf_spool_dir;
+extern VAR_INT_T	 cf_add_received_header;
+extern VAR_INT_T	 cf_rdns_lookup;
+extern VAR_INT_T	 cf_strict_crlf;
 extern VAR_INT_T	 cf_dbt_cleanup_interval;
 extern VAR_INT_T	 cf_dbt_fatal_errors;
 extern char		*cf_hostname;

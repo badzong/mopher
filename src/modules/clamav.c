@@ -61,44 +61,46 @@ clamav_write_all(int sock, const void *buf, size_t len)
 }
 
 static int
-clamav_query(milter_stage_t stage, char *name, var_t *attrs)
+clamav_stream_cb(const void *buf, size_t len, void *ctx)
+{
+	int sock = *(int *)ctx;
+	const unsigned char *p = (const unsigned char *)buf;
+	size_t off = 0;
+
+	while (off < len) {
+		size_t chunk = len - off;
+		uint32_t net_len;
+		if (chunk > CLAMAV_CHUNKSIZE)
+			chunk = CLAMAV_CHUNKSIZE;
+		net_len = htonl((uint32_t)chunk);
+		if (clamav_write_all(sock, &net_len, sizeof(net_len)) == -1 ||
+		    clamav_write_all(sock, p + off, chunk) == -1)
+			return -1;
+		off += chunk;
+	}
+	return 0;
+}
+
+static int
+clamav_query(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	int sock = -1;
 	ssize_t n;
-	size_t total = 0, offset = 0;
+	size_t total = 0;
 	char buffer[BUFLEN];
-	char *message = NULL;
-	VAR_INT_T *message_size;
+	msgbuf_t *mb;
 	uint32_t zero = 0;
 	char *virus = NULL;
 	VAR_INT_T clean = 1;
-	size_t msg_len;
 	size_t resp_len;
 
 	(void) stage;
 	(void) name;
 
-	message_size = vtable_get(attrs, "message_size");
-	if (message_size == NULL || *message_size < 0 || *message_size >= INT_MAX)
+	mb = proxy_get_msgbuf(attrs);
+	if (mb == NULL)
 	{
-		log_error("clamav_query: invalid message_size");
-		goto error;
-	}
-	msg_len = (size_t) *message_size;
-
-	/*
-	 * Allocate message buffer
-	 */
-	message = (char *) malloc(msg_len + 1);
-	if (message == NULL)
-	{
-		log_sys_error("clamav_query: malloc");
-		goto error;
-	}
-
-	if (milter_dump_message(message, (int) (msg_len + 1), attrs) == -1)
-	{
-		log_error("clamav_query: milter_dump_message failed");
+		log_error("clamav_query: msgbuf not set");
 		goto error;
 	}
 
@@ -119,24 +121,13 @@ clamav_query(milter_stage_t stage, char *name, var_t *attrs)
 	}
 
 	/*
-	 * Stream message in chunks (4-byte big-endian length prefix per chunk)
+	 * Stream message directly from RAM or disk in zINSTREAM chunks
 	 */
-	while (offset < msg_len)
+	if (msgbuf_stream(mb, NULL, 0, MSGBUF_STREAM_RAW,
+	    clamav_stream_cb, &sock, NULL) != 0)
 	{
-		size_t chunk = msg_len - offset;
-		uint32_t net_len;
-		if (chunk > CLAMAV_CHUNKSIZE)
-		{
-			chunk = CLAMAV_CHUNKSIZE;
-		}
-		net_len = htonl((uint32_t) chunk);
-		if (clamav_write_all(sock, &net_len, sizeof net_len) == -1 ||
-		    clamav_write_all(sock, message + offset, chunk) == -1)
-		{
-			log_sys_error("clamav_query: write");
-			goto error;
-		}
-		offset += chunk;
+		log_sys_error("clamav_query: msgbuf_stream");
+		goto error;
 	}
 
 	/*
@@ -228,16 +219,10 @@ exit:
 	}
 
 	close(sock);
-	free(message);
 
 	return 0;
 
 error:
-	if (message)
-	{
-		free(message);
-	}
-
 	if (sock >= 0) {
 		close(sock);
 	}

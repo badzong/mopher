@@ -133,9 +133,9 @@ fail(int argc, ll_t *args)
 }
 
 static int
-mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
+mopher_header(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 {
-	void *ctx;
+	msgbuf_t *mb;
 	VAR_INT_T *action;
 	char buffer[8192];
 	int n;
@@ -173,10 +173,11 @@ mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		return 0;
 	}
 
-	if (vtable_dereference(mailspec, "milter_ctx", &ctx, "action", &action,
-		NULL) != 2)
+	mb = proxy_get_msgbuf(mailspec);
+	action = vtable_get(mailspec, "action");
+	if (mb == NULL || action == NULL)
 	{
-		log_error("mopher_header: vtable_dereference failed");
+		log_error("mopher_header: msgbuf or action not set");
 		return -1;
 	}
 
@@ -249,9 +250,9 @@ mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 			}
 		}
 
-		if (smfi_chgheader(ctx, cf_mopher_header_name, 1, buffer) != MI_SUCCESS)
+		if (msgbuf_change_header(mb, cf_mopher_header_name, 1, buffer) != 0)
 		{
-			log_error("mopher_header: smfi_chgheader failed");
+			log_error("mopher_header: msgbuf_change_header failed");
 			return -1;
 		}
 	}

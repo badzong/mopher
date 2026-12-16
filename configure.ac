@@ -63,11 +63,6 @@ AC_CHECK_LIB([pthread], [pthread_create],
 	[AC_MSG_ERROR([libpthread not found. Make sure your system has libpthread])]
 )
 
-AC_CHECK_LIB([milter], [smfi_setconn],
-	[LIBS="$LIBS -lmilter"],
-	[AC_MSG_ERROR([libmilter not found. Make sure your system has libmilter])]
-)
-
 # Check for libidn2 (IDNA2008 / RFC 5890-5895)
 if test -n "$PKG_CONFIG" && "$PKG_CONFIG" --exists libidn2
 then
@@ -94,35 +89,32 @@ AC_SEARCH_LIBS([__res_nquery], [resolv], [],
     [AC_CHECK_LIB([resolv], [ns_initparse], [LIBS="$LIBS -lresolv"])])])
 AC_SEARCH_LIBS([ns_initparse], [resolv])
 
-# Check for OpenSSL libcrypto (needed for DKIM and ARC)
-AC_ARG_WITH([openssl], AS_HELP_STRING([--with-openssl], [build with OpenSSL for DKIM and ARC support]))
+# Check for OpenSSL libssl + libcrypto (required for TLS termination, DKIM, and ARC)
+AC_ARG_WITH([openssl], AS_HELP_STRING([--with-openssl], [build with OpenSSL for TLS, DKIM, and ARC support]))
 AC_CHECK_LIB([crypto], [EVP_DigestVerifyInit], [have_crypto="yes"], [have_crypto="no"])
-AC_CHECK_HEADERS([openssl/evp.h], [have_evp_h="yes"], [have_evp_h="no"])
+AC_CHECK_LIB([ssl], [SSL_CTX_new], [have_ssl="yes"], [have_ssl="no"], [-lcrypto])
+AC_CHECK_HEADERS([openssl/evp.h openssl/ssl.h], [have_ssl_h="yes"], [have_ssl_h="no"])
 
-if test "$have_crypto" = "yes" -a "$have_evp_h" = "yes"
+if test "$have_crypto" = "yes" -a "$have_ssl" = "yes" -a "$have_ssl_h" = "yes"
 then
   have_openssl="yes"
 else
   have_openssl="no"
 fi
 
-AS_IF(
-  [test -z "$with_openssl"], [with_openssl="$have_openssl"],
-  [test "$with_openssl" = "yes" -a "$have_openssl" = "no"],
-    AC_MSG_FAILURE([OpenSSL libcrypto failed (--without-openssl to disable DKIM/ARC)])
-)
-
-if test "$with_openssl" = "yes"
+if test "$have_openssl" = "no"
 then
-  LIBS="$LIBS -lcrypto"
-  AC_DEFINE([WITH_OPENSSL])
-  MOD_DKIM="dkim.so"
-  MOD_ARC="arc.so"
-  AC_SUBST([MOD_DKIM])
-  AC_SUBST([MOD_ARC])
-  AC_DEFINE([WITH_MOD_DKIM])
-  AC_DEFINE([WITH_MOD_ARC])
+  AC_MSG_ERROR([OpenSSL libssl and libcrypto are required for SMTP proxy TLS support])
 fi
+
+LIBS="$LIBS -lssl -lcrypto"
+AC_DEFINE([WITH_OPENSSL])
+MOD_DKIM="dkim.so"
+MOD_ARC="arc.so"
+AC_SUBST([MOD_DKIM])
+AC_SUBST([MOD_ARC])
+AC_DEFINE([WITH_MOD_DKIM])
+AC_DEFINE([WITH_MOD_ARC])
 
 # Check for BerkeleyDB support
 AC_ARG_WITH([bdb], AS_HELP_STRING([--with-bdb], [build with BerkeleyDB support]))

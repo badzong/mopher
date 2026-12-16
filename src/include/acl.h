@@ -3,7 +3,7 @@
 
 #include <exp.h>
 #include <ll.h>
-#include <milter.h>
+#include <proxy.h>
 #include <parser.h>
 
 #define ACL_VARIABLES "VARIABLES"
@@ -34,7 +34,7 @@ enum acl_action_type
 
 typedef enum acl_action_type acl_action_type_t;
 
-typedef acl_action_type_t (*acl_action_handler_t)(milter_stage_t stage,
+typedef acl_action_type_t (*acl_action_handler_t)(proxy_stage_t stage,
     char *stagename, var_t *mailspec, void *data, int depth);
 typedef void (*acl_action_delete_t)(void *data);
 
@@ -42,7 +42,7 @@ struct acl_handler_stage
 {
 	acl_action_handler_t	ah_handler;
 	acl_action_delete_t	ah_delete;
-	milter_stage_t		ah_stages;
+	proxy_stage_t		ah_stages;
 };
 typedef struct acl_handler_stage acl_handler_stage_t;
 
@@ -98,13 +98,13 @@ typedef enum acl_symbol_flag acl_symbol_flag_t;
 struct acl_symbol
 {
 	acl_symbol_type_t	 as_type;
-	milter_stage_t		 as_stages;
+	proxy_stage_t		 as_stages;
 	void			*as_data;
 	acl_symbol_flag_t	 as_flags;
 };
 typedef struct acl_symbol acl_symbol_t;
 
-typedef int (*acl_symbol_callback_t)(milter_stage_t stage, char *name, var_t *mailspec);
+typedef int (*acl_symbol_callback_t)(proxy_stage_t stage, char *name, var_t *mailspec);
 
 struct acl_log
 {
@@ -120,7 +120,7 @@ struct acl_log_level
 };
 typedef struct acl_log_level acl_log_level_t;
 
-typedef int (*acl_update_t)(milter_stage_t stage, acl_action_type_t at,
+typedef int (*acl_update_t)(proxy_stage_t stage, acl_action_type_t at,
     var_t *mailspec);
 
 typedef var_t *(*acl_function_simple_t)(int argc, void **argv);
@@ -154,7 +154,7 @@ acl_reply_t * acl_reply(exp_t *code, exp_t *xcode, exp_t *msg);
 acl_action_t * acl_action(acl_action_type_t type, void *data);
 acl_action_t * acl_action_reply(acl_action_t *aa, acl_reply_t *ar);
 void acl_append(char *table, exp_t *exp, acl_action_t *aa);
-void acl_symbol_register(char *name, milter_stage_t stages,acl_symbol_callback_t callback, acl_symbol_flag_t flags);
+void acl_symbol_register(char *name, proxy_stage_t stages,acl_symbol_callback_t callback, acl_symbol_flag_t flags);
 void acl_constant_register(var_type_t type, char *name, void *data, int flags);
 void acl_function_delete(acl_function_t *af);
 acl_function_t * acl_function_create(acl_function_type_t type, acl_function_callback_t callback,int argc, var_type_t *types);
@@ -168,14 +168,14 @@ int acl_symbol_dereference(var_t *mailspec, ...);
 void acl_log_delete(acl_log_t *al);
 acl_log_t * acl_log_create(exp_t *message);
 acl_log_t * acl_log_level(acl_log_t *al, exp_t *level);
-acl_action_type_t acl_log(milter_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
-acl_action_type_t acl_jump(milter_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
-acl_action_type_t acl_call(milter_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
-acl_action_type_t acl_set(milter_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
+acl_action_type_t acl_log(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
+acl_action_type_t acl_jump(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
+acl_action_type_t acl_call(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
+acl_action_type_t acl_set(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data, int depth);
 void acl_match(var_t *mailspec, VAR_INT_T matched, VAR_INT_T stage, char *stagename, VAR_INT_T *rule, char *filename, VAR_INT_T *line, char *response);
-void acl_update(milter_stage_t stage, acl_action_type_t action, var_t *mailspec);
+void acl_update(proxy_stage_t stage, acl_action_type_t action, var_t *mailspec);
 void acl_update_callback(acl_update_t callback);
-acl_action_type_t acl(milter_stage_t stage, char *stagename, var_t *mailspec, int depth);
+acl_action_type_t acl(proxy_stage_t stage, char *stagename, var_t *mailspec, int depth);
 void acl_init(void);
 void acl_read(void);
 void acl_clear(void);

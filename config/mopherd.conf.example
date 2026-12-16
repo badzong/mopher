@@ -3,6 +3,30 @@
 #mopherd_user    = "mopherd"
 #mopherd_group   = "mopherd"
 
+# SMTP proxy listeners and backend receiving MTA
+#
+#listen_socket           = "inet:25@0.0.0.0"
+#smtps_socket            = "inet:465@0.0.0.0"
+#backend_socket          = "inet:10026@127.0.0.1"
+#
+# Client-facing TLS (required for STARTTLS and smtps_socket)
+#tls_cert                = "/etc/mopher/server.crt"
+#tls_key                 = "/etc/mopher/server.key"
+#tls_min_version         = "TLSv1.2"
+#
+# Backend TLS ("none", "opportunistic", "starttls", "implicit") and IP handoff
+#backend_tls             = "opportunistic"
+#backend_tls_verify      = 1
+#backend_xforward        = 1
+#backend_proxy_protocol  = 0
+#
+# Message RAM-to-disk spill threshold (bytes) and limits
+#message_memory_limit    = 1M
+#message_max_size        = 64M
+#spool_dir               = "/tmp"
+#max_connections         = 512
+#max_connections_per_ip  = 20
+
 
 # Berkeley DB example
 #

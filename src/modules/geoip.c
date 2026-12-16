@@ -35,7 +35,7 @@ geoip_copy_string(MMDB_entry_data_s *data, char *buf, size_t buflen)
 }
 
 static int
-geoip_query(milter_stage_t stage, char *name, var_t *attrs)
+geoip_query(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	struct sockaddr_storage *hostaddr;
 	char cc_buf[16];

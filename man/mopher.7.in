@@ -5,10 +5,12 @@
 .Nm mopher
 .Nd versatile mail filter
 .Sh DESCRIPTION
-The mail gopher (mopher) is an extension to all mail transfer agents
-(MTAs) that implement the Sendmail Milter API.
+The mail gopher (mopher) is a standalone before-queue SMTP proxy with TLS
+termination.
 It reads a list of rules and acts on each incoming mail delivery attempt
-based on various criteria and existing states.
+based on various criteria and existing states, validates recipients live
+against the receiving MTA at RCPT TO, and forwards accepted messages before
+returning the final SMTP verdict.
 Since the general idea behind mopher is to replace the chain of milters
 that is often consulted by the MTA, mopher's design is modular and its
 language can be extended through a variety of loadable mopher

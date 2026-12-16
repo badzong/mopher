@@ -14,8 +14,7 @@ enum exp_type
 	EX_FUNCTION,
 	EX_VARIABLE,
 	EX_OPERATION,
-	EX_TERNARY_COND,
-	EX_MACRO
+	EX_TERNARY_COND
 };
 typedef enum exp_type exp_type_t;
 

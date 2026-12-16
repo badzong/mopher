@@ -62,7 +62,6 @@ exp_delete(exp_t *exp)
 	case EX_VARIABLE:
 	case EX_OPERATION:
 	case EX_TERNARY_COND:
-	case EX_MACRO:
 		free(exp->ex_data);
 		break;
 
@@ -575,45 +574,6 @@ exp_eval_variable(exp_t *exp, var_t *mailspec)
 	return value;
 }
 
-	
-static var_t *
-exp_eval_macro(exp_t *exp, var_t *mailspec)
-{
-	VAR_INT_T *stage;
-	var_t *v;
-	char *value;
-
-	if (exp->ex_type != EX_MACRO)
-	{
-		log_error("exp_eval_macro: bad type");
-		return NULL;
-	}
-
-	stage = vtable_get(mailspec, "stage");
-	if (stage == NULL)
-	{
-		log_error("exp_eval_macro: milter stage not set");
-		return NULL;
-	}
-
-	value = milter_macro_lookup(*stage, exp->ex_data, mailspec);
-	if (value == NULL)
-	{
-		return EXP_EMPTY;
-	}
-
-	v = var_create(VT_STRING, exp->ex_data, value, VF_KEEPNAME |
-		VF_COPYDATA | VF_EXP_FREE);
-	if (v == NULL)
-	{
-		log_error("exp_eval_macro: var_create failed");
-		return NULL;
-	}
-
-	return v;
-}
-
-	
 static var_t *
 exp_assign(exp_t *left, exp_t *right, var_t *mailspec)
 {
@@ -1495,7 +1455,6 @@ exp_eval(exp_t *exp, var_t *mailspec)
 	case EX_FUNCTION:	return exp_eval_function(exp, mailspec);
 	case EX_OPERATION:	return exp_eval_operation(exp, mailspec);
 	case EX_VARIABLE:	return exp_eval_variable(exp, mailspec);
-	case EX_MACRO:		return exp_eval_macro(exp, mailspec);
 	case EX_TERNARY_COND:	return exp_eval_ternary_condition(exp, mailspec);
 
 	default:

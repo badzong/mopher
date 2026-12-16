@@ -40,12 +40,12 @@ static char *arc_seal_algorithm;
 static char *arc_seal_headers;
 
 static int
-arc_verify_cb(milter_stage_t stage, char *name, var_t *attrs)
+arc_verify_cb(proxy_stage_t stage, char *name, var_t *attrs)
 {
-	char *headers = NULL;
-	char *body = NULL;
-	VAR_INT_T *headers_size = NULL;
-	VAR_INT_T *body_size = NULL;
+	const char *headers = NULL;
+	const char *body = NULL;
+	size_t headers_size = 0;
+	size_t body_size = 0;
 	auth_arc_out_t out;
 	var_t *domains = NULL;
 	const char *arcstr;
@@ -55,14 +55,16 @@ arc_verify_cb(milter_stage_t stage, char *name, var_t *attrs)
 	(void)stage;
 	(void)name;
 
-	headers = vtable_get(attrs, "headers");
-	headers_size = vtable_get(attrs, "headers_size");
-	body = vtable_get(attrs, "body");
-	body_size = vtable_get(attrs, "body_size");
+	if (proxy_get_headers(attrs, &headers, &headers_size) != 0 ||
+	    proxy_get_body(attrs, &body, &body_size) != 0)
+	{
+		log_error("arc: failed to read headers/body");
+		return -1;
+	}
 
 	if (auth_arc_verify(auth_dns_default(),
-	    headers, headers_size ? (size_t)*headers_size : 0,
-	    body, body_size ? (size_t)*body_size : 0,
+	    headers, headers_size,
+	    body, body_size,
 	    &arc_opts, &out) != 0)
 	{
 		log_error("arc: auth_arc_verify failed");
@@ -212,7 +214,7 @@ build_auth_results_header(var_t *attrs, char *buf, size_t size)
 }
 
 static int
-auth_results_cb(milter_stage_t stage, char *name, var_t *attrs)
+auth_results_cb(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	char buf[2048];
 
@@ -235,9 +237,9 @@ auth_results_cb(milter_stage_t stage, char *name, var_t *attrs)
 }
 
 static int
-arc_eom_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
+arc_eom_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 {
-	void *ctx;
+	msgbuf_t *mb;
 	char ar_buf[2048];
 	var_t *v;
 
@@ -253,8 +255,8 @@ arc_eom_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		return 0;
 	}
 
-	ctx = vtable_get(mailspec, "milter_ctx");
-	if (ctx == NULL)
+	mb = proxy_get_msgbuf(mailspec);
+	if (mb == NULL)
 		return 0;
 
 	v = acl_symbol_get(mailspec, "auth_results");
@@ -268,27 +270,34 @@ arc_eom_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	}
 
 	if (auth_results_hdr_enabled) {
-		if (smfi_insheader(ctx, 0, "Authentication-Results",
-		    ar_buf) != MI_SUCCESS)
+		if (msgbuf_insert_header(mb, 0, "Authentication-Results",
+		    ar_buf) != 0)
 		{
-			log_error("arc: smfi_insheader Authentication-Results "
+			log_error("arc: msgbuf_insert_header Authentication-Results "
 			    "failed");
 			return -1;
 		}
 	}
 
 	if (arc_seal_enabled && arc_seal_key_pem != NULL) {
-		char *headers = vtable_get(mailspec, "headers");
-		VAR_INT_T *headers_size = vtable_get(mailspec, "headers_size");
-		char *body = vtable_get(mailspec, "body");
-		VAR_INT_T *body_size = vtable_get(mailspec, "body_size");
+		const char *headers = NULL;
+		size_t headers_size = 0;
+		const char *body = NULL;
+		size_t body_size = 0;
 		auth_arc_out_t prev_arc;
 		auth_arc_seal_cfg_t cfg;
 		auth_arc_seal_headers_t sealed;
 
+		if (proxy_get_headers(mailspec, &headers, &headers_size) != 0 ||
+		    proxy_get_body(mailspec, &body, &body_size) != 0)
+		{
+			log_error("arc: failed to read headers/body for sealing");
+			return -1;
+		}
+
 		if (auth_arc_verify(auth_dns_default(),
-		    headers, headers_size ? (size_t)*headers_size : 0,
-		    body, body_size ? (size_t)*body_size : 0,
+		    headers, headers_size,
+		    body, body_size,
 		    &arc_opts, &prev_arc) != 0)
 		{
 			log_error("arc: auth_arc_verify failed before sealing");
@@ -305,8 +314,8 @@ arc_eom_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		cfg.sign_headers = arc_seal_headers;
 
 		if (auth_arc_seal(&cfg, &prev_arc, ar_buf,
-		    headers, headers_size ? (size_t)*headers_size : 0,
-		    body, body_size ? (size_t)*body_size : 0,
+		    headers, headers_size,
+		    body, body_size,
 		    &sealed) != 0)
 		{
 			log_error("arc: auth_arc_seal failed");
@@ -317,14 +326,14 @@ arc_eom_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		 * Prepend in order: AAR, AMS, AS so final top-to-bottom order
 		 * is ARC-Seal, ARC-Message-Signature, ARC-Authentication-Results
 		 */
-		if (smfi_insheader(ctx, 0, "ARC-Authentication-Results",
-		        sealed.aar_value) != MI_SUCCESS ||
-		    smfi_insheader(ctx, 0, "ARC-Message-Signature",
-		        sealed.ams_value) != MI_SUCCESS ||
-		    smfi_insheader(ctx, 0, "ARC-Seal",
-		        sealed.as_value) != MI_SUCCESS)
+		if (msgbuf_insert_header(mb, 0, "ARC-Authentication-Results",
+		        sealed.aar_value) != 0 ||
+		    msgbuf_insert_header(mb, 0, "ARC-Message-Signature",
+		        sealed.ams_value) != 0 ||
+		    msgbuf_insert_header(mb, 0, "ARC-Seal",
+		        sealed.as_value) != 0)
 		{
-			log_error("arc: smfi_insheader failed");
+			log_error("arc: msgbuf_insert_header failed");
 			auth_arc_seal_headers_free(&sealed);
 			return -1;
 		}

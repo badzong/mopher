@@ -89,7 +89,7 @@ greylist_delete(greylist_t *gl)
 
 
 static int
-greylist_delayed(milter_stage_t stage, char *name, var_t *mailspec)
+greylist_delayed(proxy_stage_t stage, char *name, var_t *mailspec)
 {
 	/*
 	 * greylist_delayed is set by greylist. if greylist() isn't called,
@@ -107,7 +107,7 @@ greylist_delayed(milter_stage_t stage, char *name, var_t *mailspec)
 
 
 static int
-greylist_listed(milter_stage_t stage, char *name, var_t *mailspec)
+greylist_listed(proxy_stage_t stage, char *name, var_t *mailspec)
 {
 	var_t *record;
 	VAR_INT_T i = 0, *p = &i;
@@ -173,7 +173,7 @@ exit:
 
 
 static int
-greylist_tuple_symbol(milter_stage_t stage, char *name, var_t *mailspec)
+greylist_tuple_symbol(proxy_stage_t stage, char *name, var_t *mailspec)
 {
 	VAR_INT_T *recipients;
 
@@ -662,7 +662,7 @@ error:
 
 
 acl_action_type_t
-greylist(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
+greylist(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	int depth)
 {
 	greylist_t *gl = data;

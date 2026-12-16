@@ -29,7 +29,7 @@ dnsbl_register(char *name, char *domain)
 }
 
 static int
-dnsbl_list(milter_stage_t stage, char *name, var_t *attrs)
+dnsbl_list(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	var_t *list;
 
@@ -117,7 +117,7 @@ dnsbl_ipv4_query(char *buffer, int size, const struct in_addr *in4, const char *
 }
 
 static int
-dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
+dnsbl_query(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	char *domain;
 	struct sockaddr_storage *addr;

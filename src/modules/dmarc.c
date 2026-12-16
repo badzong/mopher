@@ -60,10 +60,10 @@ parse_spf_str(const char *s)
 }
 
 static int
-dmarc_cb(milter_stage_t stage, char *name, var_t *attrs)
+dmarc_cb(proxy_stage_t stage, char *name, var_t *attrs)
 {
-	char *headers = NULL;
-	VAR_INT_T *headers_size = NULL;
+	const char *headers = NULL;
+	size_t headers_size = 0;
 	auth_spf_result_t spf_res = AUTH_SPF_NONE;
 	char spf_dom_buf[256] = "";
 	const char **dkim_doms = NULL;
@@ -76,8 +76,10 @@ dmarc_cb(milter_stage_t stage, char *name, var_t *attrs)
 	(void)stage;
 	(void)name;
 
-	headers = vtable_get(attrs, "headers");
-	headers_size = vtable_get(attrs, "headers_size");
+	if (proxy_get_headers(attrs, &headers, &headers_size) != 0) {
+		log_error("dmarc: failed to read headers");
+		return -1;
+	}
 
 	/* Obtain SPF result via spf module if loaded, else compute directly */
 	if (acl_symbol_lookup("spf") != NULL) {
@@ -127,7 +129,7 @@ dmarc_cb(milter_stage_t stage, char *name, var_t *attrs)
 	}
 
 	if (auth_dmarc_eval(auth_dns_default(),
-	    headers, headers_size ? (size_t)*headers_size : 0,
+	    headers, headers_size,
 	    spf_res, spf_dom_buf, dkim_doms, dkim_dom_count, -1, &out) != 0)
 	{
 		log_error("dmarc: auth_dmarc_eval failed");

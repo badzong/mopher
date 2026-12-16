@@ -275,7 +275,14 @@ spamd_header(var_t *attrs, char *header, size_t len)
 
 
 static int
-spamd_query(milter_stage_t stage, char *name, var_t *attrs)
+spamd_stream_cb(const void *buf, size_t len, void *ctx)
+{
+	int sock = *(int *)ctx;
+	return spamd_write_all(sock, buf, len);
+}
+
+static int
+spamd_query(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	int sock = -1;
 	var_t *symbols = NULL;
@@ -283,16 +290,25 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	char recv_header[BUFLEN];
 	char buffer[BUFLEN];
 	char *p, *q;
-	char *message = NULL;
+	msgbuf_t *mb;
 	VAR_INT_T spam;
 	VAR_FLOAT_T score;
-	VAR_INT_T *message_size;
 	long header_size, size;
 	int reqlen;
 
+	(void)stage;
+	(void)name;
+
+	mb = proxy_get_msgbuf(attrs);
+	if (mb == NULL)
+	{
+		log_error("spamd_query: msgbuf not set");
+		goto error;
+	}
+
 	/*
-         * Build received header
-         */
+	 * Build received header
+	 */
 	header_size = spamd_header(attrs, recv_header, sizeof recv_header);
 	if (header_size < 0)
 	{
@@ -302,43 +318,14 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 
 	log_debug("spamd_query: received header:\n%s", recv_header);
 
-	/*
-         * Get message size
-         */
-	message_size = vtable_get(attrs, "message_size");
-	if (message_size == NULL || *message_size < 0)
 	{
-		log_error("spamd_query: vtable_get failed");
-		goto error;
-	}
-
-	if (*message_size > LONG_MAX - header_size - 1)
-	{
-		log_error("spamd_query: message size overflow");
-		goto error;
-	}
-
-	size = header_size + *message_size;
-
-	/*
-	 * Allocate message buffer
-	 */
-	message = (char *) malloc((size_t) size + 1);
-	if (message == NULL)
-	{
-		log_sys_error("spamd_query: malloc");
-		goto error;
-	}
-
-	/*
-	 * Dump message
-	 */
-	memcpy(message, recv_header, (size_t) header_size);
-	if (milter_dump_message(message + header_size, (size_t) (size - header_size + 1),
-	    attrs) == -1)
-	{
-		log_error("spamd_query: milter_dump_message failed");
-		goto error;
+		size_t msize = msgbuf_message_size(mb);
+		if (msize > (size_t)(LONG_MAX - header_size - 1))
+		{
+			log_error("spamd_query: message size overflow");
+			goto error;
+		}
+		size = header_size + (long)msize;
 	}
 
 	reqlen = snprintf(buffer, sizeof(buffer), "SYMBOLS SPAMC/1.2\r\n"
@@ -355,20 +342,22 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 		log_error("spamd_query: sock_connect failed");
 		goto error;
 	}
-	 
-	 /*
-	  * Write spamassassin request
-	  */
+
+	/*
+	 * Write spamassassin request
+	 */
 	if (spamd_write_all(sock, buffer, (size_t) reqlen)) {
 		log_sys_error("spamd_query: write");
 		goto error;
 	}
 
 	/*
-	 * Write message
+	 * Stream synthetic Received header + message directly (RAM or disk)
 	 */
-	if (spamd_write_all(sock, message, (size_t) size)) {
-		log_sys_error("spamd_query: write");
+	if (msgbuf_stream(mb, recv_header, (size_t)header_size,
+	    MSGBUF_STREAM_RAW, spamd_stream_cb, &sock, NULL) != 0)
+	{
+		log_sys_error("spamd_query: msgbuf_stream");
 		goto error;
 	}
 
@@ -526,16 +515,9 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 		goto error;
 	}
 
-	free(message);
-
 	return 0;
 
 error:
-	if (message)
-	{
-		free(message);
-	}
-
 	if (sock >= 0) {
 		close(sock);
 	}

@@ -118,21 +118,52 @@ Default hostname used in self-references.
 .It Sy log_level Pq 4
 Syslog severity level (0-7) for messages logged by
 .Xr mopherd 8 .
-.It Sy milter_socket Pq inet:44555@127.0.0.1
-Socket used by MTAs to communicate with a running
-.Xr mopherd 8
-instance.
+.It Sy listen_socket Pq Qq inet:2525@127.0.0.1
+Primary SMTP/STARTTLS listener socket for incoming mail connections.
 Supported socket types are tcp (inet:port@address) and unix domain
 sockets (unix:/path/to/socket).
-.It Sy milter_socket_permissions Pq 0660
-File system permissions of
-.Em milter_socket .
-Only applies to unix domain sockets.
-.It Sy milter_socket_timeout Pq 7210s
-Default timeout for any communication between mopher and MTAs.
-.\" .It Sy milter_wait Pq 1s
-.\" FIXME: rephrase
-.\" Number of seconds mopherd waits for all milter threads to close upon exit.
+.It Sy smtps_socket Pq Qq ""
+Optional implicit-TLS (SMTPS, e.g. port 465) listener socket.
+Requires
+.Em tls_cert
+and
+.Em tls_key .
+.It Sy backend_socket Pq Qq inet:10026@127.0.0.1
+Receiving MTA socket (or list of sockets for round-robin failover) contacted
+lazily starting at the first allowed RCPT TO command.
+.It Sy tls_cert , tls_key , tls_ca , tls_ciphers , tls_min_version , tls_verify_client
+OpenSSL TLS termination parameters for STARTTLS on
+.Em listen_socket
+and implicit TLS on
+.Em smtps_socket .
+.It Sy backend_tls Pq Qq none
+Backend TLS mode:
+.Qq none ,
+.Qq opportunistic ,
+.Qq starttls ,
+or
+.Qq implicit .
+Complemented by
+.Em backend_tls_verify ,
+.Em backend_tls_ca ,
+and
+.Em backend_tls_sni .
+.It Sy backend_xforward Pq 0
+Send Postfix XFORWARD metadata to the receiving MTA when advertised.
+.It Sy backend_proxy_protocol Pq 0
+Send a HAProxy PROXY v1 header upon connecting to the receiving MTA.
+.It Sy message_memory_limit Pq 1M
+Threshold in bytes above which an incoming message body spills from RAM to
+an unlinked temporary file in
+.Em spool_dir .
+.It Sy message_max_size Pq 64M
+Maximum accepted message size (also advertised via ESMTP SIZE).
+.It Sy max_connections Pq 512
+Maximum concurrent incoming SMTP worker threads.
+.It Sy max_connections_per_ip Pq 20
+Maximum concurrent connections permitted from a single remote IP address.
+.It Sy smtp_timeout , backend_timeout Pq 60s
+Socket read/write timeouts for client and backend SMTP connections.
 .It Sy module_path Pq Qq @MODULE_PATH@
 Path to loadable mopher modules.
 .Xr mopherd 8

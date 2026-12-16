@@ -604,12 +604,49 @@ will save the result after the first evaluation and serve all subsequent
 lookups from its cache.
 .Bl -tag -width 4n
 .\"
-.It Bro Em id Brc Pq string
-Content of Sendmail macro
-.Sq Brq Em id ,
-where
-.Em id
-is an unquoted \%identifier string.
+.It Sy backend_queue_id Pq string, close
+Queue identifier parsed from the receiving MTA's final 250 reply, if present.
+.\"
+.It Sy client_resolve Pq string, connect*
+Forward-confirmed reverse DNS status:
+.Qq OK ,
+.Qq FORGED ,
+.Qq FAIL ,
+.Qq TEMP ,
+or
+.Qq NONE .
+.\"
+.It Sy daemon_name Pq string, any
+Configured proxy daemon name.
+.\"
+.It Sy hostport Pq int, connect*
+Remote client TCP port.
+.\"
+.It Sy local_addr Pq string, connect*
+Local listening IP address that accepted the connection.
+.\"
+.It Sy local_port Pq int, connect*
+Local listening TCP port that accepted the connection.
+.\"
+.It Sy protocol Pq string, connect*
+SMTP protocol variant
+.Pq SMTP, ESMTP, or ESMTPS .
+.\"
+.It Sy server_name Pq string, any
+Configured server hostname.
+.\"
+.It Sy server_version Pq string, any
+Mopher version string.
+.\"
+.It Sy tls_active Pq int, connect*
+1 if TLS is active on the client connection, 0 otherwise.
+.\"
+.It Sy tls_version , tls_cipher , tls_cipher_bits Pq string/int, connect*
+Negotiated TLS protocol version, cipher name, and strength in bits.
+.\"
+.It Sy tls_cert_subject , tls_cert_issuer , tls_verify Pq string, connect*
+Client certificate subject DN, issuer DN, and verification status
+.Pq OK, FAIL, or NONE .
 .\"
 .It Sy arc Pq string, eom
 ARC chain validation result

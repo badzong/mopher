@@ -326,7 +326,7 @@ exit:
 }
 
 static int
-hitlist_lookup(milter_stage_t stage, char *name, var_t *attrs)
+hitlist_lookup(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	hitlist_t *hl;
 	var_t *lookup = NULL;

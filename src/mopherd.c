@@ -28,7 +28,7 @@ mopherd_test(int arg_index, int argc, char **argv)
 void
 mopherd_cleanup(void)
 {
-	milter_clear();
+	proxy_clear();
 
 	/*
 	 * Remove PID file
@@ -144,9 +144,9 @@ main(int argc, char **argv)
 	}
 
 	/*
-	 * Initialize milter
+	 * Initialize proxy
 	 */
-	milter_init();
+	proxy_init();
 
 	/*
 	 * Check configuration and exit (atexit handles cleanup)
@@ -160,7 +160,7 @@ main(int argc, char **argv)
 
 	log_error("%s-%s started", BINNAME, PACKAGE_VERSION);
 
-	r = milter();
+	r = proxy_run();
 
 	log_error("terminated");
 

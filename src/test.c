@@ -151,6 +151,10 @@ test_run(int optind, int argc, char **argv)
 		{"util.c", NULL, util_test, NULL},
 		{"vp.c", NULL, vp_test, NULL},
 		{"msgmod.c", NULL, msgmod_test, NULL},
+		{"msgbuf.c", NULL, msgbuf_test, NULL},
+		{"smtp_proto.c", NULL, smtp_proto_test, NULL},
+		{"tls.c", tls_test_init, tls_test, tls_test_clear},
+		{"proxy.c", NULL, proxy_test, NULL},
 		{"regdom.c", regdom_test_init, regdom_test, regdom_clear},
 		{"exp.c", exp_test_init, exp_test, exp_clear},
 		{"sql.c", NULL, sql_test, NULL},
@@ -176,6 +180,7 @@ test_run(int optind, int argc, char **argv)
 	};
 
 	log_init("mopher test", LOG_ERR, 0, 1);
+	util_signal(SIGPIPE, SIG_IGN);
 	test_start = time(NULL);
 
 	// Multi-threaded tests

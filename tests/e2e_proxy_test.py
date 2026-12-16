@@ -1,0 +1,2171 @@
+#!/usr/bin/env python3
+"""
+Comprehensive two-sided Python end-to-end test suite for the mopherd
+standalone SMTP proxy.
+
+Tests mopherd simultaneously from BOTH sides:
+  - Client side (Sending MTA): raw TCP sockets, smtplib, SSL/STARTTLS, SMTPS,
+    mTLS client certificates, pipelining, malformed/smuggling probes, abrupt
+    disconnects, and concurrent multi-threaded load.
+  - Backend side (Receiving MTA): RecordingBackendMTA inspecting every TCP
+    connection, HAProxy PROXY v1 line, TLS/STARTTLS handshake, XFORWARD line,
+    ordered SMTP command transcript, envelope mutations (add rcpt / RSET+replay),
+    header/body wire integrity, dot-stuffing, and fault injection (unknown user,
+    MAIL FROM reject, DATA reject, EOM reject, idle drop, mid-DATA drop,
+    untrusted TLS cert, unreachable failover).
+
+Usage:
+    python3 tests/e2e_proxy_test.py [-v] [--valgrind]
+"""
+
+import argparse
+import base64
+import hashlib
+import os
+import re
+import signal
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+MOPHERD = "/usr/sbin/mopherd"
+ENABLE_VALGRIND = False
+
+
+def run_cmd(cmd, check=True, timeout=60):
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    if check and res.returncode != 0:
+        raise AssertionError(
+            f"Command failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return res
+
+
+def get_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def generate_pki(tmpdir):
+    """
+    Generate a mini CA + server cert (CN=localhost, SAN=DNS:localhost,IP:127.0.0.1)
+    + client cert (CN=client.mopher.test) + an unrelated untrusted self-signed cert.
+    """
+    pki = {}
+    ca_key = os.path.join(tmpdir, "ca.key")
+    ca_crt = os.path.join(tmpdir, "ca.crt")
+    run_cmd([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", ca_key, "-out", ca_crt,
+        "-days", "1", "-nodes", "-subj", "/CN=Mopher Test CA",
+    ])
+    pki["ca_crt"] = ca_crt
+
+    # Server cert signed by CA
+    srv_key = os.path.join(tmpdir, "srv.key")
+    srv_csr = os.path.join(tmpdir, "srv.csr")
+    srv_crt = os.path.join(tmpdir, "srv.crt")
+    srv_ext = os.path.join(tmpdir, "srv.ext")
+    with open(srv_ext, "w") as f:
+        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                "extendedKeyUsage=serverAuth\n")
+    run_cmd([
+        "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=localhost",
+    ])
+    run_cmd([
+        "openssl", "x509", "-req", "-in", srv_csr,
+        "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+        "-out", srv_crt, "-days", "1", "-extfile", srv_ext,
+    ])
+    pki["srv_crt"] = srv_crt
+    pki["srv_key"] = srv_key
+
+    # Client cert signed by CA (for mTLS tests)
+    cli_key = os.path.join(tmpdir, "cli.key")
+    cli_csr = os.path.join(tmpdir, "cli.csr")
+    cli_crt = os.path.join(tmpdir, "cli.crt")
+    cli_ext = os.path.join(tmpdir, "cli.ext")
+    with open(cli_ext, "w") as f:
+        f.write("extendedKeyUsage=clientAuth\n")
+    run_cmd([
+        "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", cli_key, "-out", cli_csr, "-subj", "/CN=client.mopher.test",
+    ])
+    run_cmd([
+        "openssl", "x509", "-req", "-in", cli_csr,
+        "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+        "-out", cli_crt, "-days", "1", "-extfile", cli_ext,
+    ])
+    pki["cli_crt"] = cli_crt
+    pki["cli_key"] = cli_key
+
+    # Untrusted self-signed cert (not signed by CA)
+    bad_key = os.path.join(tmpdir, "bad.key")
+    bad_crt = os.path.join(tmpdir, "bad.crt")
+    run_cmd([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", bad_key, "-out", bad_crt,
+        "-days", "1", "-nodes", "-subj", "/CN=evil.invalid",
+    ])
+    pki["bad_crt"] = bad_crt
+    pki["bad_key"] = bad_key
+
+    return pki
+
+
+class RecordingBackendMTA:
+    """
+    Full-featured receiving MTA recording every connection, command, TLS state,
+    SNI, PROXY/XFORWARD metadata, and delivered message, with programmable fault injection.
+    """
+
+    def __init__(self, cert_path=None, key_path=None,
+                 implicit_tls=False, allow_starttls=False,
+                 expect_proxy=False, allow_xforward=True,
+                 bind_host="127.0.0.1", ipv6=False):
+        self.stop_evt = threading.Event()
+        self.lock = threading.Lock()
+        self.connections = []   # list of per-connection trace dicts
+        self.messages = []      # list of delivered message dicts
+
+        # Fault injection & interop simulation knobs
+        self.reject_rcpts = {}          # lower(addr) -> (code, text)
+        self.reject_mail_from = {}      # lower(addr) -> (code, text)
+        self.reject_data_cmd = None     # (code, text) or None
+        self.reject_eom_fn = None       # callable(raw_msg) -> (code, text) or None
+        self.drop_next_after_rcpt = 0   # countdown of connections to drop after RCPT
+        self.drop_next_mid_data = False
+        self.reject_ehlo = False        # return 500 to EHLO (force HELO fallback)
+        self.reject_starttls_reply = None  # e.g. (454, "4.7.0 TLS not available")
+        self.multiline_replies = False  # emit multiline 220/250/4xx/5xx replies
+        self.advertise_smtputf8 = True  # if False, reject MAIL FROM ... SMTPUTF8 with 550 5.6.7
+
+        self.implicit_tls = implicit_tls
+        self.allow_starttls = allow_starttls
+        self.expect_proxy = expect_proxy
+        self.allow_xforward = allow_xforward
+
+        self.ssl_ctx = None
+        if cert_path and key_path and (implicit_tls or allow_starttls):
+            self.ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.ssl_ctx.load_cert_chain(cert_path, key_path)
+            self.ssl_ctx.sni_callback = self._on_sni
+
+        family = socket.AF_INET6 if ipv6 else socket.AF_INET
+        self.srv = socket.socket(family, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind((bind_host, 0))
+        self.port = self.srv.getsockname()[1]
+        self.srv.listen(64)
+        self.srv.settimeout(0.2)
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _on_sni(ssl_sock, server_name, ssl_ctx):
+        ssl_sock._recorded_sni = server_name
+        return None
+
+    def reset_records(self):
+        with self.lock:
+            self.connections.clear()
+            self.messages.clear()
+
+    @property
+    def conn_count(self):
+        with self.lock:
+            return len(self.connections)
+
+    def _readline(self, sock, buf):
+        while b"\n" not in buf:
+            chunk = sock.recv(8192)
+            if not chunk:
+                return None, buf
+            buf += chunk
+        line, buf = buf.split(b"\n", 1)
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        return line, buf
+
+    def _send_reply(self, conn, code, text):
+        if self.multiline_replies:
+            conn.sendall(f"{code}-backend.mopher.test detail line 1\r\n{code} {text}\r\n".encode())
+        else:
+            conn.sendall(f"{code} {text}\r\n".encode())
+
+    def _handle(self, raw_conn):
+        rec = {
+            "proxy_v1": None,
+            "xforward": None,
+            "tls": False,
+            "tls_version": None,
+            "sni": None,
+            "ehlo_hosts": [],
+            "commands": [],
+            "rset_count": 0,
+            "data_count": 0,
+            "transactions": [],
+        }
+        with self.lock:
+            self.connections.append(rec)
+
+        conn = raw_conn
+        conn.settimeout(15.0)
+        buf = b""
+        cur_from = None
+        cur_from_params = ""
+        cur_rcpts = []
+
+        try:
+            if self.expect_proxy:
+                line, buf = self._readline(conn, buf)
+                if line is None:
+                    return
+                rec["proxy_v1"] = line.decode("ascii", errors="replace")
+
+            if self.implicit_tls:
+                conn = self.ssl_ctx.wrap_socket(conn, server_side=True)
+                rec["tls"] = True
+                rec["tls_version"] = conn.version()
+                rec["sni"] = getattr(conn, "_recorded_sni", None)
+
+            self._send_reply(conn, 220, "backend.mopher.test ESMTP")
+
+            while True:
+                line, buf = self._readline(conn, buf)
+                if line is None:
+                    break
+                text = line.decode("utf-8", errors="replace")
+                upper = text.upper()
+                verb = upper.split(" ", 1)[0]
+                rec["commands"].append((verb, text))
+
+                if upper.startswith("EHLO "):
+                    rec["ehlo_hosts"].append(text[5:].strip())
+                    if self.reject_ehlo:
+                        self._send_reply(conn, 500, "5.5.1 EHLO not implemented")
+                        continue
+                    caps = ["250-backend.mopher.test"]
+                    if self.allow_starttls and not rec["tls"]:
+                        caps.append("250-STARTTLS")
+                    if self.allow_xforward:
+                        caps.append("250-XFORWARD NAME ADDR PROTO HELO IDENT SOURCE")
+                    if self.advertise_smtputf8:
+                        caps.append("250-SMTPUTF8")
+                    caps.append("250 8BITMIME")
+                    conn.sendall(("\r\n".join(caps) + "\r\n").encode())
+                elif upper.startswith("HELO "):
+                    rec["ehlo_hosts"].append(text[5:].strip())
+                    self._send_reply(conn, 250, "backend.mopher.test")
+                elif upper == "STARTTLS" and self.allow_starttls and not rec["tls"]:
+                    if self.reject_starttls_reply:
+                        c, t = self.reject_starttls_reply
+                        self._send_reply(conn, c, t)
+                        continue
+                    conn.sendall(b"220 2.0.0 Ready to start TLS\r\n")
+                    conn = self.ssl_ctx.wrap_socket(conn, server_side=True)
+                    rec["tls"] = True
+                    rec["tls_version"] = conn.version()
+                    rec["sni"] = getattr(conn, "_recorded_sni", None)
+                    buf = b""
+                elif upper.startswith("XFORWARD "):
+                    rec["xforward"] = text
+                    self._send_reply(conn, 250, "2.0.0 Ok")
+                elif upper.startswith("MAIL FROM:"):
+                    m = re.match(r"MAIL FROM:<([^>]*)>(.*)", text, re.I)
+                    addr = m.group(1) if m else ""
+                    params = m.group(2).strip() if m else ""
+                    if not self.advertise_smtputf8 and "SMTPUTF8" in params.upper():
+                        self._send_reply(conn, 550, "5.6.7 SMTPUTF8 is not supported")
+                        cur_from = None
+                        cur_rcpts = []
+                        continue
+                    rej = self.reject_mail_from.get(addr.lower())
+                    if rej:
+                        self._send_reply(conn, rej[0], rej[1])
+                        cur_from = None
+                        cur_rcpts = []
+                    else:
+                        cur_from = addr
+                        cur_from_params = params
+                        cur_rcpts = []
+                        self._send_reply(conn, 250, "2.1.0 Ok")
+                elif upper.startswith("RCPT TO:"):
+                    m = re.match(r"RCPT TO:<([^>]*)>(.*)", text, re.I)
+                    addr = m.group(1) if m else ""
+                    params = m.group(2).strip() if m else ""
+                    rej = self.reject_rcpts.get(addr.lower())
+                    if rej:
+                        self._send_reply(conn, rej[0], rej[1])
+                    else:
+                        cur_rcpts.append((addr, params))
+                        self._send_reply(conn, 250, "2.1.5 Ok")
+                        drop_now = False
+                        with self.lock:
+                            if self.drop_next_after_rcpt > 0:
+                                self.drop_next_after_rcpt -= 1
+                                drop_now = True
+                        if drop_now:
+                            break
+                elif upper == "RSET":
+                    rec["rset_count"] += 1
+                    cur_from = None
+                    cur_from_params = ""
+                    cur_rcpts = []
+                    self._send_reply(conn, 250, "2.0.0 Ok")
+                elif upper == "DATA":
+                    rec["data_count"] += 1
+                    if self.reject_data_cmd:
+                        c, t = self.reject_data_cmd
+                        self._send_reply(conn, c, t)
+                        continue
+                    conn.sendall(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    raw_lines = []
+                    unstuffed_lines = []
+                    drop_mid = False
+                    with self.lock:
+                        if self.drop_next_mid_data:
+                            self.drop_next_mid_data = False
+                            drop_mid = True
+                    while True:
+                        dline, buf = self._readline(conn, buf)
+                        if dline is None:
+                            return
+                        if drop_mid and len(raw_lines) >= 1:
+                            return
+                        if dline == b".":
+                            break
+                        raw_lines.append(dline)
+                        if dline.startswith(b".."):
+                            unstuffed_lines.append(dline[1:])
+                        else:
+                            unstuffed_lines.append(dline)
+
+                    raw_msg = b"\r\n".join(unstuffed_lines) + b"\r\n"
+                    rej = self.reject_eom_fn(raw_msg) if self.reject_eom_fn else None
+                    if rej:
+                        self._send_reply(conn, rej[0], rej[1])
+                    else:
+                        hdr_part, _, body_part = raw_msg.partition(b"\r\n\r\n")
+                        with self.lock:
+                            qid = f"E2EQ{len(self.messages) + 1:05d}"
+                            msg_rec = {
+                                "qid": qid,
+                                "from": cur_from,
+                                "from_params": cur_from_params,
+                                "rcpts": [r[0] for r in cur_rcpts],
+                                "rcpt_params": list(cur_rcpts),
+                                "raw": raw_msg,
+                                "headers_raw": hdr_part,
+                                "body_raw": body_part,
+                                "proxy_v1": rec["proxy_v1"],
+                                "xforward": rec["xforward"],
+                                "tls": rec["tls"],
+                                "tls_version": rec["tls_version"],
+                                "sni": rec["sni"],
+                                "rset_count": rec["rset_count"],
+                            }
+                            self.messages.append(msg_rec)
+                            rec["transactions"].append(msg_rec)
+                        self._send_reply(conn, 250, f"2.0.0 Ok: queued as {qid}")
+                    cur_from = None
+                    cur_from_params = ""
+                    cur_rcpts = []
+                elif upper == "QUIT":
+                    self._send_reply(conn, 221, "2.0.0 Bye")
+                    break
+                else:
+                    self._send_reply(conn, 502, "5.5.1 Unknown command")
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self):
+        while not self.stop_evt.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def close(self):
+        self.stop_evt.set()
+        self.srv.close()
+        self.thread.join(timeout=2)
+
+
+class RawSMTPClient:
+    """Low-level SMTP/TLS client for precise wire-level client-side assertions."""
+
+    def __init__(self, port, implicit_tls=False, ssl_ctx=None, timeout=10.0, host="127.0.0.1"):
+        raw = socket.create_connection((host, port), timeout=timeout)
+        raw.settimeout(timeout)
+        if implicit_tls:
+            self.sock = ssl_ctx.wrap_socket(raw, server_hostname="localhost")
+        else:
+            self.sock = raw
+        self.buf = b""
+
+    def read_reply(self):
+        lines = []
+        code = 0
+        while True:
+            while b"\n" not in self.buf:
+                chunk = self.sock.recv(8192)
+                if not chunk:
+                    return code, lines
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\n", 1)
+            text = line.rstrip(b"\r").decode("utf-8", errors="replace")
+            lines.append(text)
+            if len(text) >= 3 and text[:3].isdigit():
+                code = int(text[:3])
+            if len(text) < 4 or text[3] != "-":
+                return code, lines
+
+    def send_raw(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self.sock.sendall(data)
+
+    def cmd(self, line):
+        self.send_raw(line + "\r\n")
+        return self.read_reply()
+
+    def starttls(self, ssl_ctx):
+        code, lines = self.cmd("STARTTLS")
+        assert code == 220, f"STARTTLS failed: {code} {lines}"
+        self.sock = ssl_ctx.wrap_socket(self.sock, server_hostname="localhost")
+        self.buf = b""
+        return code, lines
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class MopherProxyHarness:
+    """Manages a live mopherd instance with isolated temp config/spool/Valgrind log."""
+
+    def __init__(self, tmpdir, name, conf_body, acl_body,
+                 listen_port=None, smtps_port=None, listen_host="127.0.0.1"):
+        self.tmpdir = tmpdir
+        self.name = name
+        self.listen_port = listen_port
+        self.smtps_port = smtps_port
+        self.listen_host = listen_host
+        self.spool_dir = os.path.join(tmpdir, f"spool_{name}")
+        os.makedirs(self.spool_dir, exist_ok=True)
+        self.ctrl_sock = os.path.join(tmpdir, f"ctrl_{name}.sock")
+        self.conf_path = os.path.join(tmpdir, f"{name}.conf")
+        self.acl_path = os.path.join(tmpdir, f"{name}.acl")
+        self.vg_log = os.path.join(tmpdir, f"vg_{name}.log")
+        self.proc = None
+
+        with open(self.acl_path, "w") as f:
+            f.write(acl_body)
+        with open(self.conf_path, "w") as f:
+            f.write(
+                f'mopherd_user = "root"\n'
+                f'mopherd_group = "root"\n'
+                f'hostname = "proxy.mopher.test"\n'
+                f'daemon_name = "e2e-{name}"\n'
+                f'acl_path = "{self.acl_path}"\n'
+                f'control_socket = "unix:{self.ctrl_sock}"\n'
+                f'spool_dir = "{self.spool_dir}"\n'
+                f'rdns_lookup = 0\n'
+                f'mopher_header = 1\n'
+                + conf_body
+            )
+
+    def start(self):
+        cmd = []
+        if ENABLE_VALGRIND:
+            supp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "valgrind.supp")
+            cmd.extend([
+                "valgrind",
+                "--error-exitcode=99",
+                "--leak-check=full",
+                "--show-leak-kinds=definite",
+                "--errors-for-leak-kinds=definite",
+                "--track-origins=yes",
+                f"--log-file={self.vg_log}",
+            ])
+            if os.path.isfile(supp):
+                cmd.append(f"--suppressions={supp}")
+        cmd.extend([MOPHERD, "-f", "-c", self.conf_path])
+
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+
+        ports = [p for p in (self.listen_port, self.smtps_port) if p]
+        deadline = time.time() + (45.0 if ENABLE_VALGRIND else 10.0)
+        for p in ports:
+            while time.time() < deadline:
+                if self.proc.poll() is not None:
+                    out, err = self.proc.communicate()
+                    raise AssertionError(
+                        f"mopherd ({self.name}) exited early ({self.proc.returncode})\n"
+                        f"STDOUT:\n{out}\nSTDERR:\n{err}"
+                    )
+                try:
+                    with socket.create_connection((self.listen_host, p), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise AssertionError(f"Timed out waiting for mopherd ({self.name}) port {p}")
+
+    def stop(self):
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                out, err = self.proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                out, err = self.proc.communicate(timeout=5)
+                raise AssertionError(f"mopherd ({self.name}) hung on SIGTERM")
+            if self.proc.returncode != 0:
+                vg = ""
+                if ENABLE_VALGRIND and os.path.exists(self.vg_log):
+                    with open(self.vg_log, "r", errors="replace") as f:
+                        vg = "\nVALGRIND:\n" + f.read()
+                raise AssertionError(
+                    f"mopherd ({self.name}) exited {self.proc.returncode}\n"
+                    f"STDOUT:\n{out}\nSTDERR:\n{err}{vg}"
+                )
+            if ENABLE_VALGRIND and os.path.exists(self.vg_log):
+                with open(self.vg_log, "r", errors="replace") as f:
+                    text = f.read()
+                m = re.search(r"ERROR SUMMARY:\s*(\d+)\s+errors", text)
+                if not m or int(m.group(1)) != 0:
+                    raise AssertionError(f"Valgrind errors for {self.name}:\n{text}")
+        self.proc = None
+
+
+# =============================================================================
+# Suite 1: Core Two-Sided Protocol, Lazy Backend, Stage Rejects, Mutations, Spool
+# =============================================================================
+
+class TestProxyCoreTwoSided(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_core_")
+        cls.pki = generate_pki(cls.tmp.name)
+        cls.backend = RecordingBackendMTA(allow_xforward=True)
+        cls.listen_port = get_free_port()
+        cls.smtps_port = get_free_port()
+
+        conf = f"""
+listen_socket = "inet:{cls.listen_port}@127.0.0.1"
+smtps_socket = "inet:{cls.smtps_port}@127.0.0.1"
+backend_socket = "inet:{cls.backend.port}@127.0.0.1"
+backend_xforward = 1
+tls_cert = "{cls.pki['srv_crt']}"
+tls_key = "{cls.pki['srv_key']}"
+tls_ca = "{cls.pki['ca_crt']}"
+tls_verify_client = 1
+message_memory_limit = 2048
+message_max_size = 262144
+max_connections = 64
+max_connections_per_ip = 32
+tarpit_progress_interval = 1
+"""
+        acl = """
+helo helo == "reject-helo.bad" reject reply "550" xcode "5.7.1" message "Bad HELO rejected"
+helo continue
+
+unknown unknown_command == "REJECTME" reject reply "550" xcode "5.5.0" message "Blocked unknown cmd"
+unknown continue
+
+envfrom envfrom_addr == "reject-from@bad.test" reject reply "550" xcode "5.7.1" message "Sender blocked"
+envfrom envfrom_addr == "tarpit-abort@test" tarpit 8s
+envfrom envfrom_addr == "tarpit-short@test" tarpit 1s
+envfrom continue
+
+envrcpt envrcpt_addr == "mopher-block@example.org" reject reply "550" xcode "5.7.1" message "Blocked by mopher envrcpt"
+envrcpt continue
+
+data envrcpt_addr == "reject-data@example.org" reject reply "554" xcode "5.7.1" message "Rejected at DATA"
+data continue
+
+header header_name == "X-Reject-Header" reject reply "550" xcode "5.7.1" message "Bad header"
+header continue
+
+eoh subject == "REJECT-EOH" reject reply "550" xcode "5.7.1" message "Rejected at EOH"
+eoh continue
+
+body envrcpt_addr == "reject-body@example.org" reject reply "550" xcode "5.7.1" message "Rejected at BODY"
+body continue
+
+eom envrcpt_addr == "reject-eom@example.org" reject reply "550" xcode "5.7.1" message "Rejected at EOM"
+eom envrcpt_addr == "discard@example.org" discard
+eom envrcpt_addr == "add-rcpt-only@example.org" add rcpt "cc-added@example.org"
+eom envrcpt_addr == "rewrite-env@example.org" change from "new-from@mopher.test"
+eom envrcpt_addr == "rewrite-env@example.org" add rcpt "final-rcpt@example.org"
+eom envrcpt_addr == "rewrite-env@example.org" delete rcpt "<rewrite-env@example.org>"
+eom envrcpt_addr == "replace-body@example.org" change body "Completely replaced body.\r\n"
+eom envrcpt_addr == "hdr-ops@example.org" insert header "X-Inserted-Top" value "top0" index 0
+eom envrcpt_addr == "hdr-ops@example.org" change header "X-Dup" value "SECOND-MOD" index 2
+eom envrcpt_addr == "hdr-ops@example.org" delete header "X-Dup"
+eom envrcpt_addr == "hdr-ops@example.org" add header "X-Added-End" value "tail"
+eom add header "X-Proxy-Proto" value protocol
+eom add header "X-Proxy-Daemon" value daemon_name
+eom add header "X-Proxy-Tarpit" value cast(STRING, tarpit_delayed)
+eom tls_active == 1 add header "X-TLS-Ver" value tls_version
+eom tls_active == 1 add header "X-TLS-Verify" value tls_verify
+eom !(tls_cert_subject is null) add header "X-TLS-Subj" value tls_cert_subject
+eom accept
+"""
+        cls.harness = MopherProxyHarness(
+            cls.tmp.name, "core", conf, acl,
+            listen_port=cls.listen_port, smtps_port=cls.smtps_port,
+        )
+        cls.harness.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.harness.stop()
+        cls.backend.close()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.backend.reset_records()
+        self.backend.reject_rcpts.clear()
+        self.backend.reject_mail_from.clear()
+        self.backend.reject_data_cmd = None
+        self.backend.reject_eom_fn = None
+        self.backend.drop_next_after_rcpt = 0
+        self.backend.drop_next_mid_data = False
+
+    def test_01_early_rejects_never_contact_backend(self):
+        """Rejects at HELO, UNKNOWN, MAIL FROM, and mopher ENV-RCPT must make 0 backend connections."""
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            code, _ = cli.read_reply()
+            self.assertEqual(code, 220)
+
+            # HELO reject
+            code, lines = cli.cmd("EHLO reject-helo.bad")
+            self.assertEqual(code, 550)
+            self.assertIn("Bad HELO rejected", lines[0])
+
+            # Good EHLO
+            code, _ = cli.cmd("EHLO good.client")
+            self.assertEqual(code, 250)
+
+            # UNKNOWN command default 502 and ACL 550
+            code, _ = cli.cmd("BOGUSCMD arg")
+            self.assertEqual(code, 502)
+            code, lines = cli.cmd("REJECTME")
+            self.assertEqual(code, 550)
+            self.assertIn("Blocked unknown cmd", lines[0])
+
+            # MAIL FROM reject
+            code, lines = cli.cmd("MAIL FROM:<reject-from@bad.test>")
+            self.assertEqual(code, 550)
+            self.assertIn("Sender blocked", lines[0])
+
+            # Good MAIL FROM, then mopher-rejected RCPT TO
+            code, _ = cli.cmd("MAIL FROM:<ok@good.test>")
+            self.assertEqual(code, 250)
+            code, lines = cli.cmd("RCPT TO:<mopher-block@example.org>")
+            self.assertEqual(code, 550)
+            self.assertIn("Blocked by mopher envrcpt", lines[0])
+
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        # Backend side assertion: ZERO connections ever opened!
+        self.assertEqual(self.backend.conn_count, 0)
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_02_mixed_live_rcpt_validation_both_sides(self):
+        """Mix of mopher-rejected, backend-550, backend-452, and valid recipients in one tx."""
+        self.backend.reject_rcpts["unknown@example.org"] = (550, "5.1.1 User unknown")
+        self.backend.reject_rcpts["full@example.org"] = (452, "4.2.2 Mailbox full")
+
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.cmd("EHLO mixed.client")[0], 250)
+            self.assertEqual(cli.cmd("MAIL FROM:<sender@example.com> BODY=8BITMIME SMTPUTF8")[0], 250)
+
+            # 1. Blocked by mopher -> backend must never see this recipient
+            c, l = cli.cmd("RCPT TO:<mopher-block@example.org>")
+            self.assertEqual(c, 550)
+            self.assertEqual(self.backend.conn_count, 0)
+
+            # 2. First allowed by mopher -> triggers backend connect, rejected 550 by backend
+            c, l = cli.cmd("RCPT TO:<unknown@example.org>")
+            self.assertEqual(c, 550)
+            self.assertIn("User unknown", l[0])
+            self.assertEqual(self.backend.conn_count, 1)
+
+            # 3. Tempfailed 452 by backend on same connection
+            c, l = cli.cmd("RCPT TO:<full@example.org>")
+            self.assertEqual(c, 452)
+            self.assertIn("Mailbox full", l[0])
+
+            # 4 & 5. Accepted by backend with ESMTP params preserved
+            self.assertEqual(cli.cmd("RCPT TO:<alice@example.org> NOTIFY=FAILURE")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<bob@example.org>")[0], 250)
+
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("From: sender@example.com\r\nSubject: Mixed\r\n\r\nHello\r\n.\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 250)
+            self.assertIn("E2EQ00001", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        # Backend side verification
+        self.assertEqual(self.backend.conn_count, 1)
+        self.assertEqual(len(self.backend.messages), 1)
+        be_conn = self.backend.connections[0]
+        rcpt_cmds = [line for verb, line in be_conn["commands"] if verb == "RCPT"]
+        self.assertFalse(any("mopher-block" in r for r in rcpt_cmds))
+        self.assertEqual(len(rcpt_cmds), 4)
+
+        msg = self.backend.messages[0]
+        self.assertEqual(msg["from"], "sender@example.com")
+        self.assertIn("BODY=8BITMIME", msg["from_params"])
+        self.assertIn("SMTPUTF8", msg["from_params"])
+        self.assertEqual(msg["rcpts"], ["alice@example.org", "bob@example.org"])
+        self.assertEqual(msg["rcpt_params"][0], ("alice@example.org", "NOTIFY=FAILURE"))
+        self.assertIn("ADDR=127.0.0.1", msg["xforward"])
+
+    def test_03_backend_mail_from_rejection_at_first_rcpt(self):
+        """Backend MAIL FROM rejection is relayed cleanly at first RCPT TO; no DATA."""
+        self.backend.reject_mail_from["be-bad@example.com"] = (550, "5.1.8 Bad sender domain")
+
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO client.test")
+            # Mopher accepts MAIL FROM lazily
+            self.assertEqual(cli.cmd("MAIL FROM:<be-bad@example.com>")[0], 250)
+            # First RCPT TO replays MAIL FROM to backend -> backend rejects MAIL FROM
+            c, l = cli.cmd("RCPT TO:<alice@example.org>")
+            self.assertEqual(c, 550)
+            self.assertIn("Bad sender domain", l[0])
+            # Subsequent RCPT TO in same failed tx also returns the error cleanly
+            c2, _ = cli.cmd("RCPT TO:<bob@example.org>")
+            self.assertEqual(c2, 550)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        self.assertEqual(self.backend.conn_count, 1)
+        self.assertEqual(self.backend.connections[0]["data_count"], 0)
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_04_stage_rejects_and_discard_never_send_data_to_backend(self):
+        """Rejects at DATA, HEADER, EOH, BODY, EOM and DISCARD must NEVER send DATA to backend."""
+        cases = [
+            ("reject-data@example.org", "Subject: X\r\n\r\nBody\r\n", 554, "Rejected at DATA", True),
+            ("ok@example.org", "X-Reject-Header: boom\r\nSubject: X\r\n\r\nBody\r\n", 550, "Bad header", False),
+            ("ok@example.org", "Subject: REJECT-EOH\r\n\r\nBody\r\n", 550, "Rejected at EOH", False),
+            ("reject-body@example.org", "Subject: X\r\n\r\nBody\r\n", 550, "Rejected at BODY", False),
+            ("reject-eom@example.org", "Subject: X\r\n\r\nBody\r\n", 550, "Rejected at EOM", False),
+            ("discard@example.org", "Subject: X\r\n\r\nDrop silently\r\n", 250, "Ok", False),
+        ]
+
+        for rcpt, payload, exp_code, exp_text, reject_before_354 in cases:
+            self.backend.reset_records()
+            cli = RawSMTPClient(self.listen_port)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO stage.test")
+                self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                self.assertEqual(cli.cmd(f"RCPT TO:<{rcpt}>")[0], 250)
+                c, l = cli.cmd("DATA")
+                if reject_before_354:
+                    self.assertEqual(c, exp_code)
+                    self.assertIn(exp_text, l[0])
+                else:
+                    self.assertEqual(c, 354)
+                    cli.send_raw(payload + ".\r\n")
+                    c, l = cli.read_reply()
+                    self.assertEqual(c, exp_code, f"Stage case {rcpt}: got {c} {l}")
+                    self.assertIn(exp_text, l[0])
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+
+            # Backend saw RCPT TO, but NEVER received DATA or any message
+            self.assertEqual(self.backend.conn_count, 1)
+            self.assertEqual(self.backend.connections[0]["data_count"], 0, f"Backend got DATA for {rcpt}!")
+            self.assertEqual(len(self.backend.messages), 0)
+            self.assertEqual(os.listdir(self.harness.spool_dir), [])
+
+    def test_05_eom_envelope_and_content_mutations_both_sides(self):
+        """Verify add_rcpt (no RSET), change_from+del_rcpt (with RSET), header ops, and body replace."""
+        # A. add_rcpt only: must append RCPT TO WITHOUT sending RSET to backend
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("addrcpt.test")
+            smtp.sendmail("a@example.com", ["add-rcpt-only@example.org"],
+                          "Subject: AddRcpt\r\n\r\nBody\r\n")
+        self.assertEqual(len(self.backend.messages), 1)
+        m = self.backend.messages[-1]
+        self.assertEqual(m["rset_count"], 0, "add_rcpt alone should NOT trigger RSET")
+        self.assertEqual(m["rcpts"], ["add-rcpt-only@example.org", "cc-added@example.org"])
+
+        # B. change_from + add_rcpt + del_rcpt: must RSET and replay modified envelope
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("rewrite.test")
+            smtp.sendmail("orig@example.com", ["rewrite-env@example.org"],
+                          "Subject: Rewrite\r\n\r\nBody\r\n")
+        m = self.backend.messages[-1]
+        self.assertEqual(m["rset_count"], 1, "change_from/del_rcpt must RSET and replay")
+        self.assertEqual(m["from"], "new-from@mopher.test")
+        self.assertEqual(m["rcpts"], ["final-rcpt@example.org"])
+
+        # C. Header insert/change/delete/add ordering
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("hdrs.test")
+            smtp.sendmail(
+                "a@example.com", ["hdr-ops@example.org"],
+                "X-Dup: first\r\nSubject: Hdrs\r\nX-Dup: second\r\n\r\nBody\r\n",
+            )
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertTrue(hdrs.startswith("Received: from hdrs.test"))
+        self.assertIn("X-Inserted-Top: top0\r\n", hdrs)
+        self.assertNotIn("X-Dup: first", hdrs)
+        self.assertIn("X-Dup: SECOND-MOD\r\n", hdrs)
+        self.assertIn("X-Added-End: tail\r\n", hdrs)
+        self.assertLess(hdrs.index("X-Inserted-Top"), hdrs.index("Subject: Hdrs"))
+        self.assertLess(hdrs.index("Subject: Hdrs"), hdrs.index("X-Added-End"))
+
+        # D. Replace body
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("body.test")
+            smtp.sendmail("a@example.com", ["replace-body@example.org"],
+                          "Subject: Body\r\n\r\nOld body text\r\n")
+        self.assertEqual(self.backend.messages[-1]["body_raw"], b"Completely replaced body.\r\n")
+
+    def test_06_multi_message_rset_and_client_abort_mid_data(self):
+        """Multi-message connection with RSET + abrupt disconnect mid-DATA leaves backend clean."""
+        # Multi-message on one client TCP connection: msg1 delivered, msg2 RSET, msg3 delivered
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO multi.test")
+            # Msg 1
+            self.assertEqual(cli.cmd("MAIL FROM:<m1@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<r1@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: M1\r\n\r\nOne\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            # Msg 2 aborted via RSET after RCPT TO
+            self.assertEqual(cli.cmd("MAIL FROM:<m2@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<r2@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("RSET")[0], 250)
+            # Msg 3 delivered cleanly
+            self.assertEqual(cli.cmd("MAIL FROM:<m3@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<r3@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: M3\r\n\r\nThree\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        self.assertEqual(len(self.backend.messages), 2)
+        self.assertEqual([m["from"] for m in self.backend.messages], ["m1@example.com", "m3@example.com"])
+
+        # Abrupt hangup mid-DATA on a disk-spilled body -> backend gets NO DATA & spool is empty
+        self.backend.reset_records()
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO abort.test")
+            cli.cmd("MAIL FROM:<abort@example.com>")
+            cli.cmd("RCPT TO:<r@example.org>")
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: Partial\r\n\r\n" + ("X" * 70 + "\r\n") * 60)
+        finally:
+            cli.close()
+        time.sleep(0.2)
+        self.assertEqual(len(self.backend.messages), 0)
+        self.assertEqual(self.backend.connections[0]["data_count"], 0)
+        self.assertEqual(os.listdir(self.harness.spool_dir), [])
+
+    def test_07_disk_spill_dot_stuffing_and_size_limits(self):
+        """Verify RAM vs disk-spill byte integrity, dot-stuffing, and SIZE/DATA limits."""
+        # Small RAM message (< 2048 bytes) with leading dots
+        small_body = b".one\r\n..two\r\n...three\r\nplain\r\n"
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("ram.test")
+            smtp.sendmail("a@example.com", ["b@example.org"],
+                          b"Subject: RAM\r\n\r\n" + small_body)
+        self.assertEqual(self.backend.messages[-1]["body_raw"], small_body)
+
+        # Large disk-spilled message (> 2048 bytes, ~64 KiB) with folded headers & dots
+        lines = [f"Line-{i:04d}-" + ("Z" * 64) for i in range(800)]
+        lines.insert(400, ".mid-dot-line")
+        lines.insert(401, "..mid-double-dot")
+        big_body = ("\r\n".join(lines) + "\r\n").encode("ascii")
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=15) as smtp:
+            smtp.ehlo("disk.test")
+            smtp.sendmail(
+                "a@example.com", ["b@example.org"],
+                b"Subject: Folded\r\n Subject Line\r\n\r\n" + big_body,
+            )
+        self.assertEqual(self.backend.messages[-1]["body_raw"], big_body)
+        self.assertIn(b"Subject: Folded\r\n Subject Line\r\n", self.backend.messages[-1]["headers_raw"])
+        self.assertEqual(os.listdir(self.harness.spool_dir), [])
+
+        # Oversized DATA without SIZE param (> 262144 bytes) rejected with 552, backend never gets DATA
+        self.backend.reset_records()
+        huge_body = ("W" * 100 + "\r\n") * 3000  # ~306 KiB > 256 KiB
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO huge.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<a@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: TooBig\r\n\r\n" + huge_body + ".\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 552, f"Expected 552 on oversized DATA, got {c} {l}")
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(self.backend.connections[0]["data_count"], 0)
+        self.assertEqual(len(self.backend.messages), 0)
+        self.assertEqual(os.listdir(self.harness.spool_dir), [])
+
+    def test_08_backend_errors_idle_drop_and_mid_data_drop(self):
+        """Backend DATA reject, EOM reject, idle drop recovery, and mid-DATA drop."""
+        # A. Backend rejects DATA command with 451
+        self.backend.reject_data_cmd = (451, "4.3.0 Backend DATA busy")
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO d.test")
+            cli.cmd("MAIL FROM:<a@example.com>")
+            cli.cmd("RCPT TO:<b@example.org>")
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: X\r\n\r\nBody\r\n.\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 451)
+            self.assertIn("Backend DATA busy", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.backend.reject_data_cmd = None
+
+        # B. Backend rejects at EOM with 554
+        self.backend.reject_eom_fn = lambda raw: (554, "5.7.1 Backend policy reject")
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO eom.test")
+            cli.cmd("MAIL FROM:<a@example.com>")
+            cli.cmd("RCPT TO:<b@example.org>")
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: X\r\n\r\nBody\r\n.\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 554)
+            self.assertIn("Backend policy reject", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.backend.reject_eom_fn = None
+
+        # C. Backend drops idle connection after RCPT TO -> transparent reconnect + replay
+        self.backend.reset_records()
+        self.backend.drop_next_after_rcpt = 1
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("idledrop.test")
+            smtp.sendmail("a@example.com", ["b@example.org"],
+                          "Subject: Reconnect\r\n\r\nRecovered!\r\n")
+        self.assertEqual(self.backend.conn_count, 2, "Expected reconnect after idle drop")
+        self.assertEqual(len(self.backend.messages), 1)
+        self.assertEqual(self.backend.messages[0]["body_raw"], b"Recovered!\r\n")
+
+        # D. Backend drops mid-DATA transfer -> client receives 451 (NEVER 250!)
+        self.backend.reset_records()
+        self.backend.drop_next_mid_data = True
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO middrop.test")
+            cli.cmd("MAIL FROM:<a@example.com>")
+            cli.cmd("RCPT TO:<b@example.org>")
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: MidDrop\r\n\r\nLine1\r\nLine2\r\n.\r\n")
+            c, _ = cli.read_reply()
+            self.assertEqual(c, 451, f"Expected 451 on backend mid-DATA drop, got {c}")
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_09_client_starttls_rfc3207_reset_smtps_and_mtls(self):
+        """Client STARTTLS (RFC 3207 reset), implicit SMTPS, and client mTLS cert symbols."""
+        # A. STARTTLS with client cert + RFC 3207 pre-TLS MAIL FROM reset
+        mtls_ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+        mtls_ctx.load_cert_chain(self.pki["cli_crt"], self.pki["cli_key"])
+
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO pre-tls.test")
+            # Start a tx BEFORE STARTTLS — RFC 3207 requires discarding it on STARTTLS
+            self.assertEqual(cli.cmd("MAIL FROM:<pre@example.com>")[0], 250)
+            cli.starttls(mtls_ctx)
+            # RCPT TO without new MAIL FROM must fail 503 because pre-TLS state was cleared
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 503)
+            self.assertEqual(cli.cmd("EHLO post-tls.test")[0], 250)
+            self.assertEqual(cli.cmd("MAIL FROM:<tls@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: mTLS\r\n\r\nClient cert verified.\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-Proxy-Proto: ESMTPS\r\n", hdrs)
+        self.assertIn("X-TLS-Ver: TLSv1.", hdrs)
+        self.assertIn("X-TLS-Verify: OK\r\n", hdrs)
+        self.assertIn("X-TLS-Subj: /CN=client.mopher.test\r\n", hdrs)
+
+        # B. Implicit SMTPS without client cert -> tls_verify == NONE
+        no_cert_ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+        cli = RawSMTPClient(self.smtps_port, implicit_tls=True, ssl_ctx=no_cert_ctx)
+        try:
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.cmd("EHLO smtps.test")[0], 250)
+            self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: SMTPS\r\n\r\nImplicit.\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-Proxy-Proto: ESMTPS\r\n", hdrs)
+        self.assertIn("X-TLS-Verify: NONE\r\n", hdrs)
+        self.assertNotIn("X-TLS-Subj:", hdrs)
+
+    def test_10_tarpit_delay_and_early_disconnect_abort(self):
+        """Tarpit delays delivery and records tarpit_delayed; client hangup aborts tarpit early."""
+        t0 = time.monotonic()
+        with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=10) as smtp:
+            smtp.ehlo("tarpit.test")
+            smtp.sendmail("tarpit-short@test", ["b@example.org"],
+                          "Subject: Tarpit\r\n\r\nDelayed.\r\n")
+        elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, 0.9)
+        self.assertIn(b"X-Proxy-Tarpit: 1\r\n", self.backend.messages[-1]["headers_raw"])
+
+        # Early client disconnect during 8s tarpit must abort quickly with 0 backend conns
+        self.backend.reset_records()
+        cli = RawSMTPClient(self.listen_port)
+        cli.read_reply()
+        cli.cmd("EHLO abort-tarpit.test")
+        cli.send_raw("MAIL FROM:<tarpit-abort@test>\r\n")
+        time.sleep(0.2)
+        cli.close()
+        time.sleep(1.5)
+        self.assertEqual(self.backend.conn_count, 0)
+
+    def test_11_concurrent_two_sided_stress(self):
+        """16 concurrent threads mixing plaintext, STARTTLS, SMTPS, RAM & disk-spilled bodies."""
+        ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+        errors = []
+
+        def worker(i):
+            try:
+                body = (f"W{i:02d}-" + "M" * 60 + "\r\n") * (60 if i % 2 == 0 else 4)
+                msg = f"From: w{i}@example.com\r\nSubject: Stress {i}\r\n\r\n{body}"
+                if i % 3 == 0:
+                    with smtplib.SMTP_SSL("127.0.0.1", self.smtps_port, timeout=20, context=ctx) as s:
+                        s.ehlo(f"w{i}.test")
+                        s.sendmail(f"w{i}@example.com", [f"r{i}@example.org"], msg)
+                else:
+                    with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=20) as s:
+                        s.ehlo(f"w{i}.test")
+                        if i % 3 == 1:
+                            s.starttls(context=ctx)
+                            s.ehlo(f"w{i}.test")
+                        s.sendmail(f"w{i}@example.com", [f"r{i}@example.org"], msg)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [], f"Concurrent failures: {errors}")
+        self.assertEqual(len(self.backend.messages), 16)
+        received_senders = {m["from"] for m in self.backend.messages}
+        self.assertEqual(received_senders, {f"w{i}@example.com" for i in range(16)})
+        self.assertEqual(os.listdir(self.harness.spool_dir), [])
+
+
+# =============================================================================
+# Suite 2: Backend TLS Modes (STARTTLS, Implicit, Opportunistic, Bad Cert Verify)
+# =============================================================================
+
+class TestBackendTLSAndFailover(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_betls_")
+        cls.pki = generate_pki(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _run_proxy_case(self, name, conf_extra, be_list):
+        listen_port = get_free_port()
+        if len(be_list) == 1:
+            be_cfg = f'backend_socket = "inet:{be_list[0]}@127.0.0.1"\n'
+        else:
+            items = ", ".join(f'"inet:{p}@127.0.0.1"' for p in be_list)
+            be_cfg = f'backend_socket = ( {items} )\n'
+        conf = (
+            f'listen_socket = "inet:{listen_port}@127.0.0.1"\n'
+            + be_cfg
+            + conf_extra
+        )
+        h = MopherProxyHarness(self.tmp.name, name, conf, "eom accept\n", listen_port=listen_port)
+        h.start()
+        return h
+
+    def test_backend_starttls_with_proxy_and_xforward(self):
+        be = RecordingBackendMTA(
+            cert_path=self.pki["srv_crt"], key_path=self.pki["srv_key"],
+            allow_starttls=True, expect_proxy=True, allow_xforward=True,
+        )
+        h = self._run_proxy_case("be_starttls", f"""
+backend_tls = "starttls"
+backend_tls_ca = "{self.pki['ca_crt']}"
+backend_tls_sni = "localhost"
+backend_tls_verify = 1
+backend_proxy_protocol = 1
+backend_xforward = 1
+""", [be.port])
+        try:
+            with smtplib.SMTP("127.0.0.1", h.listen_port, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: STLS\r\n\r\nHi\r\n")
+            self.assertEqual(len(be.messages), 1)
+            m = be.messages[0]
+            self.assertTrue(m["tls"])
+            self.assertEqual(m["sni"], "localhost")
+            self.assertTrue(m["proxy_v1"].startswith("PROXY TCP4 127.0.0.1 127.0.0.1 "))
+            self.assertIn("ADDR=127.0.0.1", m["xforward"])
+            # Ensure XFORWARD occurred AFTER STARTTLS in backend command trace
+            verbs = [v for v, _ in be.connections[0]["commands"]]
+            self.assertLess(verbs.index("STARTTLS"), verbs.index("XFORWARD"))
+        finally:
+            h.stop()
+            be.close()
+
+    def test_backend_implicit_tls(self):
+        be = RecordingBackendMTA(
+            cert_path=self.pki["srv_crt"], key_path=self.pki["srv_key"],
+            implicit_tls=True, expect_proxy=False, allow_xforward=False,
+        )
+        h = self._run_proxy_case("be_implicit", f"""
+backend_tls = "implicit"
+backend_tls_ca = "{self.pki['ca_crt']}"
+backend_tls_sni = "localhost"
+backend_tls_verify = 1
+""", [be.port])
+        try:
+            with smtplib.SMTP("127.0.0.1", h.listen_port, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: Impl\r\n\r\nHi\r\n")
+            self.assertEqual(len(be.messages), 1)
+            self.assertTrue(be.messages[0]["tls"])
+            self.assertEqual(be.messages[0]["sni"], "localhost")
+            self.assertNotIn("STARTTLS", [v for v, _ in be.connections[0]["commands"]])
+        finally:
+            h.stop()
+            be.close()
+
+    def test_backend_opportunistic_tls_fallback_to_plaintext(self):
+        be_plain = RecordingBackendMTA(allow_starttls=False, allow_xforward=False)
+        h = self._run_proxy_case("be_opp", f"""
+backend_tls = "opportunistic"
+backend_tls_ca = "{self.pki['ca_crt']}"
+backend_tls_verify = 1
+""", [be_plain.port])
+        try:
+            with smtplib.SMTP("127.0.0.1", h.listen_port, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: Opp\r\n\r\nHi\r\n")
+            self.assertEqual(len(be_plain.messages), 1)
+            self.assertFalse(be_plain.messages[0]["tls"])
+        finally:
+            h.stop()
+            be_plain.close()
+
+    def test_backend_tls_verify_rejects_untrusted_cert(self):
+        be_bad = RecordingBackendMTA(
+            cert_path=self.pki["bad_crt"], key_path=self.pki["bad_key"],
+            allow_starttls=True, allow_xforward=False,
+        )
+        h = self._run_proxy_case("be_badcert", f"""
+backend_tls = "starttls"
+backend_tls_ca = "{self.pki['ca_crt']}"
+backend_tls_sni = "localhost"
+backend_tls_verify = 1
+""", [be_bad.port])
+        try:
+            cli = RawSMTPClient(h.listen_port)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO c.test")
+                self.assertEqual(cli.cmd("MAIL FROM:<a@example.com>")[0], 250)
+                c, l = cli.cmd("RCPT TO:<b@example.org>")
+                self.assertEqual(c, 451, f"Expected 451 on untrusted backend cert, got {c} {l}")
+                self.assertIn("4.7.5", l[0])
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(len(be_bad.messages), 0)
+        finally:
+            h.stop()
+            be_bad.close()
+
+    def test_backend_failover_and_per_ip_connection_limit(self):
+        """Dead first backend fails over to live second backend; 4th concurrent IP conn gets 421."""
+        dead_port = get_free_port()  # nothing listening here
+        be_live = RecordingBackendMTA()
+        h = self._run_proxy_case("be_failover", """
+connect_timeout = 2
+connect_retries = 1
+max_connections_per_ip = 3
+""", [dead_port, be_live.port])
+        try:
+            # 1. Round-robin failover from dead_port to be_live
+            with smtplib.SMTP("127.0.0.1", h.listen_port, timeout=10) as s:
+                s.ehlo("fo.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: FO\r\n\r\nOk\r\n")
+            self.assertEqual(len(be_live.messages), 1)
+
+            # 2. Per-IP concurrency limit (3 allowed, 4th gets immediate 421)
+            held = []
+            try:
+                for _ in range(3):
+                    c = RawSMTPClient(h.listen_port)
+                    self.assertEqual(c.read_reply()[0], 220)
+                    held.append(c)
+
+                c4 = RawSMTPClient(h.listen_port)
+                try:
+                    code, lines = c4.read_reply()
+                    self.assertEqual(code, 421, f"Expected 421 on 4th conn, got {code} {lines}")
+                finally:
+                    c4.close()
+            finally:
+                for c in held:
+                    c.close()
+
+            # After closing held sockets, a new connection succeeds
+            time.sleep(0.2)
+            c5 = RawSMTPClient(h.listen_port)
+            try:
+                self.assertEqual(c5.read_reply()[0], 220)
+                c5.cmd("QUIT")
+            finally:
+                c5.close()
+        finally:
+            h.stop()
+            be_live.close()
+
+
+# =============================================================================
+# Suite 3: SMTP MTA Interoperability Cases (2011-2026 Audit Coverage)
+# =============================================================================
+
+def _dkim_sign_simple_simple(tmpdir, privkey_path, headers_list, body_bytes,
+                             domain="dkim.example.test", selector="sel1"):
+    """
+    Create a genuine RFC 6376 DKIM-Signature (rsa-sha256, c=simple/simple)
+    signing the given headers and raw body bytes via openssl.
+    """
+    # RFC 6376 simple body canonicalization: strip trailing empty CRLF lines, ensure 1 CRLF
+    canon_body = body_bytes
+    while canon_body.endswith(b"\r\n\r\n"):
+        canon_body = canon_body[:-2]
+    if not canon_body.endswith(b"\r\n"):
+        canon_body += b"\r\n"
+    bh = base64.b64encode(hashlib.sha256(canon_body).digest()).decode("ascii")
+
+    h_names = ":".join(k.lower() for k, _ in headers_list)
+    dkim_stub = (
+        f"DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; "
+        f"d={domain}; s={selector}; h={h_names}; bh={bh}; b="
+    )
+
+    signed_data = b"".join(
+        f"{k}: {v}\r\n".encode("utf-8") for k, v in headers_list
+    ) + dkim_stub.encode("ascii")
+
+    data_path = os.path.join(tmpdir, "dkim_sign_input.bin")
+    sig_path = os.path.join(tmpdir, "dkim_sig.bin")
+    with open(data_path, "wb") as f:
+        f.write(signed_data)
+    run_cmd(["openssl", "dgst", "-sha256", "-sign", privkey_path, "-out", sig_path, data_path])
+    with open(sig_path, "rb") as f:
+        sig_b64 = base64.b64encode(f.read()).decode("ascii")
+
+    return dkim_stub + sig_b64
+
+
+def _dkim_verify_simple_simple(tmpdir, pubkey_path, raw_msg):
+    """
+    Verify an RFC 6376 DKIM-Signature (c=simple/simple) against raw message bytes
+    as received on the backend MTA, even after proxy prepended Received/X-Mopher headers.
+    """
+    hdr_block, sep, body = raw_msg.partition(b"\r\n\r\n")
+    assert sep == b"\r\n\r\n", "Missing header/body separator"
+
+    # Parse raw headers preserving exact bytes (unfolding continuation lines)
+    raw_lines = hdr_block.split(b"\r\n")
+    headers = []
+    for ln in raw_lines:
+        if ln.startswith((b" ", b"\t")) and headers:
+            headers[-1] = (headers[-1][0], headers[-1][1] + b"\r\n" + ln)
+        else:
+            name, _, _ = ln.partition(b":")
+            headers.append((name.decode("ascii", errors="replace"), ln))
+
+    dkim_raw = None
+    for name, raw_ln in headers:
+        if name.lower() == "dkim-signature":
+            dkim_raw = raw_ln
+            break
+    assert dkim_raw is not None, "DKIM-Signature header missing on backend"
+
+    dkim_str = dkim_raw.decode("ascii")
+    m_h = re.search(r"\bh=([^;]+)", dkim_str)
+    m_bh = re.search(r"\bbh=([^;]+)", dkim_str)
+    m_b = re.search(r"\bb=([A-Za-z0-9+/=\s]+)$", dkim_str)
+    assert m_h and m_bh and m_b, f"Malformed DKIM-Signature: {dkim_str}"
+
+    # 1. Verify body hash (bh=)
+    canon_body = body
+    while canon_body.endswith(b"\r\n\r\n"):
+        canon_body = canon_body[:-2]
+    if not canon_body.endswith(b"\r\n"):
+        canon_body += b"\r\n"
+    actual_bh = base64.b64encode(hashlib.sha256(canon_body).digest()).decode("ascii")
+    assert actual_bh == m_bh.group(1).strip(), (
+        f"DKIM body hash mismatch! expected={m_bh.group(1).strip()} actual={actual_bh}"
+    )
+
+    # 2. Reconstruct signed header bytes in h= order (bottom-up per RFC 6376) + stripped DKIM header
+    remaining = list(headers)
+    signed_parts = []
+    for want in [x.strip().lower() for x in m_h.group(1).split(":")]:
+        for idx in range(len(remaining) - 1, -1, -1):
+            if remaining[idx][0].lower() == want:
+                signed_parts.append(remaining.pop(idx)[1] + b"\r\n")
+                break
+    dkim_no_b = re.sub(r"(\bb=)[A-Za-z0-9+/=\s]+$", r"\1", dkim_str).encode("ascii")
+    verify_input = b"".join(signed_parts) + dkim_no_b
+
+    sig_bytes = base64.b64decode(re.sub(r"\s+", "", m_b.group(1)))
+    in_path = os.path.join(tmpdir, "dkim_verify_input.bin")
+    sig_path = os.path.join(tmpdir, "dkim_verify_sig.bin")
+    with open(in_path, "wb") as f:
+        f.write(verify_input)
+    with open(sig_path, "wb") as f:
+        f.write(sig_bytes)
+
+    res = run_cmd(
+        ["openssl", "dgst", "-sha256", "-verify", pubkey_path, "-signature", sig_path, in_path],
+        check=False,
+    )
+    assert res.returncode == 0, f"DKIM RSA verification failed: {res.stdout} {res.stderr}"
+
+
+class TestSMTPInteropCases(unittest.TestCase):
+    """
+    Tests covering relevant documented SMTP MTA interoperability cases
+    (framing, smuggling, DKIM preservation, BDAT/DATA, pipelining, envelope
+    parsing, SMTPUTF8, reply codes, exact size accounting, TLS negotiation, IPv6).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_interop_")
+        cls.pki = generate_pki(cls.tmp.name)
+        cls.backend = RecordingBackendMTA(allow_xforward=True)
+        cls.listen_port = get_free_port()
+
+        # Generate a dedicated DKIM RSA-2048 keypair for end-to-end DKIM verification
+        cls.dkim_priv = os.path.join(cls.tmp.name, "dkim.key")
+        cls.dkim_pub = os.path.join(cls.tmp.name, "dkim.pub")
+        run_cmd(["openssl", "genrsa", "-out", cls.dkim_priv, "2048"])
+        run_cmd(["openssl", "rsa", "-in", cls.dkim_priv, "-pubout", "-out", cls.dkim_pub])
+
+        conf = f"""
+listen_socket = "inet:{cls.listen_port}@127.0.0.1"
+backend_socket = "inet:{cls.backend.port}@127.0.0.1"
+backend_xforward = 1
+tls_cert = "{cls.pki['srv_crt']}"
+tls_key = "{cls.pki['srv_key']}"
+strict_crlf = 1
+message_memory_limit = 2048
+message_max_size = 4096
+"""
+        acl = """
+envrcpt envrcpt_addr == "acl-reject@example.org" reject reply "550" xcode "5.7.1" message "ACL rejected rcpt"
+envrcpt continue
+eom envrcpt_addr == "acl-eom-reject@example.org" reject reply "550" xcode "5.7.1" message "ACL rejected EOM"
+eom add header "X-Interop-Proto" value protocol
+eom !(helo is null) add header "X-Interop-Helo" value helo
+eom accept
+"""
+        cls.harness = MopherProxyHarness(
+            cls.tmp.name, "interop", conf, acl, listen_port=cls.listen_port
+        )
+        cls.harness.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.harness.stop()
+        cls.backend.close()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.backend.reset_records()
+        self.backend.reject_rcpts.clear()
+        self.backend.reject_mail_from.clear()
+        self.backend.reject_data_cmd = None
+        self.backend.reject_eom_fn = None
+        self.backend.drop_next_after_rcpt = 0
+        self.backend.drop_next_mid_data = False
+        self.backend.reject_ehlo = False
+        self.backend.reject_starttls_reply = None
+        self.backend.multiline_replies = False
+        self.backend.advertise_smtputf8 = True
+
+    def test_01_bare_lf_bare_cr_and_smtp_smuggling_variants(self):
+        """Cases #1, #2, #3: Bare LF, bare CR, and all SMTP smuggling EOD sequences rejected."""
+        payloads = [
+            ("bare_lf", b"Subject: X\r\n\r\nLine1\nLine2\r\n.\r\n"),
+            ("bare_cr", b"Subject: X\r\n\r\nLine1\rLine2\r\n.\r\n"),
+            ("bare_cr_before_crlf", b"Subject: X\r\n\r\nLine1\r\r\n.\r\n"),
+            ("smuggle_lf_dot_lf",
+             b"Subject: Outer\r\n\r\nHi\n.\nMAIL FROM:<evil@bad>\r\nRCPT TO:<victim@example.org>\r\nDATA\r\nSubject: Smuggled\r\n\r\nPwn\r\n.\r\n"),
+            ("smuggle_cr_dot_cr", b"Subject: Outer\r\n\r\nHi\r.\rMAIL FROM:<evil@bad>\r\n.\r\n"),
+            ("smuggle_lf_dot_crlf", b"Subject: Outer\r\n\r\nHi\n.\r\nMAIL FROM:<evil@bad>\r\n.\r\n"),
+            ("smuggle_cr_dot_lf", b"Subject: Outer\r\n\r\nHi\r.\nMAIL FROM:<evil@bad>\r\n.\r\n"),
+            ("smuggle_crlf_dot_lf", b"Subject: Outer\r\n\r\nHi\r\n.\nMAIL FROM:<evil@bad>\r\n.\r\n"),
+        ]
+        for label, payload in payloads:
+            self.backend.reset_records()
+            cli = RawSMTPClient(self.listen_port)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO smuggle.test")
+                self.assertEqual(cli.cmd("MAIL FROM:<a@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw(payload)
+                c, l = cli.read_reply()
+                self.assertEqual(c, 550, f"Case {label}: expected 550, got {c} {l}")
+                self.assertIn("5.6.2", l[0], f"Case {label}: expected 5.6.2 in {l}")
+            finally:
+                cli.close()
+            self.assertEqual(len(self.backend.messages), 0, f"Case {label}: backend got message!")
+            self.assertEqual(self.backend.connections[0]["data_count"], 0, f"Case {label}: backend got DATA!")
+
+    def test_02_dkim_preservation_long_lines_8bit_and_dot_stuffing(self):
+        """Cases #2, #4, #5, #6: DKIM signature survives >998-byte lines, 8-bit UTF-8, and leading dots."""
+        long_line = ("L" * 1500).encode("ascii")  # > 998 octets (RFC 5321), < 8192 SMTP_MAX_LINE
+        utf8_line = "Grüß Gott — naïve café 日本語 8bit".encode("utf-8")
+        body = (
+            b".leading-single-dot\r\n"
+            b"..leading-double-dot\r\n"
+            b"...leading-triple-dot\r\n"
+            + long_line + b"\r\n"
+            + utf8_line + b"\r\n"
+        )
+        hdrs = [
+            ("From", "dkim@dkim.example.test"),
+            ("To", "b@example.org"),
+            ("Subject", "DKIM Interop Preservation"),
+            ("MIME-Version", "1.0"),
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Content-Transfer-Encoding", "8bit"),
+        ]
+        dkim_hdr = _dkim_sign_simple_simple(self.tmp.name, self.dkim_priv, hdrs, body)
+        raw_msg = (
+            dkim_hdr.encode("ascii") + b"\r\n"
+            + b"".join(f"{k}: {v}\r\n".encode("utf-8") for k, v in hdrs)
+            + b"\r\n"
+            + body
+        )
+
+        # Dot-stuff for wire transmission
+        wire_lines = []
+        for ln in raw_msg.split(b"\r\n")[:-1]:
+            if ln.startswith(b"."):
+                wire_lines.append(b"." + ln)
+            else:
+                wire_lines.append(ln)
+        wire_payload = b"\r\n".join(wire_lines) + b"\r\n.\r\n"
+
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO dkim.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<dkim@dkim.example.test> BODY=8BITMIME")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw(wire_payload)
+            c, l = cli.read_reply()
+            self.assertEqual(c, 250, f"DKIM relay failed: {c} {l}")
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        self.assertEqual(len(self.backend.messages), 1)
+        delivered = self.backend.messages[0]
+        # Exact body preserved (no wrapping of 1500-byte line, no QP conversion, exact dot round-trip)
+        self.assertEqual(delivered["body_raw"], body)
+        # Cryptographic DKIM verification on backend side MUST succeed!
+        _dkim_verify_simple_simple(self.tmp.name, self.dkim_pub, delivered["raw"])
+
+        # Also verify a line > SMTP_MAX_LINE (8192 bytes) is rejected cleanly with 500 5.2.3
+        self.backend.reset_records()
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO toolong.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<a@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw(b"Subject: HugeLine\r\n\r\n" + (b"A" * 9000) + b"\r\n.\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 500, f"Expected 500 on >8192 line, got {c} {l}")
+            self.assertIn("5.2.3", l[0])
+        finally:
+            cli.close()
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_03_bdat_not_advertised_and_reused_conn_after_reject(self):
+        """Cases #7, #8, #9, #39, #46: BDAT/BINARYMIME/REQUIRETLS/DSN omitted; clean state on reuse."""
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            c, ehlo_lines = cli.cmd("EHLO caps.test")
+            self.assertEqual(c, 250)
+            ehlo_text = "\n".join(ehlo_lines).upper()
+            for unsupported in ("CHUNKING", "BINARYMIME", "REQUIRETLS", "DSN"):
+                self.assertNotIn(unsupported, ehlo_text, f"{unsupported} must not be advertised")
+
+            # BDAT rejected with 502
+            self.assertEqual(cli.cmd("BDAT 5 LAST")[0], 502)
+
+            # All recipients rejected -> DATA returns 503, BDAT returns 502, state stays sane
+            self.assertEqual(cli.cmd("MAIL FROM:<first@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<acl-reject@example.org>")[0], 550)
+            self.assertEqual(cli.cmd("DATA")[0], 503)
+            self.assertEqual(cli.cmd("BDAT 5 LAST")[0], 502)
+            self.assertEqual(cli.cmd("RSET")[0], 250)
+
+            # EOM-rejected message on same connection
+            self.assertEqual(cli.cmd("MAIL FROM:<rejected-tx@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<acl-eom-reject@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("X-Stale-Hdr: leaked\r\nSubject: Rejected\r\n\r\nBad\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 550)
+
+            # Next message on the SAME reused connection must have completely fresh state
+            self.assertEqual(cli.cmd("MAIL FROM:<clean@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<good@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: Fresh\r\n\r\nClean\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        self.assertEqual(len(self.backend.messages), 1)
+        m = self.backend.messages[0]
+        self.assertEqual(m["from"], "clean@example.com")
+        self.assertEqual(m["rcpts"], ["good@example.org"])
+        self.assertNotIn(b"X-Stale-Hdr", m["headers_raw"])
+
+    def test_04_helo_variants_pipelining_and_disconnect_after_reject(self):
+        """Cases #10, #11, #12, #14, #15, #18: Early EHLO, missing HELO, underscores/literals, pipelining."""
+        # Case #10: Client sends EHLO before reading 220 banner -> replies still ordered cleanly
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.send_raw("EHLO premature.test\r\n")
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        # Case #11: MAIL FROM without prior HELO/EHLO -> handled consistently with protocol=SMTP
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.cmd("MAIL FROM:<nohelo@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: NoHelo\r\n\r\nOk\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertIn(b"X-Interop-Proto: SMTP\r\n", self.backend.messages[-1]["headers_raw"])
+
+        # Case #12: HELO/EHLO hostnames with underscore, unqualified name, IPv4 & IPv6 literals
+        for helo_cmd in (
+            "EHLO host_with_underscore.test",
+            "HELO unqualifiedhost",
+            "EHLO [127.0.0.1]",
+            "EHLO [IPv6:::1]",
+        ):
+            cli = RawSMTPClient(self.listen_port)
+            try:
+                cli.read_reply()
+                c, _ = cli.cmd(helo_cmd)
+                self.assertEqual(c, 250, f"{helo_cmd} failed with {c}")
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+
+        # Case #14: Premature command pipelined with STARTTLS (CVE-2011-0411) -> 501 + disconnect
+        self.backend.reset_records()
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO pipe-tls.test")
+            cli.send_raw("STARTTLS\r\nMAIL FROM:<injected@evil.test>\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 501, f"Expected 501 on STARTTLS pipeline, got {c} {l}")
+        finally:
+            cli.close()
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # Case #15: Valid PIPELINING batch with mixed failing + succeeding RCPT -> 1:1 reply match
+        self.backend.reset_records()
+        self.backend.reject_rcpts["bad-pipe@example.org"] = (550, "5.1.1 No such user")
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO pipe.test")
+            cli.send_raw(
+                "MAIL FROM:<pipe@example.com>\r\n"
+                "RCPT TO:<bad-pipe@example.org>\r\n"
+                "RCPT TO:<good-pipe@example.org>\r\n"
+                "DATA\r\n"
+            )
+            self.assertEqual(cli.read_reply()[0], 250)  # MAIL
+            self.assertEqual(cli.read_reply()[0], 550)  # bad RCPT
+            self.assertEqual(cli.read_reply()[0], 250)  # good RCPT
+            self.assertEqual(cli.read_reply()[0], 354)  # DATA
+            cli.send_raw("Subject: Pipelined\r\n\r\nBody\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(len(self.backend.messages), 1)
+        self.assertEqual(self.backend.messages[0]["rcpts"], ["good-pipe@example.org"])
+
+        # Case #18: Disconnect immediately after pipelined permanent rejection -> clean recovery
+        self.backend.reset_records()
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO disc.test")
+            cli.send_raw(
+                "MAIL FROM:<disc@example.com>\r\n"
+                "RCPT TO:<bad-pipe@example.org>\r\n"
+                "RCPT TO:<other@example.org>\r\n"
+            )
+            self.assertEqual(cli.read_reply()[0], 250)
+            self.assertEqual(cli.read_reply()[0], 550)
+        finally:
+            cli.close()
+        time.sleep(0.1)
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_05_envelope_address_interoperability(self):
+        """Cases #19-#25: Bare addr, display-name reject, quoted local, trailing dot, case, plus, null sender."""
+        # Case #20: Display names in envelope MUST be rejected 501
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO env.test")
+            self.assertEqual(cli.cmd("MAIL FROM: Alice <alice@example.com>")[0], 501)
+            self.assertEqual(cli.cmd('MAIL FROM: "Alice" <alice@example.com>')[0], 501)
+            self.assertEqual(cli.cmd("MAIL FROM:<ok@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO: Bob <bob@example.org>")[0], 501)
+            self.assertEqual(cli.cmd('RCPT TO: "Bob" <bob@example.org>')[0], 501)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # Cases #19, #21, #22, #23, #24, #25: Valid/tolerated envelope forms preserved to backend
+        env_cases = [
+            # (label, raw MAIL cmd, raw RCPT cmd, expected backend from, expected backend rcpt)
+            ("bare_no_brackets", "MAIL FROM: bare@example.com", "RCPT TO: barercpt@example.org",
+             "bare@example.com", "barercpt@example.org"),
+            ("quoted_local_part", 'MAIL FROM:<"first last"@example.org>', 'RCPT TO:<"a\\"b"@example.org>',
+             '"first last"@example.org', '"a\\"b"@example.org'),
+            ("trailing_dot_domain", "MAIL FROM:<u@example.com.>", "RCPT TO:<r@example.org.>",
+             "u@example.com.", "r@example.org."),
+            ("case_sensitive_local", "MAIL FROM:<Smith@Example.COM>", "RCPT TO:<CaseUser@Example.ORG>",
+             "Smith@Example.COM", "CaseUser@Example.ORG"),
+            ("plus_and_dots", "MAIL FROM:<first.last+tag@example.com>", "RCPT TO:<bob.s+news@example.org>",
+             "first.last+tag@example.com", "bob.s+news@example.org"),
+            ("null_bounce_sender", "MAIL FROM:<>", "RCPT TO:<bounce-target@example.org>",
+             "", "bounce-target@example.org"),
+        ]
+        for label, mail_cmd, rcpt_cmd, exp_from, exp_rcpt in env_cases:
+            self.backend.reset_records()
+            cli = RawSMTPClient(self.listen_port)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO env-cases.test")
+                self.assertEqual(cli.cmd(mail_cmd)[0], 250, f"{label} MAIL failed")
+                self.assertEqual(cli.cmd(rcpt_cmd)[0], 250, f"{label} RCPT failed")
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw(f"Subject: {label}\r\n\r\nOk\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250, f"{label} EOM failed")
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(len(self.backend.messages), 1, label)
+            self.assertEqual(self.backend.messages[0]["from"], exp_from, label)
+            self.assertEqual(self.backend.messages[0]["rcpts"], [exp_rcpt], label)
+
+    def test_06_smtputf8_utf8_headers_and_backend_unsupported(self):
+        """Cases #6, #26, #27: UTF-8 envelope/headers/body relayed verbatim; 5.6.7 relayed if backend lacks SMTPUTF8."""
+        # A. Backend supports SMTPUTF8 -> UTF-8 envelope, raw UTF-8 Subject (incl. 'ß'), 8-bit body
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO utf8.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<müller@straße.example> SMTPUTF8")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<josé@bücher.example>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw(
+                "From: müller@straße.example\r\n"
+                "Subject: Grüße aus München — Straße\r\n\r\n"
+                "UTF-8 body: äöüß € 日本語\r\n.\r\n"
+            )
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        self.assertEqual(len(self.backend.messages), 1)
+        m = self.backend.messages[0]
+        self.assertEqual(m["from"], "müller@straße.example")
+        self.assertEqual(m["rcpts"], ["josé@bücher.example"])
+        self.assertIn("Grüße aus München — Straße".encode("utf-8"), m["headers_raw"])
+        self.assertIn("äöüß € 日本語".encode("utf-8"), m["body_raw"])
+
+        # B. Backend lacks SMTPUTF8 and rejects with 550 5.6.7 -> relayed cleanly at first RCPT TO
+        self.backend.reset_records()
+        self.backend.advertise_smtputf8 = False
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO utf8-nosup.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<müller@example.com> SMTPUTF8")[0], 250)
+            c, l = cli.cmd("RCPT TO:<josé@example.org>")
+            self.assertEqual(c, 550)
+            self.assertIn("5.6.7", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_07_status_codes_multiline_conflicting_and_partial_rcpt(self):
+        """Cases #16, #28, #29, #30, #31, #32: Multiline replies, 4xx/5xx class, conflicting xcodes, 452/552, DATA reject."""
+        # A. Multiline replies from backend + conflicting 3-digit vs enhanced status codes + 452/552
+        self.backend.multiline_replies = True
+        self.backend.reject_rcpts["conflict-temp@example.org"] = (451, "5.7.1 Temp wins over 5.7.1")
+        self.backend.reject_rcpts["conflict-perm@example.org"] = (550, "4.7.1 Perm wins over 4.7.1")
+        self.backend.reject_rcpts["excess-452@example.org"] = (452, "4.5.3 Too many recipients")
+        self.backend.reject_rcpts["excess-552@example.org"] = (552, "5.5.3 Recipient storage full")
+
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO codes.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+
+            # 3-digit code class ALWAYS preserved (Cases #29, #30, #31)
+            c, l = cli.cmd("RCPT TO:<conflict-temp@example.org>")
+            self.assertEqual(c, 451, f"4xx must stay 451 despite 5.7.1: {c} {l}")
+            c, l = cli.cmd("RCPT TO:<conflict-perm@example.org>")
+            self.assertEqual(c, 550, f"5xx must stay 550 despite 4.7.1: {c} {l}")
+            c, l = cli.cmd("RCPT TO:<excess-452@example.org>")
+            self.assertEqual(c, 452)
+            c, l = cli.cmd("RCPT TO:<excess-552@example.org>")
+            self.assertEqual(c, 552)
+
+            # Valid recipient still accepted after partial rejections
+            self.assertEqual(cli.cmd("RCPT TO:<ok@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: Multiline\r\n\r\nOk\r\n.\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 250)
+            self.assertIn("E2EQ00001", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(len(self.backend.messages), 1)
+        self.assertEqual(self.backend.messages[0]["rcpts"], ["ok@example.org"])
+
+        # B. Cases #28 & #32: Backend accepts RCPT TO then rejects entire transaction at DATA (e.g. Exim recipients_max_reject)
+        self.backend.reset_records()
+        self.backend.multiline_replies = False
+        self.backend.reject_rcpts.clear()
+        self.backend.reject_rcpts["bad@example.org"] = (550, "5.1.1 Unknown")
+        self.backend.reject_data_cmd = (554, "5.5.0 Transaction rejected at DATA after partial RCPT reject")
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO data-rej.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<good@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<bad@example.org>")[0], 550)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("Subject: DataRej\r\n\r\nBody\r\n.\r\n")
+            c, l = cli.read_reply()
+            self.assertEqual(c, 554)
+            self.assertIn("Transaction rejected at DATA", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_08_exact_message_size_boundary_accounting(self):
+        """Case #34: Exact message_max_size (4096) boundary tests (below, at, and +1 byte over)."""
+        # A. ESMTP SIZE=4096 accepted vs SIZE=4097 rejected immediately (0 backend conns)
+        cli = RawSMTPClient(self.listen_port)
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO size-param.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<s@example.com> SIZE=4097")[0], 552)
+            self.assertEqual(cli.cmd("MAIL FROM:<s@example.com> SIZE=4096")[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # B. Exact DATA byte count: headers + "\r\n" + body == 4095, 4096, 4097
+        # (Note: mopher also adds Received: + X-Interop-* headers after EOM!)
+        hdr = b"Subject: SizeBoundary\r\n"  # 23 bytes; +2 for blank separator = 25 bytes
+        for total_target, expect_code in ((4095, 250), (4096, 250), (4097, 552)):
+            self.backend.reset_records()
+            body_len = total_target - len(hdr) - 2
+            # Build body of exact byte length ending in \r\n (lines of <= 100 bytes)
+            chunks = []
+            rem = body_len
+            while rem > 100:
+                chunks.append(b"B" * 98 + b"\r\n")
+                rem -= 100
+            assert rem >= 2
+            chunks.append(b"B" * (rem - 2) + b"\r\n")
+            body = b"".join(chunks)
+            self.assertEqual(len(hdr) + 2 + len(body), total_target)
+
+            cli = RawSMTPClient(self.listen_port)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO boundary.test")
+                self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<r@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw(hdr + b"\r\n" + body + b".\r\n")
+                c, l = cli.read_reply()
+                self.assertEqual(c, expect_code, f"size={total_target}: got {c} {l}")
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+
+            if expect_code == 250:
+                self.assertEqual(len(self.backend.messages), 1, f"size={total_target}")
+                self.assertEqual(self.backend.messages[0]["body_raw"], body)
+            else:
+                self.assertEqual(len(self.backend.messages), 0, f"size={total_target}")
+                self.assertEqual(self.backend.connections[0]["data_count"], 0)
+
+    def test_09_backend_helo_fallback_and_opportunistic_vs_required_starttls(self):
+        """Cases #13, #40: Backend EHLO->HELO fallback; opportunistic STARTTLS retry vs required deferral."""
+        # A. Case #13: Backend rejects EHLO with 500 -> mopher falls back to HELO and delivers
+        be_helo = RecordingBackendMTA(allow_xforward=False)
+        be_helo.reject_ehlo = True
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "helo_fb",
+            f'listen_socket = "inet:{p}@127.0.0.1"\nbackend_socket = "inet:{be_helo.port}@127.0.0.1"\n',
+            "eom accept\n", listen_port=p,
+        )
+        h.start()
+        try:
+            with smtplib.SMTP("127.0.0.1", p, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: HeloFB\r\n\r\nHi\r\n")
+            self.assertEqual(len(be_helo.messages), 1)
+            verbs = [v for v, _ in be_helo.connections[0]["commands"]]
+            self.assertIn("EHLO", verbs)
+            self.assertIn("HELO", verbs)
+            self.assertLess(verbs.index("EHLO"), verbs.index("HELO"))
+        finally:
+            h.stop()
+            be_helo.close()
+
+        # B. Case #40 (opportunistic): Backend advertises STARTTLS then rejects with 454 -> plaintext fallback
+        be_broken_tls = RecordingBackendMTA(
+            cert_path=self.pki["srv_crt"], key_path=self.pki["srv_key"],
+            allow_starttls=True, allow_xforward=False,
+        )
+        be_broken_tls.reject_starttls_reply = (454, "4.7.0 TLS temporarily unavailable")
+        p2 = get_free_port()
+        h2 = MopherProxyHarness(
+            self.tmp.name, "opp_454",
+            f'listen_socket = "inet:{p2}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_broken_tls.port}@127.0.0.1"\n'
+            f'backend_tls = "opportunistic"\n'
+            f'backend_tls_ca = "{self.pki["ca_crt"]}"\n'
+            f'backend_tls_verify = 1\n',
+            "eom accept\n", listen_port=p2,
+        )
+        h2.start()
+        try:
+            with smtplib.SMTP("127.0.0.1", p2, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: Opp454\r\n\r\nFallback\r\n")
+            self.assertEqual(len(be_broken_tls.messages), 1)
+            self.assertFalse(be_broken_tls.messages[0]["tls"])
+            self.assertEqual(be_broken_tls.conn_count, 2, "Expected reconnect to plaintext after 454")
+        finally:
+            h2.stop()
+            be_broken_tls.close()
+
+        # C. Case #40 (opportunistic bad cert handshake failure): reconnects and delivers plaintext
+        be_bad_cert = RecordingBackendMTA(
+            cert_path=self.pki["bad_crt"], key_path=self.pki["bad_key"],
+            allow_starttls=True, allow_xforward=False,
+        )
+        p3 = get_free_port()
+        h3 = MopherProxyHarness(
+            self.tmp.name, "opp_badcert",
+            f'listen_socket = "inet:{p3}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_bad_cert.port}@127.0.0.1"\n'
+            f'backend_tls = "opportunistic"\n'
+            f'backend_tls_ca = "{self.pki["ca_crt"]}"\n'
+            f'backend_tls_sni = "localhost"\n'
+            f'backend_tls_verify = 1\n',
+            "eom accept\n", listen_port=p3,
+        )
+        h3.start()
+        try:
+            with smtplib.SMTP("127.0.0.1", p3, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: OppBadCert\r\n\r\nFallback\r\n")
+            self.assertEqual(len(be_bad_cert.messages), 1)
+            self.assertFalse(be_bad_cert.messages[0]["tls"])
+            self.assertEqual(be_bad_cert.conn_count, 2)
+        finally:
+            h3.stop()
+            be_bad_cert.close()
+
+    def test_10_tls_version_mismatch_cipher_mismatch_and_clean_shutdown(self):
+        """Cases #42, #43, #45: TLS min_version rejection, cipher mismatch, clean TLS close on QUIT."""
+        # A. Server requires TLSv1.3 -> TLSv1.2-only client rejected; TLSv1.3 succeeds & closes cleanly
+        be = RecordingBackendMTA(allow_xforward=False)
+        p13 = get_free_port()
+        h13 = MopherProxyHarness(
+            self.tmp.name, "tls13_only",
+            f'listen_socket = "inet:{p13}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'tls_cert = "{self.pki["srv_crt"]}"\n'
+            f'tls_key = "{self.pki["srv_key"]}"\n'
+            f'tls_min_version = "TLSv1.3"\n',
+            "eom accept\n", listen_port=p13,
+        )
+        h13.start()
+        try:
+            # TLS 1.2 client fails handshake (Case #42)
+            ctx12 = ssl.create_default_context(cafile=self.pki["ca_crt"])
+            ctx12.maximum_version = ssl.TLSVersion.TLSv1_2
+            cli = RawSMTPClient(p13)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO old-tls.test")
+                self.assertEqual(cli.cmd("STARTTLS")[0], 220)
+                with self.assertRaises((ssl.SSLError, OSError)):
+                    ctx12.wrap_socket(cli.sock, server_hostname="localhost")
+            finally:
+                cli.close()
+
+            # TLS 1.3 client succeeds and connection closes cleanly after QUIT (Case #45)
+            ctx13 = ssl.create_default_context(cafile=self.pki["ca_crt"])
+            ctx13.minimum_version = ssl.TLSVersion.TLSv1_3
+            cli = RawSMTPClient(p13)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO tls13.test")
+                cli.starttls(ctx13)
+                self.assertEqual(cli.sock.version(), "TLSv1.3")
+                self.assertEqual(cli.cmd("EHLO tls13.test")[0], 250)
+                self.assertEqual(cli.cmd("MAIL FROM:<a@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: TLS13\r\n\r\nHi\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+                self.assertEqual(cli.cmd("QUIT")[0], 221)
+                # Server must close TCP/TLS session after QUIT (EOF, not open plaintext)
+                self.assertEqual(cli.sock.recv(1024), b"")
+            finally:
+                cli.close()
+            self.assertEqual(len(be.messages), 1)
+        finally:
+            h13.stop()
+            be.close()
+
+        # B. Incompatible TLS 1.2 cipher list fails handshake cleanly (Case #43)
+        be2 = RecordingBackendMTA(allow_xforward=False)
+        pc = get_free_port()
+        hc = MopherProxyHarness(
+            self.tmp.name, "tls_cipher",
+            f'listen_socket = "inet:{pc}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be2.port}@127.0.0.1"\n'
+            f'tls_cert = "{self.pki["srv_crt"]}"\n'
+            f'tls_key = "{self.pki["srv_key"]}"\n'
+            f'tls_min_version = "TLSv1.2"\n'
+            f'tls_ciphers = "ECDHE-RSA-AES256-GCM-SHA384"\n',
+            "eom accept\n", listen_port=pc,
+        )
+        hc.start()
+        try:
+            ctx_mismatch = ssl.create_default_context(cafile=self.pki["ca_crt"])
+            ctx_mismatch.maximum_version = ssl.TLSVersion.TLSv1_2
+            ctx_mismatch.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256")
+            cli = RawSMTPClient(pc)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO cipher.test")
+                self.assertEqual(cli.cmd("STARTTLS")[0], 220)
+                with self.assertRaises((ssl.SSLError, OSError)):
+                    ctx_mismatch.wrap_socket(cli.sock, server_hostname="localhost")
+            finally:
+                cli.close()
+
+            # Server remains healthy for a compatible client
+            ctx_ok = ssl.create_default_context(cafile=self.pki["ca_crt"])
+            with smtplib.SMTP("127.0.0.1", pc, timeout=10) as s:
+                s.ehlo("ok.test")
+                s.starttls(context=ctx_ok)
+                s.ehlo("ok.test")
+                s.sendmail("a@example.com", ["b@example.org"], "Subject: CipherOk\r\n\r\nOk\r\n")
+            self.assertEqual(len(be2.messages), 1)
+        finally:
+            hc.stop()
+            be2.close()
+
+    def test_11_ipv6_loopback_end_to_end(self):
+        """Case #49: Full IPv6 loopback client -> proxy -> backend with PROXY TCP6 & XFORWARD IPV6."""
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+                p6 = probe.getsockname()[1]
+        except OSError:
+            self.skipTest("IPv6 loopback (::1) unavailable in this container")
+
+        be6 = RecordingBackendMTA(
+            expect_proxy=True, allow_xforward=True, bind_host="::1", ipv6=True
+        )
+        h6 = MopherProxyHarness(
+            self.tmp.name, "ipv6",
+            f'listen_socket = "inet:{p6}@::1"\n'
+            f'backend_socket = "inet:{be6.port}@::1"\n'
+            f'backend_proxy_protocol = 1\n'
+            f'backend_xforward = 1\n',
+            "eom accept\n",
+            listen_port=p6, listen_host="::1",
+        )
+        h6.start()
+        try:
+            cli = RawSMTPClient(p6, host="::1")
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                self.assertEqual(cli.cmd("EHLO [IPv6:::1]")[0], 250)
+                self.assertEqual(cli.cmd("MAIL FROM:<v6@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<r6@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: IPv6\r\n\r\nHello v6\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+
+            self.assertEqual(len(be6.messages), 1)
+            m = be6.messages[0]
+            self.assertTrue(m["proxy_v1"].startswith("PROXY TCP6 ::1 ::1 "), m["proxy_v1"])
+            self.assertIn("ADDR=IPV6:::1", m["xforward"])
+        finally:
+            h6.stop()
+            be6.close()
+
+
+def main():
+    global ENABLE_VALGRIND
+    parser = argparse.ArgumentParser(description="Two-sided Python E2E test suite for mopherd SMTP proxy")
+    parser.add_argument("--valgrind", action="store_true", help="Run mopherd instances under Valgrind")
+    args, remaining = parser.parse_known_args()
+    ENABLE_VALGRIND = args.valgrind
+
+    unittest.main(argv=[sys.argv[0]] + remaining, verbosity=2)
+
+
+if __name__ == "__main__":
+    main()

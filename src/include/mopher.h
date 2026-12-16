@@ -17,7 +17,11 @@
 #include <ll.h>
 #include <parser.h>
 #include <log.h>
-#include <milter.h>
+#include <msgbuf.h>
+#include <tls.h>
+#include <smtp_proto.h>
+#include <smtp_client.h>
+#include <proxy.h>
 #include <module.h>
 #include <sock.h>
 #include <util.h>

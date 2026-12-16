@@ -29,7 +29,7 @@ acl_error(const char *msg)
 	msgmod_target_t		mm_t;
 }
 
-%token <str>	ID STRING VARIABLE MACRO
+%token <str>	ID STRING VARIABLE
 %token <i>	INTEGER
 %token <d>	FLOAT
 %token <ss>	ADDR
@@ -41,7 +41,7 @@ acl_error(const char *msg)
 
 %type <str>	jump call
 %type <i>	number
-%type <exp>	exp function symbol constant set tarpit pipe variable macro
+%type <exp>	exp function symbol constant set tarpit pipe variable
 %type <aa>	action terminal
 %type <ar>	reply
 %type <gl>	greylist
@@ -170,7 +170,6 @@ exp		: '(' exp ')'		{ $$ = exp_parentheses($2); }
 		| constant
 		| symbol
 		| function
-		| macro
 		;
 
 function	: ID '(' exp ')'	{ $$ = exp_function($1, $3); }
@@ -181,9 +180,6 @@ symbol		: ID 			{ $$ = exp_symbol($1); }
 		;
 
 variable	: VARIABLE		{ $$ = exp_create(EX_VARIABLE, $1); }
-		;
-
-macro		: MACRO			{ $$ = exp_create(EX_MACRO, $1); }
 		;
 
 constant	: STRING		{ $$ = exp_constant(VT_STRING, $1, VF_REF); }

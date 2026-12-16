@@ -489,6 +489,7 @@ int
 sock_connect_rr(sock_rr_t *sr)
 {
 	int i;
+	int attempts;
 	int fd = -1;
 	char *uri;
 
@@ -497,7 +498,17 @@ sock_connect_rr(sock_rr_t *sr)
 		return -1;
 	}
 
-	for (i = 0; i < cf_connect_retries; ++i)
+	attempts = cf_connect_retries;
+	if (attempts < sr->sr_list.ll_size)
+	{
+		attempts = sr->sr_list.ll_size;
+	}
+	if (attempts < 1)
+	{
+		attempts = 1;
+	}
+
+	for (i = 0; i < attempts; ++i)
 	{
 		if (pthread_mutex_lock(&sr->sr_mutex))
 		{

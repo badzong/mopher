@@ -40,7 +40,7 @@ static char *spf_symbols[] = {
 };
 
 static int
-spf(milter_stage_t stage, char *name, var_t *attrs)
+spf(proxy_stage_t stage, char *name, var_t *attrs)
 {
 	struct sockaddr_storage *ss = NULL;
 	char *helo = NULL;

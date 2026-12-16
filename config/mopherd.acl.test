@@ -171,10 +171,16 @@ init nil() ? 0: 1 != 1                            log "TERNARY CONDITION ERROR 3
 init set $init_abort = 0
 connect $init_abort                                log "INIT ABORT ERROR"
 
-# Macros
-connect strlen({j}) == 0                           log "MACRO ERROR 1"
-connect strlen({v}) == 0                           log "MACRO ERROR 2"
-connect strlen({daemon_name}) == 0                 log "MACRO ERROR 3"
+# Native server/connection symbols (replacing Sendmail macros)
+connect strlen(server_name) == 0                   log "SYM ERROR server_name"
+connect strlen(server_version) == 0                log "SYM ERROR server_version"
+connect strlen(daemon_name) == 0                   log "SYM ERROR daemon_name"
+connect strlen(protocol) == 0                      log "SYM ERROR protocol"
+connect !isset local_addr                          log "SYM ERROR local_addr"
+connect !isset local_port                          log "SYM ERROR local_port"
+connect !isset hostport                            log "SYM ERROR hostport"
+connect !isset client_resolve                      log "SYM ERROR client_resolve"
+connect !isset tls_active                          log "SYM ERROR tls_active"
 
 # Symbols
 connect !isset id                                  log "SYM ERROR 1"
