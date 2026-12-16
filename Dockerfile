@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bison \
     build-essential \
     ca-certificates \
+    dnsmasq-base \
     flex \
     libdb-dev \
     libidn2-dev \

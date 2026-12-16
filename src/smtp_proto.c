@@ -238,6 +238,10 @@ smtp_parse_command(const char *line, size_t len, int strict_crlf,
 	if (len == 0 || len >= SMTP_MAX_LINE)
 		return -1;
 
+	/* Reject embedded NUL bytes to prevent parser differentials */
+	if (memchr(line, '\0', len) != NULL)
+		return -1;
+
 	/* Trim trailing spaces only for verb matching; command must not start with space */
 	if (line[0] == ' ' || line[0] == '\t') {
 		out->sc_type = SMTP_CMD_UNKNOWN;

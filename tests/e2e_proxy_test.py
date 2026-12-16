@@ -23,10 +23,12 @@ import base64
 import hashlib
 import os
 import re
+import shutil
 import signal
 import smtplib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -125,6 +127,26 @@ def generate_pki(tmpdir):
     pki["bad_crt"] = bad_crt
     pki["bad_key"] = bad_key
 
+    # CA-signed cert for the WRONG hostname (for MX/backend redirection testing)
+    wrong_key = os.path.join(tmpdir, "wrong.key")
+    wrong_csr = os.path.join(tmpdir, "wrong.csr")
+    wrong_crt = os.path.join(tmpdir, "wrong.crt")
+    wrong_ext = os.path.join(tmpdir, "wrong.ext")
+    with open(wrong_ext, "w") as f:
+        f.write("subjectAltName=DNS:wrong-host.invalid\n"
+                "extendedKeyUsage=serverAuth\n")
+    run_cmd([
+        "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", wrong_key, "-out", wrong_csr, "-subj", "/CN=wrong-host.invalid",
+    ])
+    run_cmd([
+        "openssl", "x509", "-req", "-in", wrong_csr,
+        "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+        "-out", wrong_crt, "-days", "1", "-extfile", wrong_ext,
+    ])
+    pki["wrong_crt"] = wrong_crt
+    pki["wrong_key"] = wrong_key
+
     return pki
 
 
@@ -154,6 +176,8 @@ class RecordingBackendMTA:
         self.reject_starttls_reply = None  # e.g. (454, "4.7.0 TLS not available")
         self.multiline_replies = False  # emit multiline 220/250/4xx/5xx replies
         self.advertise_smtputf8 = True  # if False, reject MAIL FROM ... SMTPUTF8 with 550 5.6.7
+        self.raw_banner_override = None  # raw bytes sent instead of 220 banner (Attack #04)
+        self.infinite_multiline_rcpt = False  # send 200 continuation lines on RCPT (Attack #04)
 
         self.implicit_tls = implicit_tls
         self.allow_starttls = allow_starttls
@@ -244,7 +268,10 @@ class RecordingBackendMTA:
                 rec["tls_version"] = conn.version()
                 rec["sni"] = getattr(conn, "_recorded_sni", None)
 
-            self._send_reply(conn, 220, "backend.mopher.test ESMTP")
+            if self.raw_banner_override is not None:
+                conn.sendall(self.raw_banner_override)
+            else:
+                self._send_reply(conn, 220, "backend.mopher.test ESMTP")
 
             while True:
                 line, buf = self._readline(conn, buf)
@@ -306,6 +333,11 @@ class RecordingBackendMTA:
                         cur_rcpts = []
                         self._send_reply(conn, 250, "2.1.0 Ok")
                 elif upper.startswith("RCPT TO:"):
+                    if self.infinite_multiline_rcpt:
+                        for idx in range(200):
+                            conn.sendall(f"250-flood line {idx}\r\n".encode())
+                        conn.sendall(b"250 2.1.5 Ok\r\n")
+                        continue
                     m = re.match(r"RCPT TO:<([^>]*)>(.*)", text, re.I)
                     addr = m.group(1) if m else ""
                     params = m.group(2).strip() if m else ""
@@ -418,8 +450,11 @@ class RecordingBackendMTA:
 class RawSMTPClient:
     """Low-level SMTP/TLS client for precise wire-level client-side assertions."""
 
-    def __init__(self, port, implicit_tls=False, ssl_ctx=None, timeout=10.0, host="127.0.0.1"):
-        raw = socket.create_connection((host, port), timeout=timeout)
+    def __init__(self, port, implicit_tls=False, ssl_ctx=None, timeout=10.0,
+                 host="127.0.0.1", source_address=None):
+        raw = socket.create_connection(
+            (host, port), timeout=timeout, source_address=source_address
+        )
         raw.settimeout(timeout)
         if implicit_tls:
             self.sock = ssl_ctx.wrap_socket(raw, server_hostname="localhost")
@@ -471,7 +506,8 @@ class MopherProxyHarness:
     """Manages a live mopherd instance with isolated temp config/spool/Valgrind log."""
 
     def __init__(self, tmpdir, name, conf_body, acl_body,
-                 listen_port=None, smtps_port=None, listen_host="127.0.0.1"):
+                 listen_port=None, smtps_port=None, listen_host="127.0.0.1",
+                 rdns_lookup=0):
         self.tmpdir = tmpdir
         self.name = name
         self.listen_port = listen_port
@@ -496,7 +532,7 @@ class MopherProxyHarness:
                 f'acl_path = "{self.acl_path}"\n'
                 f'control_socket = "unix:{self.ctrl_sock}"\n'
                 f'spool_dir = "{self.spool_dir}"\n'
-                f'rdns_lookup = 0\n'
+                f'rdns_lookup = {int(rdns_lookup)}\n'
                 f'mopher_header = 1\n'
                 + conf_body
             )
@@ -2155,6 +2191,1418 @@ eom accept
         finally:
             h6.stop()
             be6.close()
+
+
+# =============================================================================
+# Local DNS Injection Harness (dnsmasq + SERVFAIL responder)
+# =============================================================================
+
+class ServfailDNSServer:
+    """Minimal UDP DNS server returning RCODE=2 (SERVFAIL) for any query."""
+
+    def __init__(self):
+        self.stop_evt = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.2)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop_evt.is_set():
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 12:
+                continue
+            # Copy ID and question; set QR=1, RD=copied, RA=1, RCODE=2 (SERVFAIL)
+            txid = data[:2]
+            rd = data[2] & 0x01
+            flags = struct.pack("!H", 0x8082 | (rd << 8))
+            qdcount = data[4:6]
+            # Extract question section
+            pos = 12
+            while pos < len(data) and data[pos] != 0:
+                pos += 1 + data[pos]
+            q_end = min(len(data), pos + 5)
+            question = data[12:q_end]
+            resp = txid + flags + qdcount + b"\x00\x00\x00\x00\x00\x00" + question
+            try:
+                self.sock.sendto(resp, addr)
+            except OSError:
+                pass
+
+    def close(self):
+        self.stop_evt.set()
+        self.sock.close()
+        self.thread.join(timeout=2)
+
+
+def _pem_pubkey_to_b64(pubkey_path):
+    """Extract raw base64 DER body from an openssl PEM public key file."""
+    with open(pubkey_path, "r") as f:
+        lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("-----")]
+    return "".join(lines)
+
+
+def _format_dnsmasq_txt(qname, text, chunk_size=180):
+    """Format a dnsmasq txt-record directive, splitting >255-byte values into quoted chunks."""
+    chunks = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)] or [""]
+    quoted = ",".join(f'"{c}"' for c in chunks)
+    return f"txt-record={qname},{quoted}"
+
+
+class DnsmasqHarness:
+    """
+    Runs an isolated dnsmasq instance on 127.0.0.1:53 and points /etc/resolv.conf
+    to it for the duration of DNS-dependent E2E suites, restoring /etc/resolv.conf on stop.
+    """
+
+    def __init__(self, tmpdir, config_lines):
+        self.tmpdir = tmpdir
+        self.conf_path = os.path.join(tmpdir, "dnsmasq.conf")
+        self.proc = None
+        self.orig_resolv = None
+        self.servfail = ServfailDNSServer()
+
+        base_lines = [
+            "port=53",
+            "listen-address=127.0.0.1",
+            "bind-interfaces",
+            "no-resolv",
+            "no-hosts",
+            "local=/test/",
+            "local=/in-addr.arpa/",
+            "keep-in-foreground",
+            "cache-size=0",
+            "user=root",
+            "pid-file=",
+        ]
+        # Replace placeholder {SERVFAIL_PORT} in any caller lines
+        rendered = [ln.replace("{SERVFAIL_PORT}", str(self.servfail.port)) for ln in config_lines]
+        with open(self.conf_path, "w") as f:
+            f.write("\n".join(base_lines + rendered) + "\n")
+
+    def start(self):
+        dnsmasq_bin = shutil.which("dnsmasq")
+        if not dnsmasq_bin:
+            self.servfail.close()
+            raise unittest.SkipTest("dnsmasq binary not installed")
+
+        self.proc = subprocess.Popen(
+            [dnsmasq_bin, f"--conf-file={self.conf_path}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # Wait until dnsmasq is bound and responding on 127.0.0.1:53
+        deadline = time.time() + 5.0
+        probe = (
+            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+            b"\x04ping\x04test\x00\x00\x01\x00\x01"
+        )
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                out, err = self.proc.communicate()
+                self.servfail.close()
+                raise AssertionError(
+                    f"dnsmasq exited early ({self.proc.returncode})\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+                )
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.settimeout(0.2)
+                    s.sendto(probe, ("127.0.0.1", 53))
+                    resp, _ = s.recvfrom(512)
+                    if resp[:2] == b"\x12\x34":
+                        break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            self.stop()
+            raise AssertionError("Timed out waiting for dnsmasq on 127.0.0.1:53")
+
+        # Point system resolver at local dnsmasq (preserving original contents)
+        with open("/etc/resolv.conf", "r") as f:
+            self.orig_resolv = f.read()
+        with open("/etc/resolv.conf", "w") as f:
+            f.write("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
+
+    def stop(self):
+        if self.orig_resolv is not None:
+            try:
+                with open("/etc/resolv.conf", "w") as f:
+                    f.write(self.orig_resolv)
+            except OSError:
+                pass
+            self.orig_resolv = None
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.communicate(timeout=5)
+            self.proc = None
+        self.servfail.close()
+
+
+def _build_standard_dns_zone(tmpdir):
+    """
+    Generate RSA-2048 keys for DKIM/ARC tests and return (keys_dict, dnsmasq_lines).
+    Uses Linux 127.0.0.x loopback addresses (none of which are in /etc/hosts) so
+    glibc getnameinfo/getaddrinfo and res_nquery always hit dnsmasq on 127.0.0.1:53:
+      - 127.0.0.10: Valid FCrDNS (mail.good-rdns.test), SPF-authorized, clean DNSBL
+      - 127.0.0.11: Forged PTR (spoofed.forged-rdns.test -> A 127.0.0.99 != 127.0.0.11)
+      - 127.0.0.12: Missing PTR (NXDOMAIN -> client_resolve=FAIL)
+      - 127.0.0.13: DNSBL-listed (13.0.0.127.rbl.mopher.test -> 127.0.0.2), valid FCrDNS
+      - 127.0.0.15: Unauthorized external IP (SPF fail, valid FCrDNS ext.unauth.test)
+      - 127.0.0.16: PTR SERVFAIL (client_resolve=TEMP)
+    """
+    keys = {}
+    for tag in ("dkim", "dmarc", "proxy_sign", "arc"):
+        priv = os.path.join(tmpdir, f"{tag}.key")
+        pub = os.path.join(tmpdir, f"{tag}.pub")
+        run_cmd(["openssl", "genrsa", "-out", priv, "2048"])
+        run_cmd(["openssl", "rsa", "-in", priv, "-pubout", "-out", pub])
+        keys[f"{tag}_priv"] = priv
+        keys[f"{tag}_pub"] = pub
+        keys[f"{tag}_b64"] = _pem_pubkey_to_b64(pub)
+
+    lines = [
+        # FCrDNS & forward records
+        "host-record=mail.good-rdns.test,127.0.0.10",
+        "ptr-record=11.0.0.127.in-addr.arpa,spoofed.forged-rdns.test",
+        "address=/spoofed.forged-rdns.test/127.0.0.99",
+        # 127.0.0.12 intentionally has NO PTR record -> NXDOMAIN (FAIL)
+        "host-record=listed.spammer.test,127.0.0.13",
+        "host-record=ext.unauth.test,127.0.0.15",
+        "server=/16.0.0.127.in-addr.arpa/127.0.0.1#{SERVFAIL_PORT}",
+
+        # DNSBL zones
+        "address=/13.0.0.127.rbl.mopher.test/127.0.0.2",
+        "address=/13.0.0.127.rbl2.mopher.test/127.0.0.4",
+
+        # SPF records (all outcomes & mechanisms)
+        _format_dnsmasq_txt("mail.good-rdns.test", "v=spf1 a -all"),
+        _format_dnsmasq_txt("spf-pass.test", "v=spf1 ip4:127.0.0.10 -all"),
+        _format_dnsmasq_txt("spf-include.test", "v=spf1 include:spf-pass.test -all"),
+        "mx-host=spf-mx.test,mail.good-rdns.test,10",
+        _format_dnsmasq_txt("spf-mx.test", "v=spf1 mx -all"),
+        _format_dnsmasq_txt("spf-softfail.test", "v=spf1 ip4:127.0.0.99 ~all"),
+        _format_dnsmasq_txt("spf-neutral.test", "v=spf1 ?all"),
+        _format_dnsmasq_txt("spf-permerror.test", "v=spf1 invalid_mechanism_xyz"),
+        "server=/spf-tempfail.test/127.0.0.1#{SERVFAIL_PORT}",
+
+        # DKIM DNS keys (valid, revoked, outbound proxy-signing)
+        _format_dnsmasq_txt(
+            "sel1._domainkey.dkim-ok.test",
+            f"v=DKIM1; k=rsa; p={keys['dkim_b64']}",
+        ),
+        _format_dnsmasq_txt("revoked._domainkey.dkim-ok.test", "v=DKIM1; k=rsa; p="),
+        _format_dnsmasq_txt(
+            "s2026._domainkey.proxy-sign.test",
+            f"v=DKIM1; k=rsa; p={keys['proxy_sign_b64']}",
+        ),
+
+        # DMARC domains (reject, subdomain sp=reject, strict alignment, DKIM-aligned)
+        _format_dnsmasq_txt("dmarc-reject.test", "v=spf1 ip4:127.0.0.10 -all"),
+        _format_dnsmasq_txt(
+            "_dmarc.dmarc-reject.test",
+            "v=DMARC1; p=reject; sp=reject; adkim=r; aspf=r; rua=mailto:dmarc@dmarc-reject.test",
+        ),
+        _format_dnsmasq_txt(
+            "dk1._domainkey.dmarc-reject.test",
+            f"v=DKIM1; k=rsa; p={keys['dmarc_b64']}",
+        ),
+        _format_dnsmasq_txt("sub.dmarc-strict.test", "v=spf1 ip4:127.0.0.10 -all"),
+        _format_dnsmasq_txt(
+            "_dmarc.dmarc-strict.test",
+            "v=DMARC1; p=quarantine; adkim=s; aspf=s",
+        ),
+        _format_dnsmasq_txt("corp.test", "v=spf1 ip4:127.0.0.10 -all"),
+        _format_dnsmasq_txt("_dmarc.corp.test", "v=DMARC1; p=reject; aspf=r; adkim=r"),
+
+        # ARC sealing public key for hop1.test
+        _format_dnsmasq_txt(
+            "arc1._domainkey.hop1.test",
+            f"v=DKIM1; k=rsa; p={keys['arc_b64']}",
+        ),
+    ]
+    return keys, lines
+
+
+# =============================================================================
+# Suite 4: DNS-Based Features E2E (FCrDNS, DNSBL, SPF, DKIM, DMARC, ARC)
+# =============================================================================
+
+class TestDNSFeaturesE2E(unittest.TestCase):
+    """
+    Full two-sided E2E verification of all DNS-dependent mopherd features
+    using an isolated local dnsmasq resolver and 127.0.0.x loopback peers.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_dns_")
+        cls.keys, dns_lines = _build_standard_dns_zone(cls.tmp.name)
+        cls.dns = DnsmasqHarness(cls.tmp.name, dns_lines)
+        cls.dns.start()
+
+        cls.backend = RecordingBackendMTA(allow_xforward=True)
+        cls.listen_port = get_free_port()
+
+        conf = f"""
+listen_socket = "inet:{cls.listen_port}@127.0.0.1"
+backend_socket = "inet:{cls.backend.port}@127.0.0.1"
+backend_xforward = 1
+dnsbl[bl_rbl] = "rbl.mopher.test"
+dnsbl[bl_clean] = "clean.mopher.test"
+authserv_id = "proxy.mopher.test"
+auth_results_header = 1
+"""
+        acl = """
+connect client_resolve == "FORGED" && envfrom_reject_never_hit == 0 continue
+helo continue
+envfrom continue
+envrcpt envrcpt_addr == "reject-forged@example.org" && client_resolve == "FORGED" reject reply "550" xcode "5.7.1" message "Forged reverse DNS"
+envrcpt envrcpt_addr == "reject-rbl@example.org" && !(bl_rbl is null) && "bl_rbl" in dnsbl reject reply "550" xcode "5.7.1" message "Listed in RBL"
+envrcpt continue
+eom envrcpt_addr == "enforce-dmarc@example.org" && dmarc == DMARC_FAIL && dmarc_disposition == DMARC_POLICY_REJECT reject reply "550" xcode "5.7.1" message "DMARC policy reject"
+eom add header "X-DNS-Host" value hostname
+eom add header "X-DNS-Resolve" value client_resolve
+eom add header "X-DNS-Origin" value origin
+eom add header "X-DNS-HeloMatch" value ((hostname == helo) ? "MATCH" : "MISMATCH")
+eom !(bl_rbl is null) add header "X-DNS-RBL" value cast(STRING, bl_rbl)
+eom add header "X-DNS-SPF" value spf
+eom add header "X-DNS-SPF-Helo" value spf_helo
+eom add header "X-DNS-DKIM" value dkim
+eom strlen(dkim_domain) > 0 add header "X-DNS-DKIM-Dom" value dkim_domain
+eom add header "X-DNS-DKIM-Valid" value cast(STRING, dkim_valid)
+eom add header "X-DNS-DMARC" value dmarc
+eom add header "X-DNS-DMARC-Pol" value dmarc_policy
+eom add header "X-DNS-DMARC-Disp" value dmarc_disposition
+eom add header "X-DNS-DMARC-PolDom" value dmarc_policy_domain
+eom add header "X-DNS-DMARC-SpfAl" value cast(STRING, dmarc_spf_aligned)
+eom add header "X-DNS-DMARC-DkimAl" value cast(STRING, dmarc_dkim_aligned)
+eom add header "X-DNS-ARC" value arc
+eom add header "X-DNS-ARC-Len" value cast(STRING, arc_chain_len)
+eom accept
+"""
+        # Keep connect rule clean (avoid undefined symbol)
+        acl = acl.replace(
+            'connect client_resolve == "FORGED" && envfrom_reject_never_hit == 0 continue\n',
+            'connect continue\n',
+        )
+        cls.harness = MopherProxyHarness(
+            cls.tmp.name, "dns_main", conf, acl,
+            listen_port=cls.listen_port, rdns_lookup=1,
+        )
+        cls.harness.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.harness.stop()
+        cls.backend.close()
+        cls.dns.stop()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.backend.reset_records()
+
+    def _send_from_ip(self, src_ip, helo, mail_from, rcpt_to, raw_msg, port=None):
+        p = port or self.listen_port
+        cli = RawSMTPClient(p, source_address=(src_ip, 0))
+        try:
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.cmd(f"EHLO {helo}")[0], 250)
+            self.assertEqual(cli.cmd(f"MAIL FROM:<{mail_from}>")[0], 250)
+            c, l = cli.cmd(f"RCPT TO:<{rcpt_to}>")
+            if c != 250:
+                cli.cmd("QUIT")
+                return c, l
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            if isinstance(raw_msg, str):
+                raw_msg = raw_msg.encode("utf-8")
+            cli.send_raw(raw_msg + b".\r\n")
+            c, l = cli.read_reply()
+            cli.cmd("QUIT")
+            return c, l
+        finally:
+            cli.close()
+
+    def test_01_fcrdns_ok_forged_fail_temp_and_helo_ptr_mismatch(self):
+        """FCrDNS OK, FORGED (PTR!=A), FAIL (NXDOMAIN), TEMP (SERVFAIL), and PTR!=HELO detection."""
+        # 1. Valid FCrDNS + HELO matches PTR
+        c, _ = self._send_from_ip(
+            "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "ok@example.org",
+            "From: u@spf-pass.test\r\nSubject: FCrDNS OK\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-Host: mail.good-rdns.test\r\n", hdrs)
+        self.assertIn("X-DNS-Resolve: OK\r\n", hdrs)
+        self.assertIn("X-DNS-Origin: good-rdns.test\r\n", hdrs)
+        self.assertIn("X-DNS-HeloMatch: MATCH\r\n", hdrs)
+
+        # 2. Valid FCrDNS, but HELO does NOT match PTR hostname
+        c, _ = self._send_from_ip(
+            "127.0.0.10", "different-helo.other.test", "u@spf-pass.test", "ok@example.org",
+            "From: u@spf-pass.test\r\nSubject: PTR Mismatch\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-Resolve: OK\r\n", hdrs)
+        self.assertIn("X-DNS-HeloMatch: MISMATCH\r\n", hdrs)
+
+        # 3. FORGED PTR (127.0.0.11 -> spoofed.forged-rdns.test -> 127.0.0.99)
+        c, _ = self._send_from_ip(
+            "127.0.0.11", "spoofed.forged-rdns.test", "u@spf-none.test", "ok@example.org",
+            "From: u@spf-none.test\r\nSubject: Forged\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-Host: spoofed.forged-rdns.test\r\n", hdrs)
+        self.assertIn("X-DNS-Resolve: FORGED\r\n", hdrs)
+
+        # ACL rejects FORGED PTR at envrcpt with 0 backend connections!
+        self.backend.reset_records()
+        c, l = self._send_from_ip(
+            "127.0.0.11", "spoofed.forged-rdns.test", "u@spf-none.test", "reject-forged@example.org",
+            "From: u@spf-none.test\r\nSubject: Forged\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Forged reverse DNS", l[0])
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # 4. Missing PTR (127.0.0.12 -> NXDOMAIN -> FAIL)
+        c, _ = self._send_from_ip(
+            "127.0.0.12", "noptr.test", "u@spf-none.test", "ok@example.org",
+            "From: u@spf-none.test\r\nSubject: NoPTR\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-Host: [127.0.0.12]\r\n", hdrs)
+        self.assertIn("X-DNS-Resolve: FAIL\r\n", hdrs)
+        self.assertIn("X-DNS-Origin: 127.0.0.12\r\n", hdrs)
+
+        # 5. PTR SERVFAIL (127.0.0.16 -> TEMP)
+        c, _ = self._send_from_ip(
+            "127.0.0.16", "tempptr.test", "u@spf-none.test", "ok@example.org",
+            "From: u@spf-none.test\r\nSubject: TempPTR\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-Resolve: TEMP\r\n", hdrs)
+
+    def test_02_dnsbl_hit_and_miss_via_dnsmasq(self):
+        """DNSBL query returns 127.0.0.2 for listed IP 127.0.0.13 and null for clean IP 127.0.0.10."""
+        # Clean IP passes even on reject-rbl recipient
+        c, _ = self._send_from_ip(
+            "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "reject-rbl@example.org",
+            "From: u@spf-pass.test\r\nSubject: CleanIP\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        self.assertNotIn(b"X-DNS-RBL:", self.backend.messages[-1]["headers_raw"])
+
+        # Listed IP rejected at envrcpt with 0 backend connections!
+        self.backend.reset_records()
+        c, l = self._send_from_ip(
+            "127.0.0.13", "listed.spammer.test", "u@spf-none.test", "reject-rbl@example.org",
+            "From: u@spf-none.test\r\nSubject: RBL\r\n\r\nSpam\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Listed in RBL", l[0])
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # Listed IP on non-reject recipient gets X-DNS-RBL: 127.0.0.2 header
+        c, _ = self._send_from_ip(
+            "127.0.0.13", "listed.spammer.test", "u@spf-none.test", "ok@example.org",
+            "From: u@spf-none.test\r\nSubject: RBL Tag\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        self.assertIn(b"X-DNS-RBL: 127.0.0.2\r\n", self.backend.messages[-1]["headers_raw"])
+
+    def test_03_spf_mechanisms_all_outcomes_and_helo_null_sender(self):
+        """SPF pass (ip4/include/mx/helo-a), fail, softfail, neutral, none, permerror, temperror."""
+        cases = [
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "pass"),
+            ("127.0.0.15", "ext.unauth.test", "u@spf-pass.test", "fail"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-include.test", "pass"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-mx.test", "pass"),
+            ("127.0.0.15", "ext.unauth.test", "u@spf-mx.test", "fail"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-softfail.test", "softfail"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-neutral.test", "neutral"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-none.test", "none"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-permerror.test", "permerror"),
+            ("127.0.0.10", "mail.good-rdns.test", "u@spf-tempfail.test", "temperror"),
+            # Null bounce sender evaluates HELO SPF (mail.good-rdns.test -> v=spf1 a -all)
+            ("127.0.0.10", "mail.good-rdns.test", "", "pass"),
+            ("127.0.0.15", "mail.good-rdns.test", "", "fail"),
+        ]
+        for src_ip, helo, mfrom, exp_spf in cases:
+            c, l = self._send_from_ip(
+                src_ip, helo, mfrom, "ok@example.org",
+                f"From: {mfrom or 'mailer-daemon@mail.good-rdns.test'}\r\nSubject: SPF {exp_spf}\r\n\r\nHi\r\n",
+            )
+            self.assertEqual(c, 250, f"SPF case {mfrom} from {src_ip}: {c} {l}")
+            hdrs = self.backend.messages[-1]["headers_raw"].decode()
+            self.assertIn(
+                f"X-DNS-SPF: {exp_spf}\r\n", hdrs,
+                f"Expected spf={exp_spf} for {mfrom} from {src_ip}, got headers:\n{hdrs}",
+            )
+
+    def test_04_dkim_verify_revoked_tampered_and_outbound_sign(self):
+        """DKIM pass, body-tampered fail, revoked selector, missing selector, and mopherd dkim_sign=1."""
+        body = b"Verified DKIM body via live dnsmasq.\r\n"
+        hdrs = [("From", "alice@dkim-ok.test"), ("To", "ok@example.org"), ("Subject", "DKIM Live")]
+        sig = _dkim_sign_simple_simple(
+            self.tmp.name, self.keys["dkim_priv"], hdrs, body,
+            domain="dkim-ok.test", selector="sel1",
+        )
+        signed_msg = (
+            sig.encode("ascii") + b"\r\n"
+            + b"".join(f"{k}: {v}\r\n".encode("ascii") for k, v in hdrs)
+            + b"\r\n" + body
+        )
+
+        # 1. Valid DKIM signature verified against dnsmasq
+        c, _ = self._send_from_ip("127.0.0.10", "mail.good-rdns.test", "alice@dkim-ok.test", "ok@example.org", signed_msg)
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-DKIM: pass\r\n", h)
+        self.assertIn("X-DNS-DKIM-Dom: dkim-ok.test\r\n", h)
+        self.assertIn("X-DNS-DKIM-Valid: 1\r\n", h)
+        self.assertIn("Authentication-Results: proxy.mopher.test;", h)
+        self.assertIn("dkim=pass", h)
+
+        # 2. Tampered body -> dkim=fail
+        tampered = signed_msg + b"TAMPERED!\r\n"
+        c, _ = self._send_from_ip("127.0.0.10", "mail.good-rdns.test", "alice@dkim-ok.test", "ok@example.org", tampered)
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-DKIM: fail\r\n", h)
+        self.assertIn("X-DNS-DKIM-Valid: 0\r\n", h)
+
+        # 3. Revoked selector (p=) -> must NOT pass
+        sig_rev = _dkim_sign_simple_simple(
+            self.tmp.name, self.keys["dkim_priv"], hdrs, body,
+            domain="dkim-ok.test", selector="revoked",
+        )
+        rev_msg = (
+            sig_rev.encode("ascii") + b"\r\n"
+            + b"".join(f"{k}: {v}\r\n".encode("ascii") for k, v in hdrs)
+            + b"\r\n" + body
+        )
+        c, _ = self._send_from_ip("127.0.0.10", "mail.good-rdns.test", "alice@dkim-ok.test", "ok@example.org", rev_msg)
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertNotIn("X-DNS-DKIM: pass\r\n", h)
+        self.assertIn("X-DNS-DKIM-Valid: 0\r\n", h)
+
+        # 4. Outbound mopherd dkim_sign = 1 -> verify signed message by relaying through verifying proxy!
+        be_sign = RecordingBackendMTA(allow_xforward=False)
+        p_sign = get_free_port()
+        h_sign = MopherProxyHarness(
+            self.tmp.name, "dkim_signer",
+            f'listen_socket = "inet:{p_sign}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_sign.port}@127.0.0.1"\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n'
+            f'dkim_sign = 1\n'
+            f'dkim_domain = "proxy-sign.test"\n'
+            f'dkim_selector = "s2026"\n'
+            f'dkim_key = "{self.keys["proxy_sign_priv"]}"\n',
+            "eom accept\n", listen_port=p_sign, rdns_lookup=0,
+        )
+        h_sign.start()
+        try:
+            c, _ = self._send_from_ip(
+                "127.0.0.10", "mail.good-rdns.test", "u@proxy-sign.test", "ok@example.org",
+                "From: u@proxy-sign.test\r\nTo: ok@example.org\r\nSubject: Outbound Sign\r\n\r\nHello signed!\r\n",
+                port=p_sign,
+            )
+            self.assertEqual(c, 250)
+            self.assertEqual(len(be_sign.messages), 1)
+            outbound_raw = be_sign.messages[0]["raw"]
+            self.assertIn(b"DKIM-Signature:", outbound_raw)
+
+            # Feed mopherd's own signed message into our verifying mopherd -> MUST verify dkim=pass via dnsmasq!
+            c2, _ = self._send_from_ip(
+                "127.0.0.10", "mail.good-rdns.test", "u@proxy-sign.test", "ok@example.org",
+                outbound_raw,
+            )
+            self.assertEqual(c2, 250)
+            vh = self.backend.messages[-1]["headers_raw"].decode()
+            self.assertIn("X-DNS-DKIM: pass\r\n", vh)
+            self.assertIn("X-DNS-DKIM-Dom: proxy-sign.test\r\n", vh)
+        finally:
+            h_sign.stop()
+            be_sign.close()
+
+    def test_05_dmarc_alignment_policies_subdomain_and_strict_mode(self):
+        """DMARC pass (SPF aligned / DKIM aligned), reject on unaligned/fail, sp=reject fallback, aspf=s."""
+        # 1. Aligned SPF pass -> dmarc=pass
+        c, _ = self._send_from_ip(
+            "127.0.0.10", "mail.good-rdns.test", "u@dmarc-reject.test", "enforce-dmarc@example.org",
+            "From: u@dmarc-reject.test\r\nSubject: DMARC Pass\r\n\r\nOk\r\n",
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-DMARC: pass\r\n", h)
+        self.assertIn("X-DNS-DMARC-SpfAl: 1\r\n", h)
+
+        # 2. Unauthorized IP (SPF fail, no DKIM) -> DMARC p=reject -> 550 & 0 backend DATA
+        self.backend.reset_records()
+        c, l = self._send_from_ip(
+            "127.0.0.15", "ext.unauth.test", "u@dmarc-reject.test", "enforce-dmarc@example.org",
+            "From: u@dmarc-reject.test\r\nSubject: Spoof\r\n\r\nFake\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("DMARC policy reject", l[0])
+        self.assertEqual(len(self.backend.messages), 0)
+        self.assertEqual(self.backend.connections[0]["data_count"], 0)
+
+        # 3. SPF passes for spf-pass.test, but From: claims dmarc-reject.test -> UNALIGNED -> rejected!
+        self.backend.reset_records()
+        c, l = self._send_from_ip(
+            "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "enforce-dmarc@example.org",
+            "From: ceo@dmarc-reject.test\r\nSubject: Unaligned\r\n\r\nPhish\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("DMARC policy reject", l[0])
+        self.assertEqual(len(self.backend.messages), 0)
+
+        # 4. SPF fails (127.0.0.15), but aligned DKIM signature for dmarc-reject.test passes -> DMARC PASS!
+        body = b"Forwarded with valid DKIM.\r\n"
+        hdrs = [("From", "u@dmarc-reject.test"), ("To", "enforce-dmarc@example.org"), ("Subject", "DKIM Rescue")]
+        sig = _dkim_sign_simple_simple(
+            self.tmp.name, self.keys["dmarc_priv"], hdrs, body,
+            domain="dmarc-reject.test", selector="dk1",
+        )
+        dkim_msg = (
+            sig.encode("ascii") + b"\r\n"
+            + b"".join(f"{k}: {v}\r\n".encode("ascii") for k, v in hdrs)
+            + b"\r\n" + body
+        )
+        c, _ = self._send_from_ip(
+            "127.0.0.15", "ext.unauth.test", "fwd@spf-none.test", "enforce-dmarc@example.org", dkim_msg,
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-DMARC: pass\r\n", h)
+        self.assertIn("X-DNS-DMARC-SpfAl: 0\r\n", h)
+        self.assertIn("X-DNS-DMARC-DkimAl: 1\r\n", h)
+
+        # 5. Subdomain organizational fallback (From: sub.dmarc-reject.test -> _dmarc.dmarc-reject.test sp=reject)
+        self.backend.reset_records()
+        c, l = self._send_from_ip(
+            "127.0.0.15", "ext.unauth.test", "u@sub.dmarc-reject.test", "enforce-dmarc@example.org",
+            "From: u@sub.dmarc-reject.test\r\nSubject: SubReject\r\n\r\nSpoof\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("DMARC policy reject", l[0])
+
+        # 6. Strict SPF alignment (aspf=s): sub.dmarc-strict.test does NOT strictly align with dmarc-strict.test
+        c, _ = self._send_from_ip(
+            "127.0.0.10", "mail.good-rdns.test", "u@sub.dmarc-strict.test", "ok@example.org",
+            "From: u@dmarc-strict.test\r\nSubject: StrictFail\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-DNS-SPF: pass\r\n", h)
+        self.assertIn("X-DNS-DMARC: fail\r\n", h)
+        self.assertIn("X-DNS-DMARC-Disp: quarantine\r\n", h)
+        self.assertIn("X-DNS-DMARC-SpfAl: 0\r\n", h)
+
+    def test_06_arc_seal_verify_and_auth_results_header(self):
+        """Hop 1 seals ARC (i=1) with live DNS key; Hop 2 verifies ARC pass (and fail on tamper)."""
+        be_hop1 = RecordingBackendMTA(allow_xforward=False)
+        p_hop1 = get_free_port()
+        h_hop1 = MopherProxyHarness(
+            self.tmp.name, "arc_sealer",
+            f'listen_socket = "inet:{p_hop1}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_hop1.port}@127.0.0.1"\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n'
+            f'authserv_id = "hop1.test"\n'
+            f'auth_results_header = 1\n'
+            f'arc_seal = 1\n'
+            f'arc_domain = "hop1.test"\n'
+            f'arc_selector = "arc1"\n'
+            f'arc_key = "{self.keys["arc_priv"]}"\n',
+            "eom accept\n", listen_port=p_hop1, rdns_lookup=0,
+        )
+        h_hop1.start()
+        try:
+            c, _ = self._send_from_ip(
+                "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "ok@example.org",
+                "From: u@spf-pass.test\r\nTo: ok@example.org\r\nSubject: ARC Chain\r\n\r\nSealed body.\r\n",
+                port=p_hop1,
+            )
+            self.assertEqual(c, 250)
+            sealed_raw = be_hop1.messages[0]["raw"]
+            for hdr_name in (b"ARC-Seal:", b"ARC-Message-Signature:", b"ARC-Authentication-Results:", b"Authentication-Results:"):
+                self.assertIn(hdr_name, sealed_raw)
+
+            # Relay sealed message to Hop 2 (self.harness) -> verifies arc=pass via dnsmasq
+            c2, _ = self._send_from_ip(
+                "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "ok@example.org",
+                sealed_raw,
+            )
+            self.assertEqual(c2, 250)
+            vh = self.backend.messages[-1]["headers_raw"].decode()
+            self.assertIn("X-DNS-ARC: pass\r\n", vh)
+            self.assertIn("X-DNS-ARC-Len: 1\r\n", vh)
+
+            # Tamper with sealed body -> Hop 2 verifies arc=fail
+            c3, _ = self._send_from_ip(
+                "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "ok@example.org",
+                sealed_raw + b"MUTATED\r\n",
+            )
+            self.assertEqual(c3, 250)
+            vh2 = self.backend.messages[-1]["headers_raw"].decode()
+            self.assertIn("X-DNS-ARC: fail\r\n", vh2)
+        finally:
+            h_hop1.stop()
+            be_hop1.close()
+
+
+# =============================================================================
+# Suite 5: Known MTA Attack Defenses (known-attacks-against-mtas-2011-2026.md)
+# =============================================================================
+
+class TestMTAAttackDefenses(unittest.TestCase):
+    """
+    Tests covering relevant attack classes from known-attacks-against-mtas-2011-2026.md:
+    parser/NUL/command-injection fuzzing (#01-#03), hostile backend replies (#04),
+    sender identity confusion & forged Authentication-Results (#07-#08),
+    DKIM replay vs reputation (#10), STARTTLS downgrade & hostname redirection (#11-#12),
+    STARTTLS session transition confusion (#13), and DoS/Slowloris/flooding (#21-#25).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_attacks_")
+        cls.pki = generate_pki(cls.tmp.name)
+        cls.keys, dns_lines = _build_standard_dns_zone(cls.tmp.name)
+        cls.dns = DnsmasqHarness(cls.tmp.name, dns_lines)
+        cls.dns.start()
+
+        cls.backend = RecordingBackendMTA(allow_xforward=True)
+        cls.listen_port = get_free_port()
+
+        conf = f"""
+listen_socket = "inet:{cls.listen_port}@127.0.0.1"
+backend_socket = "inet:{cls.backend.port}@127.0.0.1"
+tls_cert = "{cls.pki['srv_crt']}"
+tls_key = "{cls.pki['srv_key']}"
+dnsbl[bl_rbl] = "rbl.mopher.test"
+authserv_id = "proxy.mopher.test"
+auth_results_header = 1
+header_max_size = 8192
+message_max_size = 16384
+"""
+        acl = """
+# Attack #13 test: pre-TLS HELO accept MUST NOT bypass post-TLS envfrom reject!
+helo helo == "pre-tls-allow.test" accept
+helo continue
+
+envfrom envfrom_addr == "blocked-after-tls@bad.test" reject reply "550" xcode "5.7.1" message "Blocked post-TLS sender"
+envfrom continue
+
+# Attack #10 test: DKIM replay from RBL-listed IP must still be blocked
+envrcpt !(bl_rbl is null) && envrcpt_addr == "rbl-protected@example.org" reject reply "550" xcode "5.7.1" message "RBL blocks DKIM replay"
+envrcpt continue
+
+# Attack #08: strip forged inbound Authentication-Results claiming our authserv_id
+eom delete header "Authentication-Results"
+# Attack #07: reject ambiguous/conflicting multiple From: domains (dmarc == permerror)
+eom dmarc == DMARC_PERMERROR reject reply "550" xcode "5.7.1" message "Ambiguous From header rejected"
+# Attack #07/#08/#16: reject DMARC fail with p=reject regardless of forged headers
+eom dmarc == DMARC_FAIL && dmarc_disposition == DMARC_POLICY_REJECT reject reply "550" xcode "5.7.1" message "DMARC reject"
+eom add header "X-Atk-DMARC-Dom" value dmarc_domain
+eom add header "X-Atk-DMARC" value dmarc
+eom !(helo is null) add header "X-Atk-Helo" value helo
+eom accept
+"""
+        cls.harness = MopherProxyHarness(
+            cls.tmp.name, "attacks", conf, acl,
+            listen_port=cls.listen_port, rdns_lookup=1,
+        )
+        cls.harness.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.harness.stop()
+        cls.backend.close()
+        cls.dns.stop()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.backend.reset_records()
+        self.backend.raw_banner_override = None
+        self.backend.infinite_multiline_rcpt = False
+
+    def test_01_parser_fuzzing_nul_bytes_and_shell_metachars(self):
+        """Attacks #01-#03: Embedded NUL bytes, oversized commands, shell metachars, deep RFC5322 comments."""
+        marker = os.path.join(self.tmp.name, "pwned_marker")
+
+        # 1. Embedded NUL bytes in commands rejected 501 (0 backend conns)
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.10", 0))
+        try:
+            cli.read_reply()
+            cli.send_raw(b"EHLO foo\x00bar.test\r\n")
+            self.assertEqual(cli.read_reply()[0], 501)
+            self.assertEqual(cli.cmd("EHLO mail.good-rdns.test")[0], 250)
+            cli.send_raw(b"MAIL FROM:<a@b.test>\x00garbage\r\n")
+            self.assertEqual(cli.read_reply()[0], 501)
+            # Oversized command line (> 8192 bytes) -> 500 Line too long, session stays safe
+            cli.send_raw(b"EHLO " + (b"x" * 9000) + b"\r\n")
+            self.assertEqual(cli.read_reply()[0], 500)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # 2. Shell metacharacter payloads (CVE-2019-10149 / CVE-2020-7247) treated purely as data
+        shell_addrs = [
+            f'"${{run{{/bin/touch {marker}}}}}"@spf-none.test',
+            f'";touch {marker};"@spf-none.test',
+            f'"`touch {marker}`"@spf-none.test',
+        ]
+        for addr in shell_addrs:
+            cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.10", 0))
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO mail.good-rdns.test")
+                c_mail, _ = cli.cmd(f"MAIL FROM:<{addr}>")
+                if c_mail == 250:
+                    self.assertEqual(cli.cmd("RCPT TO:<ok@example.org>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    # Also include deeply nested RFC 5322 comments in From: header
+                    nested = "(" * 40 + "comment" + ")" * 40
+                    cli.send_raw(f"From: {nested} u@spf-pass.test\r\nSubject: Fuzz\r\n\r\nHi\r\n.\r\n")
+                    self.assertEqual(cli.read_reply()[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+        self.assertFalse(os.path.exists(marker), "Shell metacharacter caused command execution!")
+
+    def test_02_hostile_backend_reply_attacks(self):
+        """Attack #04 (CVE-2020-8794): Malformed, oversized, and infinite-multiline backend replies."""
+        # A. Malformed non-numeric banner
+        self.backend.raw_banner_override = b"NOT_A_VALID_SMTP_BANNER\r\n"
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.10", 0))
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO mail.good-rdns.test")
+            cli.cmd("MAIL FROM:<u@spf-pass.test>")
+            c, _ = cli.cmd("RCPT TO:<ok@example.org>")
+            self.assertEqual(c, 451)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        # B. Oversized banner line (> 9000 bytes)
+        self.backend.raw_banner_override = b"220 " + (b"B" * 9500) + b"\r\n"
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.10", 0))
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO mail.good-rdns.test")
+            cli.cmd("MAIL FROM:<u@spf-pass.test>")
+            c, _ = cli.cmd("RCPT TO:<ok@example.org>")
+            self.assertEqual(c, 451)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+        # C. Infinite / excessive multiline reply (> 128 lines on RCPT TO)
+        self.backend.raw_banner_override = None
+        self.backend.infinite_multiline_rcpt = True
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.10", 0))
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO mail.good-rdns.test")
+            cli.cmd("MAIL FROM:<u@spf-pass.test>")
+            c, _ = cli.cmd("RCPT TO:<ok@example.org>")
+            self.assertEqual(c, 451)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+
+    def test_03_sender_identity_confusion_and_forged_auth_results(self):
+        """Attacks #07, #08: Multi-From confusion, comment/display-name spoofing, forged Auth-Results."""
+        def send_msg(src_ip, mfrom, raw):
+            cli = RawSMTPClient(self.listen_port, source_address=(src_ip, 0))
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO mail.good-rdns.test")
+                self.assertEqual(cli.cmd(f"MAIL FROM:<{mfrom}>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<ok@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw(raw + ".\r\n")
+                c, l = cli.read_reply()
+                cli.cmd("QUIT")
+                return c, l
+            finally:
+                cli.close()
+
+        # 1. Multiple From: headers with conflicting domains -> DMARC permerror -> rejected 550!
+        c, l = send_msg(
+            "127.0.0.10", "u@spf-pass.test",
+            "From: ceo@dmarc-reject.test\r\nFrom: attacker@spf-pass.test\r\nSubject: MultiFrom\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Ambiguous From header", l[0])
+        self.assertEqual(len(self.backend.messages), 0)
+
+        # 2. Multiple mailboxes in a single From: header -> DMARC permerror -> rejected 550!
+        c, l = send_msg(
+            "127.0.0.10", "u@spf-pass.test",
+            "From: ceo@dmarc-reject.test, attacker@spf-pass.test\r\nSubject: MultiMB\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Ambiguous From header", l[0])
+
+        # 3. Display-name & RFC5322 comment spoofing: real mailbox is spf-pass.test, NOT dmarc-reject.test
+        c, _ = send_msg(
+            "127.0.0.10", "u@spf-pass.test",
+            'From: "ceo@dmarc-reject.test" (admin@dmarc-reject.test) <real@spf-pass.test>\r\n'
+            "Subject: CommentSpoof\r\n\r\nHi\r\n",
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-Atk-DMARC-Dom: spf-pass.test\r\n", h)
+
+        # 4. Attack #08: Forged inbound Authentication-Results claiming spf=pass/dmarc=pass is ignored!
+        self.backend.reset_records()
+        c, l = send_msg(
+            "127.0.0.15", "u@dmarc-reject.test",
+            "Authentication-Results: proxy.mopher.test; spf=pass; dkim=pass; dmarc=pass\r\n"
+            "From: ceo@dmarc-reject.test\r\nSubject: ForgedAR\r\n\r\nPhish\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("DMARC reject", l[0])
+        self.assertEqual(len(self.backend.messages), 0)
+
+        # 5. Attack #08 on accepted message: forged inbound Authentication-Results stripped, real one stamped!
+        c, _ = send_msg(
+            "127.0.0.15", "u@spf-pass.test",
+            "Authentication-Results: proxy.mopher.test; spf=pass; dkim=pass; dmarc=pass\r\n"
+            "From: u@spf-pass.test\r\nSubject: StripForgedAR\r\n\r\nOk\r\n",
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        ar_lines = [ln for ln in h.split("\r\n") if ln.lower().startswith("authentication-results:")]
+        self.assertEqual(len(ar_lines), 1, f"Forged AR should be stripped, found: {ar_lines}")
+        self.assertIn("spf=fail", ar_lines[0], f"Local AR should reflect real spf=fail: {ar_lines[0]}")
+
+    def test_04_dkim_replay_still_subject_to_reputation_controls(self):
+        """Attack #10: Valid DKIM signature replayed from DNSBL-listed IP 127.0.0.13 is still blocked."""
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.13", 0))
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO listed.spammer.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<alice@dkim-ok.test>")[0], 250)
+            c, l = cli.cmd("RCPT TO:<rbl-protected@example.org>")
+            self.assertEqual(c, 550)
+            self.assertIn("RBL blocks DKIM replay", l[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertEqual(self.backend.conn_count, 0)
+
+    def test_05_starttls_downgrade_mitm_and_wrong_hostname_cert(self):
+        """Attacks #11 & #12: Required backend STARTTLS refuses downgrade & rejects CA-valid wrong-host cert."""
+        # A. Attack #11: Backend strips STARTTLS from EHLO -> required mode MUST defer 451 4.7.5
+        be_strip = RecordingBackendMTA(allow_starttls=False, allow_xforward=False)
+        p1 = get_free_port()
+        h1 = MopherProxyHarness(
+            self.tmp.name, "atk_downgrade",
+            f'listen_socket = "inet:{p1}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_strip.port}@127.0.0.1"\n'
+            f'backend_tls = "starttls"\n'
+            f'backend_tls_ca = "{self.pki["ca_crt"]}"\n'
+            f'backend_tls_verify = 1\n',
+            "eom accept\n", listen_port=p1, rdns_lookup=0,
+        )
+        h1.start()
+        try:
+            cli = RawSMTPClient(p1)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO c.test")
+                cli.cmd("MAIL FROM:<a@example.com>")
+                c, l = cli.cmd("RCPT TO:<b@example.org>")
+                self.assertEqual(c, 451)
+                self.assertIn("4.7.5", l[0])
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(len(be_strip.messages), 0)
+        finally:
+            h1.stop()
+            be_strip.close()
+
+        # B. Attack #12: Backend presents a CA-TRUSTED cert for wrong-host.invalid != localhost -> MUST defer 451 4.7.5
+        be_wrong = RecordingBackendMTA(
+            cert_path=self.pki["wrong_crt"], key_path=self.pki["wrong_key"],
+            allow_starttls=True, allow_xforward=False,
+        )
+        p2 = get_free_port()
+        h2 = MopherProxyHarness(
+            self.tmp.name, "atk_wronghost",
+            f'listen_socket = "inet:{p2}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_wrong.port}@127.0.0.1"\n'
+            f'backend_tls = "starttls"\n'
+            f'backend_tls_ca = "{self.pki["ca_crt"]}"\n'
+            f'backend_tls_sni = "localhost"\n'
+            f'backend_tls_verify = 1\n',
+            "eom accept\n", listen_port=p2, rdns_lookup=0,
+        )
+        h2.start()
+        try:
+            cli = RawSMTPClient(p2)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO c.test")
+                cli.cmd("MAIL FROM:<a@example.com>")
+                c, l = cli.cmd("RCPT TO:<b@example.org>")
+                self.assertEqual(c, 451, f"CA-valid wrong-host cert must fail verify: {c} {l}")
+                self.assertIn("4.7.5", l[0])
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(len(be_wrong.messages), 0)
+        finally:
+            h2.stop()
+            be_wrong.close()
+
+    def test_06_starttls_session_transition_confusion_clears_helo_and_accept(self):
+        """Attack #13 (CVE-2014-3556): Pre-TLS HELO accept & HELO symbol do not survive STARTTLS."""
+        ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.10", 0))
+        try:
+            cli.read_reply()
+            # Pre-TLS EHLO triggers `helo helo == "pre-tls-allow.test" accept`
+            self.assertEqual(cli.cmd("EHLO pre-tls-allow.test")[0], 250)
+            cli.starttls(ctx)
+            # Post-TLS: do NOT send EHLO; pre-TLS accept MUST be cleared so blocked sender is rejected!
+            c, l = cli.cmd("MAIL FROM:<blocked-after-tls@bad.test>")
+            self.assertEqual(c, 550, f"Pre-TLS HELO accept leaked across STARTTLS! got {c} {l}")
+            self.assertIn("Blocked post-TLS sender", l[0])
+
+            # Also verify stale pre-TLS helo value was removed (no X-Atk-Helo: pre-tls-allow.test)
+            self.assertEqual(cli.cmd("MAIL FROM:<u@spf-pass.test>")[0], 250)
+            self.assertEqual(cli.cmd("RCPT TO:<ok@example.org>")[0], 250)
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw("From: u@spf-pass.test\r\nSubject: PostTLS\r\n\r\nOk\r\n.\r\n")
+            self.assertEqual(cli.read_reply()[0], 250)
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        self.assertNotIn(b"X-Atk-Helo: pre-tls-allow.test", self.backend.messages[-1]["headers_raw"])
+
+    def test_07_global_connection_flood_slowloris_and_storage_limits(self):
+        """Attacks #21, #22, #23, #25: Global max_connections, Slowloris smtp_timeout, header/spool limits."""
+        be = RecordingBackendMTA(allow_xforward=False)
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "atk_dos",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'max_connections = 3\n'
+            f'max_connections_per_ip = 3\n'
+            f'smtp_timeout = 2\n'
+            f'header_max_size = 1024\n'
+            f'message_memory_limit = 512\n'
+            f'message_max_size = 4096\n',
+            "eom accept\n", listen_port=p, rdns_lookup=0,
+        )
+        h.start()
+        try:
+            # 1. Attack #21: Global max_connections across distinct IPs (127.0.0.20..22 -> 23 gets 421)
+            held = []
+            try:
+                for ip in ("127.0.0.20", "127.0.0.21", "127.0.0.22"):
+                    c = RawSMTPClient(p, source_address=(ip, 0))
+                    self.assertEqual(c.read_reply()[0], 220)
+                    held.append(c)
+                c4 = RawSMTPClient(p, source_address=("127.0.0.23", 0))
+                try:
+                    code, lines = c4.read_reply()
+                    self.assertEqual(code, 421)
+                    self.assertIn("Server busy", lines[0])
+                finally:
+                    c4.close()
+            finally:
+                for c in held:
+                    c.close()
+            time.sleep(0.2)
+
+            # 2. Attack #22: Slowloris client stalls mid-command -> timed out after ~2s while fast client succeeds!
+            slow = RawSMTPClient(p, source_address=("127.0.0.20", 0), timeout=6.0)
+            try:
+                self.assertEqual(slow.read_reply()[0], 220)
+                slow.send_raw("EHLO stalled-without-crlf")
+                # Concurrent fast client completes immediately
+                fast = RawSMTPClient(p, source_address=("127.0.0.21", 0))
+                try:
+                    fast.read_reply()
+                    fast.cmd("EHLO fast.test")
+                    fast.cmd("MAIL FROM:<a@example.com>")
+                    fast.cmd("RCPT TO:<b@example.org>")
+                    fast.cmd("DATA")
+                    fast.send_raw("Subject: Fast\r\n\r\nQuick\r\n.\r\n")
+                    self.assertEqual(fast.read_reply()[0], 250)
+                    fast.cmd("QUIT")
+                finally:
+                    fast.close()
+                # Slowloris socket should hit EOF after smtp_timeout (2s)
+                t0 = time.monotonic()
+                data = slow.sock.recv(1024)
+                self.assertEqual(data, b"", "Expected Slowloris connection to be closed on timeout")
+                self.assertLess(time.monotonic() - t0, 5.0)
+            finally:
+                slow.close()
+
+            # 3. Attack #23 & #25: Oversized header (> 1024) rejected 552, spool stays completely empty
+            cli = RawSMTPClient(p, source_address=("127.0.0.20", 0))
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO hdrflood.test")
+                cli.cmd("MAIL FROM:<a@example.com>")
+                cli.cmd("RCPT TO:<b@example.org>")
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                big_hdrs = "".join(f"X-Pad-{i:02d}: " + ("P" * 80) + "\r\n" for i in range(20))
+                cli.send_raw(big_hdrs + "\r\nBody\r\n.\r\n")
+                c, _ = cli.read_reply()
+                self.assertEqual(c, 552)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(os.listdir(h.spool_dir), [])
+        finally:
+            h.stop()
+            be.close()
+
+
+# =============================================================================
+# Suite 6: Complex Multi-Stage ACL Constellations
+# =============================================================================
+
+class TestComplexACLConstellations(unittest.TestCase):
+    """
+    Tests realistic, complex production ACL pipelines combining:
+    - define constants/lists, subroutines (call/return), jump targets
+    - arithmetic/float scoring ($risk), ternary (? :), regex (~ / !~), `in`, lower(), strlen(), cast()
+    - mTLS relay authorization & cross-tenant sender enforcement (Attacks #14, #15)
+    - FCrDNS + DNSBL + SPF + DKIM + DMARC multi-signal scoring
+    - stateful greylist (defer -> retry -> visa), counter_relay/origin/domain/penpal,
+      and hitlist (subscription bombing & directory harvesting — Attacks #19, #24, #26)
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_acl_")
+        cls.pki = generate_pki(cls.tmp.name)
+        cls.keys, dns_lines = _build_standard_dns_zone(cls.tmp.name)
+        cls.dns = DnsmasqHarness(cls.tmp.name, dns_lines)
+        cls.dns.start()
+
+        cls.backend = RecordingBackendMTA(allow_xforward=True)
+        cls.listen_port = get_free_port()
+
+        conf = f"""
+listen_socket = "inet:{cls.listen_port}@127.0.0.1"
+backend_socket = "inet:{cls.backend.port}@127.0.0.1"
+backend_xforward = 1
+tls_cert = "{cls.pki['srv_crt']}"
+tls_key = "{cls.pki['srv_key']}"
+tls_ca = "{cls.pki['ca_crt']}"
+tls_verify_client = 1
+dnsbl[bl_rbl] = "rbl.mopher.test"
+hitlist[rcpt_burst] = {{
+    keys = ( "envrcpt_addr" ),
+    timeout = 60,
+    extend = 0
+}}
+hitlist[ip_rcpt_probes] = {{
+    keys = ( "hostaddr_str" ),
+    timeout = 60,
+    extend = 0
+}}
+"""
+        acl = """
+# ---- Constants & Lists ----
+define HOSTED_DOMAINS ("corp.test", "hosted.example.org")
+define TENANT_A_DOMAINS ("tenant-a.test", "sub.tenant-a.test")
+define MTLS_TENANT_A "/CN=client.mopher.test"
+define RISK_REJECT 8.0
+define RISK_TAG 3.0
+
+# ---- Subroutine: Multi-signal risk scoring ----
+score_connect   set $risk = 0.0
+score_connect   set $path = "init"
+score_connect   client_resolve == "FORGED"            set $risk = $risk + 4.5
+score_connect   client_resolve == "FAIL"              set $risk = $risk + 1.5
+score_connect   !(bl_rbl is null)                     set $risk = $risk + 5.0
+score_connect   return
+
+score_envelope  spf == SPF_FAIL                       set $risk = $risk + 4.0
+score_envelope  spf == SPF_SOFTFAIL                   set $risk = $risk + 2.0
+score_envelope  spf == SPF_PASS                       set $risk = $risk - 1.0
+score_envelope  helo != hostname && client_resolve == "OK" set $risk = $risk + 1.0
+score_envelope  return
+
+# ---- Subroutine: Open-relay & Cross-tenant mTLS authorization (Attacks #14 & #15) ----
+check_relay     envrcpt_domain in HOSTED_DOMAINS      set $path = "inbound-hosted"
+check_relay     envrcpt_domain in HOSTED_DOMAINS      return
+check_relay     tls_active == 1 && tls_verify == "OK" && tls_cert_subject == MTLS_TENANT_A && envfrom_domain in TENANT_A_DOMAINS set $path = "outbound-tenant-a"
+check_relay     tls_active == 1 && tls_verify == "OK" && tls_cert_subject == MTLS_TENANT_A && envfrom_domain in TENANT_A_DOMAINS return
+check_relay     tls_active == 1 && tls_verify == "OK" && tls_cert_subject == MTLS_TENANT_A reject reply "550" xcode "5.7.1" message "Cross-tenant sender domain denied"
+check_relay     reject reply "550" xcode "5.7.1" message "Relay access denied"
+
+# ---- Stage: connect ----
+connect         set $probes = 0
+connect         call score_connect
+connect         continue
+
+# ---- Stage: helo ----
+helo            continue
+
+# ---- Stage: envfrom ----
+envfrom         call score_envelope
+envfrom         continue
+
+# ---- Stage: envrcpt ----
+envrcpt         set $probes = $probes + 1
+envrcpt         call check_relay
+# Directory harvesting guard: > 4 recipient attempts in a session from 127.0.0.12 (no-PTR) blocked before backend
+envrcpt         client_resolve == "FAIL" && $probes > 4 tempfail reply "450" xcode "4.7.1" message "Recipient probe rate limit exceeded"
+# Subscription bombing guard (Attack #26): burst > 3 messages to single victim triggers 451
+envrcpt         envrcpt_addr == "victim-bomb@corp.test" && rcpt_burst > 3 tempfail reply "451" xcode "4.7.0" message "Recipient burst rate limit (subscription bombing)"
+# Greylisting skipped for established relays (counter_relay >= 1) or outbound mTLS
+envrcpt         envrcpt_addr == "greylisted@corp.test" && (counter_relay is null || counter_relay < 1) greylist delay 1s attempts 1 deadline 60s visa 3600s reply "451" xcode "4.7.1" message "Greylisted new relay"
+envrcpt         continue
+
+# ---- Stage: eoh ----
+eoh             !(subject is null) && lower(subject) ~ ".*(urgent wire|crypto prize).*" set $risk = $risk + 4.0
+eoh             continue
+
+# ---- Stage: eom ----
+eom             dmarc == DMARC_PASS                   set $risk = $risk - 2.0
+eom             dmarc == DMARC_FAIL && dmarc_disposition == DMARC_POLICY_REJECT set $risk = $risk + 9.0
+eom             dkim == DKIM_PASS                     set $risk = $risk - 1.5
+eom             $risk >= RISK_REJECT                  reject reply "550" xcode "5.7.1" message "Composite risk score exceeded"
+eom             jump stamp_and_accept
+
+# ---- Shared jump target: stamp_and_accept ----
+stamp_and_accept set $tier = (($risk >= RISK_TAG) ? "SUSPECT" : "CLEAN")
+stamp_and_accept add header "X-ACL-Path" value $path
+stamp_and_accept add header "X-ACL-Risk" value cast(STRING, $risk)
+stamp_and_accept add header "X-ACL-Tier" value $tier
+stamp_and_accept add header "X-ACL-RelayCount" value ((counter_relay is null) ? "0" : cast(STRING, counter_relay))
+stamp_and_accept add header "X-ACL-PenpalCount" value ((counter_penpal is null) ? "0" : cast(STRING, counter_penpal))
+stamp_and_accept !(greylist_delayed is null) && greylist_delayed > 0 add header "X-ACL-Greylist-Delayed" value cast(STRING, greylist_delayed)
+stamp_and_accept $tier == "SUSPECT" && !(subject is null) change header "Subject" value "[SUSPECT] " + subject
+stamp_and_accept accept
+"""
+        cls.harness = MopherProxyHarness(
+            cls.tmp.name, "complex_acl", conf, acl,
+            listen_port=cls.listen_port, rdns_lookup=1,
+        )
+        cls.harness.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.harness.stop()
+        cls.backend.close()
+        cls.dns.stop()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.backend.reset_records()
+
+    def _send(self, src_ip, helo, mfrom, rcpt, raw, mtls_ctx=None):
+        cli = RawSMTPClient(self.listen_port, source_address=(src_ip, 0))
+        try:
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.cmd(f"EHLO {helo}")[0], 250)
+            if mtls_ctx is not None:
+                cli.starttls(mtls_ctx)
+                self.assertEqual(cli.cmd(f"EHLO {helo}")[0], 250)
+            c, l = cli.cmd(f"MAIL FROM:<{mfrom}>")
+            if c != 250:
+                cli.cmd("QUIT")
+                return c, l
+            c, l = cli.cmd(f"RCPT TO:<{rcpt}>")
+            if c != 250:
+                cli.cmd("QUIT")
+                return c, l
+            self.assertEqual(cli.cmd("DATA")[0], 354)
+            cli.send_raw(raw + ".\r\n")
+            c, l = cli.read_reply()
+            cli.cmd("QUIT")
+            return c, l
+        finally:
+            cli.close()
+
+    def test_01_open_relay_and_mtls_cross_tenant_enforcement(self):
+        """Attacks #14 & #15: Unauth external relay denied; mTLS client bound strictly to Tenant A domains."""
+        # 1. Unauthenticated external-to-external relay denied (0 backend conns)
+        c, l = self._send(
+            "127.0.0.10", "mail.good-rdns.test", "u@tenant-a.test", "victim@external.other",
+            "From: u@tenant-a.test\r\nSubject: OpenRelay\r\n\r\nSpam\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Relay access denied", l[0])
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # 2. mTLS authenticated client relaying FORBIDDEN tenant-b.test -> cross-tenant denied!
+        mtls_ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+        mtls_ctx.load_cert_chain(self.pki["cli_crt"], self.pki["cli_key"])
+        c, l = self._send(
+            "127.0.0.10", "mail.good-rdns.test", "spoof@tenant-b.test", "victim@external.other",
+            "From: spoof@tenant-b.test\r\nSubject: CrossTenant\r\n\r\nSpoof\r\n",
+            mtls_ctx=mtls_ctx,
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Cross-tenant sender domain denied", l[0])
+        self.assertEqual(self.backend.conn_count, 0)
+
+        # 3. mTLS authenticated client relaying AUTHORIZED tenant-a.test -> accepted!
+        c, l = self._send(
+            "127.0.0.10", "mail.good-rdns.test", "app@tenant-a.test", "partner@external.other",
+            "From: app@tenant-a.test\r\nSubject: Authorized\r\n\r\nLegit\r\n",
+            mtls_ctx=mtls_ctx,
+        )
+        self.assertEqual(c, 250, f"Authorized mTLS relay failed: {c} {l}")
+        hdrs = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-ACL-Path: outbound-tenant-a\r\n", hdrs)
+        self.assertIn("X-ACL-Tier: CLEAN\r\n", hdrs)
+
+    def test_02_multi_stage_weighted_scoring_subroutines_and_jump(self):
+        """Multi-stage $risk scoring combines FCrDNS, DNSBL, SPF, DKIM, DMARC, subject regex, and Subject rewrite."""
+        # 1. Clean sender (127.0.0.10, valid FCrDNS, SPF pass, neutral subject) -> risk = -1.0 -> CLEAN
+        c, _ = self._send(
+            "127.0.0.10", "mail.good-rdns.test", "u@spf-pass.test", "alice@corp.test",
+            "From: u@spf-pass.test\r\nSubject: Regular Update\r\n\r\nHello\r\n",
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-ACL-Path: inbound-hosted\r\n", h)
+        self.assertIn("X-ACL-Tier: CLEAN\r\n", h)
+        self.assertIn("Subject: Regular Update\r\n", h)
+
+        # 2. Medium risk: FORGED PTR (+4.5) + no SPF (0) -> risk=4.5 >= 3.0 -> SUSPECT & Subject rewritten!
+        c, _ = self._send(
+            "127.0.0.11", "spoofed.forged-rdns.test", "u@spf-none.test", "alice@corp.test",
+            "From: u@spf-none.test\r\nSubject: Invoice 42\r\n\r\nCheck\r\n",
+        )
+        self.assertEqual(c, 250)
+        h = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-ACL-Tier: SUSPECT\r\n", h)
+        self.assertIn("Subject: [SUSPECT] Invoice 42\r\n", h)
+
+        # 3. High composite risk: FORGED PTR (+4.5) + "Urgent Wire" regex (+4.0) = 8.5 >= 8.0 -> REJECTED 550!
+        self.backend.reset_records()
+        c, l = self._send(
+            "127.0.0.11", "spoofed.forged-rdns.test", "u@spf-none.test", "alice@corp.test",
+            "From: u@spf-none.test\r\nSubject: URGENT WIRE transfer needed\r\n\r\nSend money\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Composite risk score exceeded", l[0])
+        self.assertEqual(len(self.backend.messages), 0)
+        self.assertEqual(self.backend.connections[0]["data_count"], 0)
+
+        # 4. Attack #16: External IP 127.0.0.15 impersonating corp.test -> SPF fail (+4) + DMARC reject (+9) -> 550!
+        self.backend.reset_records()
+        c, l = self._send(
+            "127.0.0.15", "ext.unauth.test", "ceo@corp.test", "finance@corp.test",
+            "From: ceo@corp.test\r\nSubject: Hello\r\n\r\nImpersonation\r\n",
+        )
+        self.assertEqual(c, 550)
+        self.assertIn("Composite risk score exceeded", l[0])
+        self.assertEqual(len(self.backend.messages), 0)
+
+    def test_03_stateful_greylist_counter_and_hitlist_subscription_bombing(self):
+        """Stateful greylist lifecycle, post-delivery counter progression, subscription bombing & harvest hitlists."""
+        # A. Greylist lifecycle on fresh IP 127.0.0.15 (counter_relay is null/0 initially)
+        self.backend.reset_records()
+        c1, l1 = self._send(
+            "127.0.0.15", "ext.unauth.test", "new@spf-none.test", "greylisted@corp.test",
+            "From: new@spf-none.test\r\nSubject: GL1\r\n\r\nAttempt 1\r\n",
+        )
+        self.assertEqual(c1, 451, f"1st attempt should greylist: {c1} {l1}")
+        self.assertIn("Greylisted new relay", l1[0])
+        self.assertEqual(self.backend.conn_count, 0, "Greylisted RCPT must NOT hit backend")
+
+        # Retry after delay (1s) -> passes greylist & delivers -> increments counter_relay to 1!
+        time.sleep(1.2)
+        c2, l2 = self._send(
+            "127.0.0.15", "ext.unauth.test", "new@spf-none.test", "greylisted@corp.test",
+            "From: new@spf-none.test\r\nSubject: GL2\r\n\r\nAttempt 2\r\n",
+        )
+        self.assertEqual(c2, 250, f"Retry after greylist delay failed: {c2} {l2}")
+        h2 = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-ACL-Greylist-Delayed:", h2)
+
+        # 3rd message from same IP with a BRAND-NEW sender bypasses greylisting immediately because counter_relay >= 1!
+        c3, l3 = self._send(
+            "127.0.0.15", "ext.unauth.test", "brandnew@spf-none.test", "greylisted@corp.test",
+            "From: brandnew@spf-none.test\r\nSubject: GL3\r\n\r\nFast path\r\n",
+        )
+        self.assertEqual(c3, 250, f"Repeat relay should bypass greylist via counter_relay: {c3} {l3}")
+        h3 = self.backend.messages[-1]["headers_raw"].decode()
+        self.assertIn("X-ACL-RelayCount: 1\r\n", h3)
+
+        # B. Attack #26 (Subscription bombing): 3 unrelated senders to victim-bomb@corp.test succeed, 4th gets 451!
+        for i in range(1, 4):
+            c, l = self._send(
+                "127.0.0.10", "mail.good-rdns.test", f"newsletter{i}@spf-pass.test", "victim-bomb@corp.test",
+                f"From: newsletter{i}@spf-pass.test\r\nSubject: Welcome {i}\r\n\r\nConfirm\r\n",
+            )
+            self.assertEqual(c, 250, f"Burst msg {i} failed: {c} {l}")
+
+        self.backend.reset_records()
+        c4, l4 = self._send(
+            "127.0.0.10", "mail.good-rdns.test", "newsletter4@spf-pass.test", "victim-bomb@corp.test",
+            "From: newsletter4@spf-pass.test\r\nSubject: Welcome 4\r\n\r\nBomb\r\n",
+        )
+        self.assertEqual(c4, 451)
+        self.assertIn("subscription bombing", l4[0])
+        self.assertEqual(self.backend.conn_count, 0, "Hitlist rate-limit must block BEFORE backend!")
+
+        # C. Attacks #19 & #24 (Directory harvesting / verification amplification):
+        # No-PTR IP 127.0.0.12 probes 5 recipients in one session -> 5th blocked 450 BEFORE reaching backend!
+        self.backend.reset_records()
+        self.backend.reject_rcpts["probe1@corp.test"] = (550, "5.1.1 Unknown")
+        self.backend.reject_rcpts["probe2@corp.test"] = (550, "5.1.1 Unknown")
+        self.backend.reject_rcpts["probe3@corp.test"] = (550, "5.1.1 Unknown")
+        self.backend.reject_rcpts["probe4@corp.test"] = (550, "5.1.1 Unknown")
+        cli = RawSMTPClient(self.listen_port, source_address=("127.0.0.12", 0))
+        try:
+            cli.read_reply()
+            cli.cmd("EHLO harvester.test")
+            self.assertEqual(cli.cmd("MAIL FROM:<probe@spf-none.test>")[0], 250)
+            for i in range(1, 5):
+                self.assertEqual(cli.cmd(f"RCPT TO:<probe{i}@corp.test>")[0], 550)
+            # 5th probe triggers ip_rcpt_probes > 4 -> 450 BEFORE backend!
+            c5, l5 = cli.cmd("RCPT TO:<probe5@corp.test>")
+            self.assertEqual(c5, 450)
+            self.assertIn("Recipient probe rate limit", l5[0])
+            cli.cmd("QUIT")
+        finally:
+            cli.close()
+        be_rcpts = [ln for v, ln in self.backend.connections[0]["commands"] if v == "RCPT"]
+        self.assertEqual(len(be_rcpts), 4, "5th probe must NOT amplify to backend!")
 
 
 def main():

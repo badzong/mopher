@@ -79,6 +79,8 @@ parse_xcode_and_text(const char *src, smtp_reply_t *reply)
 	    (int)(sizeof(reply->sr_text) - 1), p);
 }
 
+#define SMTP_MAX_REPLY_LINES 128
+
 static int
 smtp_client_read_reply(smtp_client_t *sc, smtp_reply_t *reply, int parse_ehlo)
 {
@@ -86,12 +88,20 @@ smtp_client_read_reply(smtp_client_t *sc, smtp_reply_t *reply, int parse_ehlo)
 	size_t len;
 	int first = 1;
 	int code = 0;
+	int lines = 0;
 
 	if (reply != NULL)
 		memset(reply, 0, sizeof(*reply));
 
 	for (;;) {
-		int r = tls_conn_readline(&sc->sc_conn, line, sizeof(line),
+		int r;
+
+		if (++lines > SMTP_MAX_REPLY_LINES) {
+			log_error("smtp_client_read_reply: too many multiline reply lines");
+			return -1;
+		}
+
+		r = tls_conn_readline(&sc->sc_conn, line, sizeof(line),
 		    &len, 0);
 		if (r != TLS_LINE_OK) {
 			log_error("smtp_client_read_reply: read failed (%d)", r);

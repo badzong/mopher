@@ -547,7 +547,7 @@ proxy_eval_acl(proxy_session_t *ps, proxy_stage_t stage, char *stagename)
 		return ACL_TEMPFAIL;
 
 	/* Short-circuit if earlier stage issued ACL_ACCEPT */
-	if ((ps->ps_accept_conn || ps->ps_accept_msg) &&
+	if ((ps->ps_accept_conn || ps->ps_accept_helo || ps->ps_accept_msg) &&
 	    stage != MS_CLOSE && stage != MS_ABORT && stage != MS_INIT)
 	{
 		action = ACL_ACCEPT;
@@ -578,8 +578,10 @@ proxy_eval_acl(proxy_session_t *ps, proxy_stage_t stage, char *stagename)
 		return action;
 
 	case ACL_ACCEPT:
-		if (stage == MS_CONNECT || stage == MS_HELO)
+		if (stage == MS_CONNECT)
 			ps->ps_accept_conn = 1;
+		else if (stage == MS_HELO)
+			ps->ps_accept_helo = 1;
 		else if (stage != MS_CLOSE && stage != MS_ABORT && stage != MS_INIT)
 			ps->ps_accept_msg = 1;
 		log_message(LOG_ERR, ps->ps_table, "message accepted");
@@ -1337,12 +1339,15 @@ proxy_run_session(proxy_session_t *ps)
 			if (tls_conn_accept(&ps->ps_client, proxy_server_tls_ctx) != 0)
 				goto close_stage;
 
-			/* RFC 3207 §4.2: discard pre-TLS state */
+			/* RFC 3207 §4.2: discard pre-TLS state completely */
 			if (ps->ps_in_tx) {
 				smtp_client_close(&ps->ps_backend, 1);
 				proxy_session_clear_msg(ps);
 			}
+			vtable_remove(ps->ps_table, "helo");
 			ps->ps_helo_seen = 0;
+			ps->ps_esmtp = 0;
+			ps->ps_accept_helo = 0;
 			proxy_update_tls_symbols(ps);
 			log_message(LOG_INFO, ps->ps_table,
 			    "STARTTLS established: version=%s cipher=%s",
