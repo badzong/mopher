@@ -1,4 +1,7 @@
+#include <errno.h>
+#include <limits.h>
 #include <sys/types.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <time.h>
 #include <stdio.h>
@@ -35,26 +38,113 @@ static char *spamd_symbols[] = { "spamd_spam", "spamd_score",
 static sock_rr_t spamd_srr;
 
 static void
-spamd_printable_buffer(char *buffer, int len)
+spamd_printable_buffer(char *buffer, size_t len)
 {
-	int i;
+	size_t i;
 
-	/*
-	 * we use len as index. So the last char is buffer[len - 1]
-	 */
+	if (len == 0)
+	{
+		return;
+	}
+
 	--len;
 
-	for (i = 0; i < len; ++i)
+	for (i = 0; i < len && buffer[i] != '\0'; ++i)
 	{
-		if (buffer[i] < 33 || buffer[i] > 126)
+		unsigned char c = (unsigned char) buffer[i];
+		if (c < 33 || c > 126)
 		{
 			buffer[i] = '.';
 		}
 	}
 
-	buffer[len] = 0;
+	buffer[i] = '\0';
 
 	return;
+}
+
+static void
+spamd_copy_clean(char *dst, size_t dstlen, const char *src)
+{
+	size_t i;
+
+	if (dstlen == 0)
+	{
+		return;
+	}
+
+	if (src == NULL)
+	{
+		dst[0] = '\0';
+		return;
+	}
+
+	for (i = 0; i < dstlen - 1 && src[i] != '\0'; ++i)
+	{
+		char c = src[i];
+		dst[i] = (c == '\r' || c == '\n') ? ' ' : c;
+	}
+	dst[i] = '\0';
+}
+
+static int
+spamd_write_all(int sock, const void *buf, size_t len)
+{
+	const unsigned char *p = buf;
+	size_t left = len;
+
+	while (left > 0)
+	{
+		ssize_t n = send(sock, p, left, MSG_NOSIGNAL);
+		if (n < 0)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			return -1;
+		}
+		if (n == 0)
+		{
+			return -1;
+		}
+		p += n;
+		left -= (size_t) n;
+	}
+
+	return 0;
+}
+
+static ssize_t
+spamd_read_all(int sock, char *buf, size_t buflen)
+{
+	size_t total = 0;
+
+	if (buflen == 0)
+	{
+		return -1;
+	}
+
+	while (total < buflen - 1)
+	{
+		ssize_t n = read(sock, buf + total, (buflen - 1) - total);
+		if (n < 0)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			return -1;
+		}
+		if (n == 0)
+		{
+			break;
+		}
+		total += (size_t) n;
+	}
+
+	buf[total] = '\0';
+	return (ssize_t) total;
 }
 
 static int
@@ -82,35 +172,43 @@ spamd_rdns_none(char *hostname, char *hostaddr)
 }
 
 static int
-spamd_header(var_t *attrs, char *header, int len)
+spamd_header(var_t *attrs, char *header, size_t len)
 {
-	char *hostname;
-	char *hostaddr_str;
-	char *helo;
-	char *envfrom;
-	VAR_INT_T recipients;
-	char *envrcpt;
-	char *queue_id;
+	char *hostname = NULL;
+	char *hostaddr_str = NULL;
+	char *helo = NULL;
+	char *envfrom = NULL;
+	VAR_INT_T *recipients = NULL;
+	VAR_INT_T *received = NULL;
+	char *envrcpt = NULL;
+	char *queue_id = NULL;
 	time_t t;
-	char timestamp[BUFLEN];
+	char timestamp[128];
 	char host[BUFLEN];
+	char helo_clean[512];
+	char envfrom_clean[512];
+	char envrcpt_clean[512];
+	char qid_clean[128];
+	char host_clean[512];
+	char addr_clean[128];
 	struct tm tm;
 	int r;
 	const char *fmt;
-	
 
-	r = acl_symbol_dereference(attrs, "received", &t, "hostname",
+	r = acl_symbol_dereference(attrs, "received", &received, "hostname",
 		&hostname, "helo", &helo, "envfrom_addr", &envfrom,
 		"envrcpt_addr", &envrcpt, "recipients", &recipients, "queue_id",
 		&queue_id, "hostaddr_str", &hostaddr_str, NULL);
-	if (r)
+	if (r || hostname == NULL || hostaddr_str == NULL || helo == NULL ||
+	    envfrom == NULL || envrcpt == NULL || recipients == NULL ||
+	    queue_id == NULL)
 	{
 		log_error("spamd_header: acl_symbol_dereference failed");
 		return -1;
 	}
 
 	t = time(NULL);
-	if (t == -1)
+	if (t == (time_t) -1)
 	{
 		log_sys_error("spamd_header: time failed");
 		return -1;
@@ -128,48 +226,60 @@ spamd_header(var_t *attrs, char *header, int len)
 		timestamp[0] = '\0';
 	}
 
-	if(recipients == 1)
+	spamd_copy_clean(helo_clean, sizeof helo_clean, helo);
+	spamd_copy_clean(envfrom_clean, sizeof envfrom_clean, envfrom);
+	spamd_copy_clean(envrcpt_clean, sizeof envrcpt_clean, envrcpt);
+	spamd_copy_clean(qid_clean, sizeof qid_clean, queue_id);
+	spamd_copy_clean(host_clean, sizeof host_clean, hostname);
+	spamd_copy_clean(addr_clean, sizeof addr_clean, hostaddr_str);
+
+	if (*recipients == 1)
 	{
 		fmt = spamd_single;
 	}
 	else
 	{
 		fmt = spamd_multi;
-		envrcpt = "";
+		envrcpt_clean[0] = '\0';
 	}
 
 	/*
  	 * Handle RDNS None
  	 */
-	if (spamd_rdns_none(hostname, hostaddr_str))
+	if (spamd_rdns_none(host_clean, addr_clean))
 	{
-		r = snprintf(host, sizeof(host), "[%s]", hostaddr_str);
+		r = snprintf(host, sizeof(host), "[%s]", addr_clean);
 	}
 	else
 	{
-		r = snprintf(host, sizeof(host), "%s [%s]", hostname,
-			hostaddr_str);
+		r = snprintf(host, sizeof(host), "%s [%s]", host_clean,
+			addr_clean);
 	}
 
-	if (r >= sizeof(host))
+	if (r < 0 || (size_t) r >= sizeof(host))
 	{
 		log_error("spamd_header: buffer exhausted");
 		return -1;
 	}
 
-	len = snprintf(header, len, fmt, helo, host, cf_hostname,
-		envfrom, BINNAME, queue_id, envrcpt, timestamp);
+	r = snprintf(header, len, fmt, helo_clean, host, cf_hostname,
+		envfrom_clean, BINNAME, qid_clean, envrcpt_clean, timestamp);
+	if (r < 0 || (size_t) r >= len)
+	{
+		log_error("spamd_header: header buffer exhausted");
+		return -1;
+	}
 
-	return len;
+	return r;
 }
 
 
-int
+static int
 spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 {
-	int sock = 0;
+	int sock = -1;
 	var_t *symbols = NULL;
-	int n;
+	ssize_t n;
 	char recv_header[BUFLEN];
 	char buffer[BUFLEN];
 	char *p, *q;
@@ -178,12 +288,13 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	VAR_FLOAT_T score;
 	VAR_INT_T *message_size;
 	long header_size, size;
+	int reqlen;
 
 	/*
          * Build received header
          */
 	header_size = spamd_header(attrs, recv_header, sizeof recv_header);
-	if (header_size == -1)
+	if (header_size < 0)
 	{
 		log_error("spamd_query: spamd_header failed");
 		goto error;
@@ -195,9 +306,15 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
          * Get message size
          */
 	message_size = vtable_get(attrs, "message_size");
-	if (message_size == NULL)
+	if (message_size == NULL || *message_size < 0)
 	{
 		log_error("spamd_query: vtable_get failed");
+		goto error;
+	}
+
+	if (*message_size > LONG_MAX - header_size - 1)
+	{
+		log_error("spamd_query: message size overflow");
 		goto error;
 	}
 
@@ -206,7 +323,7 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	/*
 	 * Allocate message buffer
 	 */
-	message = (char *) malloc(size + 1);
+	message = (char *) malloc((size_t) size + 1);
 	if (message == NULL)
 	{
 		log_sys_error("spamd_query: malloc");
@@ -216,16 +333,21 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	/*
 	 * Dump message
 	 */
-	memcpy(message, recv_header, header_size);
-	if (milter_dump_message(message + header_size, size - header_size + 1,
+	memcpy(message, recv_header, (size_t) header_size);
+	if (milter_dump_message(message + header_size, (size_t) (size - header_size + 1),
 	    attrs) == -1)
 	{
 		log_error("spamd_query: milter_dump_message failed");
 		goto error;
 	}
 
-	snprintf(buffer, sizeof(buffer), "SYMBOLS SPAMC/1.2\r\n"
+	reqlen = snprintf(buffer, sizeof(buffer), "SYMBOLS SPAMC/1.2\r\n"
 	    "Content-length: %ld\r\n\r\n", size);
+	if (reqlen < 0 || (size_t) reqlen >= sizeof(buffer))
+	{
+		log_error("spamd_query: request buffer exhausted");
+		goto error;
+	}
 
 	sock = sock_connect_rr(&spamd_srr);
 	if (sock == -1)
@@ -237,7 +359,7 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	 /*
 	  * Write spamassassin request
 	  */
-	if (write(sock, buffer, strlen(buffer)) == -1) {
+	if (spamd_write_all(sock, buffer, (size_t) reqlen)) {
 		log_sys_error("spamd_query: write");
 		goto error;
 	}
@@ -245,20 +367,22 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	/*
 	 * Write message
 	 */
-	if (write(sock, message, size) == -1) {
+	if (spamd_write_all(sock, message, (size_t) size)) {
 		log_sys_error("spamd_query: write");
 		goto error;
 	}
 
 	/*
-	 * Read response
+	 * Read full response
 	 */
-	n = read(sock, buffer, sizeof buffer - 1);
-	if (n == -1) {
+	n = spamd_read_all(sock, buffer, sizeof buffer);
+	if (n < 0) {
 		log_sys_error("spamd_query: read");
 		goto error;
 	}
-	buffer[n] = 0;
+
+	close(sock);
+	sock = -1;
 
 	/*
 	 * No answer. Seen when spamd ran out of mem.
@@ -282,41 +406,31 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 
 	p += SPAMD_SPAMDLEN;
 	if (strncmp(p, SPAMD_VERSION, SPAMD_VERSIONLEN)) {
-		spamd_printable_buffer(p, SPAMD_VERSIONLEN + 1);
-		log_notice("spamd_query: protocol version mismtach: "
-			"expected='%s' received='%s'", SPAMD_VERSION, p);
+		char ver[SPAMD_VERSIONLEN + 1];
+		snprintf(ver, sizeof ver, "%.*s", SPAMD_VERSIONLEN, p);
+		spamd_printable_buffer(ver, sizeof ver);
+		log_notice("spamd_query: protocol version mismatch: "
+			"expected='%s' received='%s'", SPAMD_VERSION, ver);
 	}
 
-	p += SPAMD_VERSIONLEN;
-	p = strstr(p, SPAMD_EX_OK);
-	if(p == NULL) {
+	q = strstr(p, "\r\n");
+	if (q == NULL) {
+		log_error("spamd_query: malformed response status line");
+		goto error;
+	}
+	*q = '\0';
+
+	if (strstr(p, SPAMD_EX_OK) == NULL) {
 		log_error("spamd_query: spamd returned non EX_OK");
 		goto error;
 	}
 
-	/*
-	 * Spamd returns 2 lines. Read 2nd line if neccessary.
-	 */
-	p += SPAMD_EX_OKLEN;
-	if(strlen(p) <= 2) {  /* '\r\n' */
-
-		n = read(sock, buffer, sizeof(buffer));
-		if (n == -1) {
-			log_sys_error("spamd_query: read");
-			goto error;
-		}
-
-		buffer[n] = 0;
-		p = buffer;
-	}
-	else {
-		p += 2;  /* '\r\n' */
-	}
+	p = q + 2;
 
 	/*
 	 * Parse results
 	 */
-	if(strncmp(p, SPAMD_SPAM, SPAMD_SPAMLEN)) {
+	if (strncmp(p, SPAMD_SPAM, SPAMD_SPAMLEN)) {
 		spamd_printable_buffer(p, SPAMD_SPAMLEN + 1);
 		log_error("spamd_query: protocol error: expected='%s' "
 			"received='%s'", SPAMD_SPAM, p);
@@ -324,11 +438,11 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	}
 
 	p += SPAMD_SPAMLEN;
-	if(!strncmp(p, SPAMD_TRUE, SPAMD_TRUELEN)) {
+	if (!strncmp(p, SPAMD_TRUE, SPAMD_TRUELEN)) {
 		spam = 1;
 		p += SPAMD_TRUELEN;
 	}
-	else if(!strncmp(p, SPAMD_FALSE, SPAMD_FALSELEN)) {
+	else if (!strncmp(p, SPAMD_FALSE, SPAMD_FALSELEN)) {
 		spam = 0;
 		p += SPAMD_FALSELEN;
 	}
@@ -350,14 +464,14 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 			"next space character");
 		goto error;
 	}
-	*q++ = 0;
+	*q++ = '\0';
 
 	score = (VAR_FLOAT_T) strtod(p, NULL);
 
 	/*
 	 * Set SYMBOLS
 	 */
-	p = strchr(q, '\r');
+	p = strstr(q, "\r\n\r\n");
 	if (p == NULL) {
 		log_error("spamd_query: protocol error: couldn't find the "
 			"start of the spamd symbols");
@@ -365,15 +479,12 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 	}
 	p += 4; /* \r\n\r\n */
 
-	q = strchr(p, '\r');
-	if (q == NULL) {
-		log_error("spamd_query: protocol error: couldn't find the "
-			"end of the spamd symbols");
-		goto error;
+	q = strpbrk(p, "\r\n");
+	if (q != NULL) {
+		*q = '\0';
 	}
-	*q = 0;
 
-	log_message(LOG_ERR, attrs, "spamd: spam=%d score=%.1f symbols=%s",
+	log_message(LOG_ERR, attrs, "spamd: spam=%ld score=%.1f symbols=%s",
 	    spam, score, p);
 
 	symbols = var_create(VT_LIST, "spamd_symbols", NULL,
@@ -383,20 +494,25 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 		goto error;
 	}
 
-	do {
-		q = strchr(p, ',');
-		if (q) {
-			*q = 0;
-		}
+	if (*p != '\0') {
+		for (;;) {
+			q = strchr(p, ',');
+			if (q != NULL) {
+				*q = '\0';
+			}
 
-		if (vlist_append_new(symbols, VT_STRING, NULL, p,
-			VF_COPYDATA) == -1) {
-			log_error("spamd_query: vlist_append failed");
-			goto error;
-		}
+			if (vlist_append_new(symbols, VT_STRING, NULL, p,
+				VF_COPYDATA) == -1) {
+				log_error("spamd_query: vlist_append failed");
+				goto error;
+			}
 
-		p = q + 1;
-	} while (q);
+			if (q == NULL) {
+				break;
+			}
+			p = q + 1;
+		}
+	}
 
 	if (vtable_setv(attrs, VT_INT, "spamd_spam", &spam,
 		VF_KEEPNAME | VF_COPYDATA, VT_FLOAT, "spamd_score", &score,
@@ -410,8 +526,6 @@ spamd_query(milter_stage_t stage, char *name, var_t *attrs)
 		goto error;
 	}
 
-	close(sock);
-
 	free(message);
 
 	return 0;
@@ -422,7 +536,7 @@ error:
 		free(message);
 	}
 
-	if (sock > 0) {
+	if (sock >= 0) {
 		close(sock);
 	}
 

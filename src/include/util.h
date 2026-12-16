@@ -1,10 +1,13 @@
-#ifndef _UTIL_H_
-#define _UTIL_H_
+#ifndef MOPHER_UTIL_H
+#define MOPHER_UTIL_H
 
-#include <sys/signal.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <time.h>
 
-#define UTIL_MIN(a,b) (a < b ? a : b)
-#define UTIL_MAX(a,b) (a > b ? a : b)
+#define UTIL_MIN(a,b) ((a) < (b) ? (a) : (b))
+#define UTIL_MAX(a,b) ((a) > (b) ? (a) : (b))
 
 struct util_thread
 {
@@ -46,4 +49,4 @@ int util_dirname(char *buffer, int size, char *path);
 int util_stripped_filename(char *buffer, int size, char *path);
 void util_tolower(char *p);
 void util_test(int n);
-#endif /* _UTIL_H_ */
+#endif /* MOPHER_UTIL_H */

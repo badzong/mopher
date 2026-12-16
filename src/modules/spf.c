@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <sys/types.h>
 #include <inttypes.h>
 #include <string.h>
@@ -15,11 +16,12 @@
 #include <mopher.h>
 
 static SPF_server_t *spf_server;
+static pthread_mutex_t spf_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static char *spf_static_keys[] = { "SPF_NEUTRAL", "SPF_PASS", "SPF_FAIL",
-	"SPF_SOFTFAIL", NULL };
-static char *spf_static_values[] = { "neutral", "pass", "fail", "softfail",
-	NULL };
+static char *spf_static_keys[] = { "SPF_NONE", "SPF_NEUTRAL", "SPF_PASS",
+	"SPF_FAIL", "SPF_SOFTFAIL", "SPF_TEMPERROR", "SPF_PERMERROR", NULL };
+static char *spf_static_values[] = { "none", "neutral", "pass", "fail",
+	"softfail", "temperror", "permerror", NULL };
 
 static int
 spf(milter_stage_t stage, char *name, var_t *attrs)
@@ -27,34 +29,44 @@ spf(milter_stage_t stage, char *name, var_t *attrs)
 	SPF_request_t *req = NULL;
 	SPF_response_t *res = NULL;
 	SPF_response_t *res_2mx = NULL;
-	char *helo;
-	char *envfrom;
+	SPF_response_t *final_res = NULL;
+	char *helo = NULL;
+	char *envfrom = NULL;
 	char from[321];
-	char *envrcpt;
+	char *envrcpt = NULL;
 	char rcpt[321];
 	char *spfstr;
 	char *spfreason;
-	struct sockaddr_storage *ss;
+	struct sockaddr_storage *ss = NULL;
 	struct sockaddr_in *sin;
 	struct sockaddr_in6 *sin6;
 	int r;
+	int locked = 0;
 
 	if (acl_symbol_dereference(attrs, "hostaddr", &ss,
-		"envfrom", &envfrom, "envrcpt", &envrcpt,
-		"helo", &helo, NULL))
+		"envfrom", &envfrom, "helo", &helo, NULL) ||
+	    ss == NULL || envfrom == NULL || helo == NULL)
 	{
 		log_error("spf: acl_symbol_dereference failed");
 		goto error;
 	}
+
+	envrcpt = vtable_get(attrs, "envrcpt");
 	sin = (struct sockaddr_in *) ss;
 	sin6 = (struct sockaddr_in6 *) ss;
 
-	if (util_strmail(from, sizeof from, envfrom) == -1 ||
-	    util_strmail(rcpt, sizeof rcpt, envrcpt) == -1)
+	if (util_strmail(from, sizeof from, envfrom) == -1)
 	{
 		log_error("spf: util_strmail failed");
 		goto error;
 	}
+
+	if (pthread_mutex_lock(&spf_mutex))
+	{
+		log_sys_error("spf: pthread_mutex_lock");
+		goto error;
+	}
+	locked = 1;
 
 	req = SPF_request_new(spf_server);
 	if (req == NULL) {
@@ -68,8 +80,12 @@ spf(milter_stage_t stage, char *name, var_t *attrs)
 	if (ss->ss_family == AF_INET6) {
 		r = SPF_request_set_ipv6(req, sin6->sin6_addr);
 	}
-	else {
+	else if (ss->ss_family == AF_INET) {
 		r = SPF_request_set_ipv4(req, sin->sin_addr);
+	}
+	else {
+		log_error("spf: unsupported address family");
+		goto error;
 	}
 
 	if (r) {
@@ -99,41 +115,53 @@ spf(milter_stage_t stage, char *name, var_t *attrs)
 	 * Perform SPF query
 	 */
 	SPF_request_query_mailfrom(req, &res);
+	if (res == NULL) {
+		log_error("spf: SPF_request_query_mailfrom returned NULL");
+		goto error;
+	}
 
-	if(SPF_response_result(res) == SPF_RESULT_PASS) {
+	final_res = res;
+	if (SPF_response_result(res) == SPF_RESULT_PASS) {
 		goto result;
 	}
 
 	/*
 	 * If SPF fails check if we received the email from a secondary mx.
 	 */
-	SPF_request_query_rcptto(req, &res_2mx, rcpt);
-
-	if(SPF_response_result(res_2mx) != SPF_RESULT_PASS) {
-		goto result;
+	if (envrcpt != NULL && util_strmail(rcpt, sizeof rcpt, envrcpt) != -1) {
+		SPF_request_query_rcptto(req, &res_2mx, rcpt);
+		if (res_2mx != NULL &&
+		    SPF_response_result(res_2mx) == SPF_RESULT_PASS) {
+			log_notice("spf: \"%s\" is a secondary mx for \"%s\"",
+				helo, rcpt);
+			final_res = res_2mx;
+		}
 	}
 
-	/*
-	 * Secondary mx
-	 */
-	log_notice("spf: \"%s\" is a secodary mx for \"%s\"", helo, rcpt);
-
-	goto exit;
-
-
 result:
-	spfstr = (char *) SPF_strresult(SPF_response_result(res));
+	spfstr = (char *) SPF_strresult(SPF_response_result(final_res));
 	if (spfstr == NULL) {
 		log_error("spf: SPF_strresult failed");
 		goto error;
 	}
 
-	spfreason = (char *) SPF_strreason(SPF_response_result(res));
+	spfreason = (char *) SPF_strreason(SPF_response_reason(final_res));
 	if (spfreason == NULL)
 	{
 		log_error("spf: SPF_strreason failed");
 		goto error;
 	}
+
+	SPF_request_free(req);
+	req = NULL;
+	SPF_response_free(res);
+	res = NULL;
+	if (res_2mx != NULL) {
+		SPF_response_free(res_2mx);
+		res_2mx = NULL;
+	}
+	pthread_mutex_unlock(&spf_mutex);
+	locked = 0;
 
 	log_message(LOG_ERR, attrs, "spf: helo=%s from=%s spf=%s", helo, from,
 		spfstr);
@@ -145,29 +173,23 @@ result:
 		goto error;
 	}
 
-
-exit:
-	SPF_request_free(req);
-	SPF_response_free(res);
-
-	if(res_2mx) {
-		SPF_response_free(res_2mx);
-	}
-
 	return 0;
 
-
 error:
-	if(req) {
+	if (req) {
 		SPF_request_free(req);
 	}
 
-	if(res) {
+	if (res) {
 		SPF_response_free(res);
 	}
 
-	if(res_2mx) {
+	if (res_2mx) {
 		SPF_response_free(res_2mx);
+	}
+
+	if (locked) {
+		pthread_mutex_unlock(&spf_mutex);
 	}
 
 	return -1;
@@ -199,7 +221,11 @@ spf_init(void)
 void
 spf_fini(void)
 {
-	SPF_server_free(spf_server);
+	if (spf_server != NULL)
+	{
+		SPF_server_free(spf_server);
+		spf_server = NULL;
+	}
 
 	return;
 }

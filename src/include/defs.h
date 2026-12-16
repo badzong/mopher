@@ -1,9 +1,9 @@
-#ifndef _DEFS_H_
-#define _DEFS_H_
+#ifndef MOPHER_DEFS_H
+#define MOPHER_DEFS_H
 
-char *defs_mopherd_conf;
-char *defs_mopherd_acl;
-char *defs_regdom_rules;
-char *defs_module_path;
+extern char *defs_mopherd_conf;
+extern char *defs_mopherd_acl;
+extern char *defs_regdom_rules;
+extern char *defs_module_path;
 
-#endif /* _DEFS_H_ */
+#endif /* MOPHER_DEFS_H */

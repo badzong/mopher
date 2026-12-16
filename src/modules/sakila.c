@@ -13,6 +13,8 @@ static dbt_driver_t dbt_driver;
 static int
 sakila_exec(MYSQL *conn, MYSQL_RES **result, char *cmd, int *tuples, int *affected)
 {
+	my_ulonglong aff;
+
 	*result = NULL;
 	*tuples = 0;
 	*affected = 0;
@@ -26,10 +28,23 @@ sakila_exec(MYSQL *conn, MYSQL_RES **result, char *cmd, int *tuples, int *affect
 	*result = mysql_store_result(conn);
 	if (*result != NULL)
 	{
-		*tuples = mysql_num_rows(*result);
+		*tuples = (int) mysql_num_rows(*result);
+	}
+	else if (mysql_field_count(conn) != 0)
+	{
+		log_error("sakila_exec: mysql_store_result: %s", mysql_error(conn));
+		goto error;
 	}
 
-	*affected = mysql_affected_rows(conn);
+	aff = mysql_affected_rows(conn);
+	if (aff == (my_ulonglong) -1)
+	{
+		*affected = 0;
+	}
+	else
+	{
+		*affected = (int) aff;
+	}
 
 	return 0;
 
@@ -37,6 +52,7 @@ error:
 	if (*result != NULL)
 	{
 		mysql_free_result(*result);
+		*result = NULL;
 	}
 
 	return -1;
@@ -55,13 +71,15 @@ sakila_open(dbt_t *dbt)
 	}
 
 	if(!mysql_real_connect(conn, dbt->dbt_host, dbt->dbt_user,
-		dbt->dbt_pass, dbt->dbt_database, dbt->dbt_port,
+		dbt->dbt_pass, dbt->dbt_database, (unsigned int) dbt->dbt_port,
 		dbt->dbt_path, CLIENT_FOUND_ROWS))
 	{
 		log_error("sakila_open: mysql_real_connect: %s",
 			mysql_error(conn));
 		goto error;
 	}
+
+	mysql_set_character_set(conn, "utf8mb4");
 
 	dbt->dbt_handle = conn;
 
@@ -81,14 +99,21 @@ sakila_esc_identifier(MYSQL *conn, char *buffer, int size, char *str)
 {
 	int n;
 
+	(void) conn;
+
+	if (buffer == NULL || str == NULL || size <= 0)
+	{
+		return -1;
+	}
+
 	if (strchr(str, '`'))
 	{
 		log_error("sakila_esc_identifier: bad character ` in str");
 		return -1;
 	}
 
-	n = snprintf(buffer, size, "`%s`", str);
-	if (n >= size)
+	n = snprintf(buffer, (size_t) size, "`%s`", str);
+	if (n < 0 || n >= size)
 	{
 		log_error("sakila_esc_identifier: buffer exhausted");
 		return -1;
@@ -100,27 +125,33 @@ sakila_esc_identifier(MYSQL *conn, char *buffer, int size, char *str)
 static int
 sakila_esc_value(MYSQL *conn, char *buffer, int size, char *str)
 {
-	int n;
+	size_t slen;
+	unsigned long esc_len;
 
-	n = strlen(str);
-	if (n >= size + 2)
+	if (buffer == NULL || str == NULL || size < 3)
+	{
+		return -1;
+	}
+
+	slen = strlen(str);
+	/* mysql_real_escape_string can expand up to 2 * slen + 1 bytes, plus 2 quotes */
+	if (slen > ((size_t) size - 3) / 2)
 	{
 		log_error("sakila_esc_value: buffer exhausted");
 		return -1;
 	}
 
-	buffer[0] = '"';
+	buffer[0] = '\'';
 
-	n = mysql_real_escape_string(conn, buffer + 1, str, n);
-	if (n >= size + 1)
+	esc_len = mysql_real_escape_string(conn, buffer + 1, str, (unsigned long) slen);
+	if (esc_len == (unsigned long) -1 || esc_len + 3 > (size_t) size)
 	{
-		log_error("sakila_esc_value: buffer exhausted");
+		log_error("sakila_esc_value: mysql_real_escape_string failed");
 		return -1;
-		
 	}
 
-	buffer[n + 1] = '"';
-	buffer[n + 2] = 0;
+	buffer[esc_len + 1] = '\'';
+	buffer[esc_len + 2] = 0;
 
 	return 0;
 }
@@ -128,37 +159,51 @@ sakila_esc_value(MYSQL *conn, char *buffer, int size, char *str)
 static int
 sakila_table_exists(MYSQL *conn, char *table)
 {
-	MYSQL_RES *res;
+	MYSQL_RES *res = NULL;
+	char escaped[BUFLEN];
 	char query[BUFLEN];
 	int tuples, affected;
 	int n;
 
-	n = snprintf(query, sizeof query, "SHOW TABLES LIKE '%s'", table);
-	if (n >= sizeof query)
+	if (sakila_esc_value(conn, escaped, sizeof escaped, table))
+	{
+		log_die(EX_SOFTWARE, "sakila_table_exists: sakila_esc_value failed");
+	}
+
+	n = snprintf(query, sizeof query,
+		"SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES "
+		"WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s", escaped);
+	if (n < 0 || (size_t) n >= sizeof query)
 	{
 		log_die(EX_SOFTWARE, "sakila_table_exists: buffer exhausted");
 	}
 
-	// Execute query and clear result. If we have a tuple, the table
-	// exists.
+	// Execute query and clear result. If we have a tuple, the table exists.
 	if (sakila_exec(conn, &res, query, &tuples, &affected))
 	{
 		log_die(EX_SOFTWARE, "sakila_table_exists: sakila_exec failed");
 	}
-	mysql_free_result(res);
+	if (res)
+	{
+		mysql_free_result(res);
+	}
 
 	return tuples;
 }
 
 static MYSQL_ROW
-sakila_get_row(MYSQL *conn, MYSQL_RES *result)
+sakila_get_row(MYSQL *conn, MYSQL_RES *result, int nrow)
 {
+	(void) conn;
+	(void) nrow;
 	return mysql_fetch_row(result);
 }
 
 static char *
 sakila_get_value(MYSQL *conn, MYSQL_ROW row, int nrow, int field)
 {
+	(void) conn;
+	(void) nrow;
 	return row[field];
 }
 
@@ -186,10 +231,10 @@ sakila_init(void)
 	// SQL driver
 	dbt_driver.dd_use_sql                = 1;
 	dbt_driver.dd_sql.sql_t_int          = "BIGINT";
-	dbt_driver.dd_sql.sql_t_float        = "NUMERIC(12,2)";
+	dbt_driver.dd_sql.sql_t_float        = "DOUBLE";
 	dbt_driver.dd_sql.sql_t_string       = "VARCHAR(255)";
 	dbt_driver.dd_sql.sql_t_text         = "TEXT";
-	dbt_driver.dd_sql.sql_t_addr         = "VARCHAR(39)";
+	dbt_driver.dd_sql.sql_t_addr         = "VARCHAR(46)";
 	dbt_driver.dd_sql.sql_esc_identifier = (sql_escape_t) sakila_esc_identifier;
 	dbt_driver.dd_sql.sql_esc_value      = (sql_escape_t) sakila_esc_value;
 	dbt_driver.dd_sql.sql_exec           = (sql_exec_t) sakila_exec;

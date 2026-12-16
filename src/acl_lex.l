@@ -64,10 +64,9 @@ comment		#.*$
 
 %{
 
+#include <errno.h>
 #include "mopher.h"
 #include "acl_yacc.h"
-
-#define acl_error acl_parser_error
 
 %}
 
@@ -129,32 +128,34 @@ comment		#.*$
 {macro}		return parser_tok_str(MACRO, &acl_lval.str, acl_text);
 
 {comment}	;
-[ \t]		;
+[ \t\r]		;
 \n		parser_next_line(&acl_parser);
 
-.		acl_parser_error("unknown token '%s' in %s on line %d", acl_text, parser_current_file(&acl_parser), parser_current_line(&acl_parser));
+.		acl_parser_error("unknown token '%s'", acl_text);
 
 <incl>[ \t]*	/* eat the whitespace */
-<incl>[^ \t\n]+	{ /* got the include file name */
-	yyin = fopen(yytext, "r");
-	if (!yyin)
+<incl>[^ \t\r\n]+	{ /* got the include file name */
+	FILE *inc = fopen(yytext, "r");
+	if (!inc)
 	{
 		acl_parser_error("Failed to open %s: %s", yytext, strerror(errno));
 	}
 
 	parser_stack(&acl_parser, YY_CURRENT_BUFFER, yytext);
-	yy_switch_to_buffer(yy_create_buffer(yyin, YY_BUF_SIZE));
+	parser_set_stream(&acl_parser, inc);
+	yy_switch_to_buffer(yy_create_buffer(inc, YY_BUF_SIZE));
 	BEGIN(INITIAL);
 }
-     
+
 <<EOF>> {
-	yy_delete_buffer(parser_current_yy_buffer(&acl_parser));
 	if (parser_pop(&acl_parser) == 0)
 	{
+		yylex_destroy();
 		yyterminate();
 	}
 	else
 	{
+		yy_delete_buffer(YY_CURRENT_BUFFER);
 		yy_switch_to_buffer(parser_current_yy_buffer(&acl_parser));
 	}
 }

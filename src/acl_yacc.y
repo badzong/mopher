@@ -3,17 +3,15 @@
 #include <stdio.h>
 #include "mopher.h"
 
-#define acl_error acl_parser_error
-
 int acl_lex(void);
 
-%}
+static void
+acl_error(const char *msg)
+{
+	acl_parser_error("%s", msg);
+}
 
-%token ID INTEGER FLOAT STRING ADDR VARIABLE CONTINUE XREJECT DISCARD ACCEPT
-%token TEMPFAIL GREYLIST VISA DEADLINE DELAY ATTEMPTS TARPIT SET LOG LEVEL 
-%token EQ NE LE GE AND OR DEFINE ADD HEADER VALUE INSERT CHANGE INDEX FROM
-%token ESMTP RCPT JUMP CALL BODY DELETE REPLY XCODE MSG IS_NULL PIPE IS_SET NR
-%token IN MACRO IS XNULL XRETURN
+%}
 
 %union {
 	char			 c;
@@ -31,10 +29,18 @@ int acl_lex(void);
 	msgmod_target_t		mm_t;
 }
 
-%type <str>	STRING ID VARIABLE MACRO jump call
-%type <i>	INTEGER number
-%type <d>	FLOAT
-%type <ss>	ADDR
+%token <str>	ID STRING VARIABLE MACRO
+%token <i>	INTEGER
+%token <d>	FLOAT
+%token <ss>	ADDR
+%token CONTINUE XREJECT DISCARD ACCEPT
+%token TEMPFAIL GREYLIST VISA DEADLINE DELAY ATTEMPTS TARPIT SET LOG LEVEL 
+%token EQ NE LE GE AND OR DEFINE ADD HEADER VALUE INSERT CHANGE INDEX FROM
+%token ESMTP RCPT JUMP CALL BODY DELETE REPLY XCODE MSG IS_NULL PIPE IS_SET NR
+%token IN IS XNULL XRETURN
+
+%type <str>	jump call
+%type <i>	number
 %type <exp>	exp function symbol constant set tarpit pipe variable macro
 %type <aa>	action terminal
 %type <ar>	reply
@@ -126,6 +132,7 @@ msgmod		: mod target exp
 					{ $$ = msgmod_create($1, $2, $3, $5, $7, NULL); }
 		| mod target exp ESMTP exp
 					{ $$ = msgmod_create($1, $2, $3, $5, NULL); }
+		;
 
 mod		: ADD			{ $$ = MO_ADD; }
 		| INSERT		{ $$ = MO_INS; }
@@ -191,7 +198,7 @@ number		: INTEGER 's'		{ $$ = $1; }
 		| INTEGER 'd'		{ $$ = $1 * 60 * 60 * 24; }
 		| INTEGER 'B'		{ $$ = $1; }
 		| INTEGER 'K'		{ $$ = $1 * 1024; }
-		| INTEGER 'M'		{ $$ = $1 * 1024 * 1024; }
-		| INTEGER 'G'		{ $$ = $1 * 1024 * 1024 * 1024; }
+		| INTEGER 'M'		{ $$ = $1 * 1024L * 1024L; }
+		| INTEGER 'G'		{ $$ = $1 * 1024L * 1024L * 1024L; }
 		| INTEGER 
 		;

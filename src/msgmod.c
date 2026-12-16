@@ -109,11 +109,19 @@ msgmod_create(msgmod_mod_t mod, msgmod_target_t target, ...)
 	{
 		if (LL_INSERT(mm->mm_args, exp) == -1)
 		{
+			va_end(ap);
 			log_die(EX_SOFTWARE, "msgmod_create: LL_INSERT failed");
 		}
 	}
+	va_end(ap);
 
 	return mm;
+}
+
+static int
+msgmod_has_crlf(const char *s)
+{
+	return (s != NULL && (strchr(s, '\r') != NULL || strchr(s, '\n') != NULL));
 }
 
 int
@@ -122,14 +130,19 @@ msgmod_add_header(void *ctx, int argc, var_t *args[])
 	char *headerf;
 	char *headerv;
 
-	if (argc != 2)
+	if (argc != 2 || args[0]->v_data == NULL || args[1]->v_data == NULL)
 	{
-		log_error("msgmod_add_header: bad argument count");
+		log_error("msgmod_add_header: bad arguments");
 		return -1;
 	}
 
 	headerf = args[0]->v_data;
 	headerv = args[1]->v_data;
+	if (msgmod_has_crlf(headerf) || msgmod_has_crlf(headerv))
+	{
+		log_error("msgmod_add_header: header contains CR/LF");
+		return -1;
+	}
 
 	if (smfi_addheader(ctx, headerf, headerv) != MI_SUCCESS)
 	{
@@ -150,17 +163,27 @@ msgmod_change_header(void *ctx, int argc, var_t *args[])
 	char *headerv;
 	long index = 1;
 
-	if (argc < 2 || argc > 3)
+	if (argc < 2 || argc > 3 || args[0]->v_data == NULL || args[1]->v_data == NULL)
 	{
-		log_error("msgmod_change_header: bad argument count");
+		log_error("msgmod_change_header: bad arguments");
 		return -1;
 	}
 
 	headerf = args[0]->v_data;
 	headerv = args[1]->v_data;
+	if (msgmod_has_crlf(headerf) || msgmod_has_crlf(headerv))
+	{
+		log_error("msgmod_change_header: header contains CR/LF");
+		return -1;
+	}
 
 	if (argc == 3)
 	{
+		if (args[2]->v_data == NULL)
+		{
+			log_error("msgmod_change_header: NULL index");
+			return -1;
+		}
 		index = atol(args[2]->v_data);
 	}
 
@@ -170,7 +193,7 @@ msgmod_change_header(void *ctx, int argc, var_t *args[])
 		return -1;
 	}
 
-	log_debug("msgmod_change_header: %s: %s (%d)", headerf, headerv,
+	log_debug("msgmod_change_header: %s: %s (%ld)", headerf, headerv,
 		index);
 
 	return 0;
@@ -182,9 +205,9 @@ msgmod_delete_header(void *ctx, int argc, var_t *args[])
 {
 	char *headerf;
 
-	if (argc != 1)
+	if (argc != 1 || args[0]->v_data == NULL)
 	{
-		log_error("msgmod_delete_header: bad argument count");
+		log_error("msgmod_delete_header: bad arguments");
 		return -1;
 	}
 
@@ -209,17 +232,27 @@ msgmod_insert_header(void *ctx, int argc, var_t *args[])
 	char *headerv;
 	long index = 0;
 
-	if (argc < 2 || argc > 3)
+	if (argc < 2 || argc > 3 || args[0]->v_data == NULL || args[1]->v_data == NULL)
 	{
-		log_error("msgmod_insert_header: bad argument count");
+		log_error("msgmod_insert_header: bad arguments");
 		return -1;
 	}
 
 	headerf = args[0]->v_data;
 	headerv = args[1]->v_data;
+	if (msgmod_has_crlf(headerf) || msgmod_has_crlf(headerv))
+	{
+		log_error("msgmod_insert_header: header contains CR/LF");
+		return -1;
+	}
 
 	if (argc == 3)
 	{
+		if (args[2]->v_data == NULL)
+		{
+			log_error("msgmod_insert_header: NULL index");
+			return -1;
+		}
 		index = atol(args[2]->v_data);
 	}
 
@@ -229,7 +262,7 @@ msgmod_insert_header(void *ctx, int argc, var_t *args[])
 		return -1;
 	}
 
-	log_debug("msgmod_insert_header: %s: %s (%d)", headerf, headerv,
+	log_debug("msgmod_insert_header: %s: %s (%ld)", headerf, headerv,
 		index);
 
 	return 0;
@@ -241,9 +274,9 @@ msgmod_change_from(void *ctx, int argc, var_t *args[])
 	char *from;
 	char *esmtp_args = NULL;
 
-	if (argc < 1 || argc > 2)
+	if (argc < 1 || argc > 2 || args[0]->v_data == NULL)
 	{
-		log_error("msgmod_change_from: bad argument count");
+		log_error("msgmod_change_from: bad arguments");
 		return -1;
 	}
 
@@ -266,7 +299,7 @@ msgmod_change_from(void *ctx, int argc, var_t *args[])
 
 	return 0;
 }
-	
+
 
 int
 msgmod_add_rcpt(void *ctx, int argc, var_t *args[])
@@ -275,9 +308,9 @@ msgmod_add_rcpt(void *ctx, int argc, var_t *args[])
 	char *esmtp_args = NULL;
 	int r;
 
-	if (argc < 1 || argc > 2)
+	if (argc < 1 || argc > 2 || args[0]->v_data == NULL)
 	{
-		log_error("msgmod_add_rcpt: bad argument count");
+		log_error("msgmod_add_rcpt: bad arguments");
 		return -1;
 	}
 
@@ -311,9 +344,9 @@ msgmod_delete_rcpt(void *ctx, int argc, var_t *args[])
 {
 	char *rcpt;
 
-	if (argc != 1)
+	if (argc != 1 || args[0]->v_data == NULL)
 	{
-		log_error("msgmod_delete_rcpt: bad argument count");
+		log_error("msgmod_delete_rcpt: bad arguments");
 		return -1;
 	}
 
@@ -321,11 +354,11 @@ msgmod_delete_rcpt(void *ctx, int argc, var_t *args[])
 
 	if (smfi_delrcpt(ctx, rcpt) != MI_SUCCESS)
 	{
-		log_error("mmsgmod_delete_rcpt: smfi_delrcpt failed");
+		log_error("msgmod_delete_rcpt: smfi_delrcpt failed");
 		return -1;
 	}
 
-	log_debug("mmsgmod_delete_rcpt: %s", rcpt);
+	log_debug("msgmod_delete_rcpt: %s", rcpt);
 
 	return 0;
 }
@@ -335,18 +368,18 @@ int
 msgmod_change_body(void *ctx, int argc, var_t *args[])
 {
 	char *body;
-	int size;
+	size_t size;
 
-	if (argc != 1)
+	if (argc != 1 || args[0]->v_data == NULL)
 	{
-		log_error("msgmod_change_nody: bad argument count");
+		log_error("msgmod_change_body: bad arguments");
 		return -1;
 	}
 
 	body = args[0]->v_data;
 	size = strlen(body);
 
-	if (smfi_replacebody(ctx, (void *) body, size) != MI_SUCCESS)
+	if (smfi_replacebody(ctx, (unsigned char *) body, (int) size) != MI_SUCCESS)
 	{
 		log_error("msgmod_change_body: smfi_replacebody failed");
 		return -1;
@@ -426,12 +459,13 @@ msgmod(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 			goto error;
 		}
 
-		// Cast all aruments to VT_STRING
+		// Cast all arguments to VT_STRING
 		if (v->v_type != VT_STRING)
 		{
 			copy = var_cast_copy(VT_STRING, v);
 			if (copy == NULL)
 			{
+				exp_free(v);
 				log_error("msgmod: var_cast_copy failed");
 				goto error;
 			}
@@ -443,10 +477,10 @@ msgmod(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 			 * free copy.
 			 */
 			copy->v_flags |= VF_EXP_FREE;
-			
+
 			v = copy;
 		}
-		
+
 		args[i] = v;
 	}
 
@@ -463,13 +497,12 @@ error:
 	/*
 	 * Free args
 	 */
-	for (i = 0; args[i]; ++i)
-	{
-		exp_free(args[i]);
-	}
-
 	if (args)
 	{
+		for (i = 0; args[i]; ++i)
+		{
+			exp_free(args[i]);
+		}
 		free(args);
 	}
 

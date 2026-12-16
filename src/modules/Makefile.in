@@ -34,14 +34,14 @@ INST=			$(OUT_A:=.lib)
 #
 CFLAGS+=		-I@top_srcdir@
 CFLAGS+=		-I@top_srcdir@/src/include
+CFLAGS+=		-fPIC
 CFLAGS.bdb.so+=		@BDB_DB185_H@
-LDFLAGS+=		-nostartfiles
+CFLAGS.mongodb.so+=	@MONGOC_CFLAGS@
 LDFLAGS+=		-shared
-LDFLAGS+=		-fPIC
 LDFLAGS.bdb.so+=	@BDB_LIBS@
 LDFLAGS.sakila.so+=	-lmysqlclient
 LDFLAGS.pgsql.so+=	-lpq
-LDFLAGS.mongodb.so+=	-lmongoc -lbson
+LDFLAGS.mongodb.so+=	@MONGOC_LIBS@
 LDFLAGS.lite.so+=	-lsqlite3
 LDFLAGS.spf.so+=	-lspf2
 LDFLAGS.geoip.so+=	-lGeoIP

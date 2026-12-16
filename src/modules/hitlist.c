@@ -1,6 +1,8 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <time.h>
 
 #include <config.h>
 #include <mopher.h>
@@ -33,6 +35,20 @@ typedef struct hitlist {
 } hitlist_t;
 	
 
+static void
+hitlist_destroy(void *p)
+{
+	hitlist_t *hl = p;
+
+	if (hl == NULL)
+	{
+		return;
+	}
+
+	pthread_mutex_destroy(&hl->hl_mutex);
+	free(hl);
+}
+
 static hitlist_t *
 hitlist_create(char *name, ll_t *keys, VAR_INT_T *create, VAR_INT_T *update,
     VAR_INT_T *count, VAR_INT_T *timeout, VAR_INT_T *extend,
@@ -40,18 +56,16 @@ hitlist_create(char *name, ll_t *keys, VAR_INT_T *create, VAR_INT_T *update,
 {
 	hitlist_t *hl;
 
-	hl = (hitlist_t *) malloc(sizeof(hitlist_t));
+	hl = (hitlist_t *) calloc(1, sizeof(hitlist_t));
 	if (hl == NULL)
 	{
-		log_sys_error("hitlist_create: malloc");
+		log_sys_error("hitlist_create: calloc");
 		return NULL;
 	}
 
-	memset(hl, 0, sizeof(hitlist_t));
-
 	if (pthread_mutex_init(&hl->hl_mutex, NULL))
 	{
-		log_sys_error("hitlist_create: pthread_mutex_lock");
+		log_sys_error("hitlist_create: pthread_mutex_init");
 		free(hl);
 		return NULL;
 	}
@@ -72,29 +86,29 @@ hitlist_create(char *name, ll_t *keys, VAR_INT_T *create, VAR_INT_T *update,
 	// Default value field name
 	if (value_field == NULL)
 	{
-		snprintf(hl->hl_value_field, DBT_FIELD_MAX, "%s%s", name, VALUE_SUFFIX);
+		snprintf(hl->hl_value_field, sizeof hl->hl_value_field,
+			"%s%s", name, VALUE_SUFFIX);
 	}
 	else
 	{
-		// hl->hl_value_field is always \0 terminated because hl is memset to 0 and
-		// length is DBT_FIELD_MAX + 1.
-		strncpy(hl->hl_value_field, value_field, DBT_FIELD_MAX);
+		snprintf(hl->hl_value_field, sizeof hl->hl_value_field,
+			"%s", value_field);
 	}
 
 	// Default expire field name
 	if (expire_field == NULL)
 	{
-		snprintf(hl->hl_expire_field, DBT_FIELD_MAX, "%s%s", name, EXPIRE_SUFFIX);
+		snprintf(hl->hl_expire_field, sizeof hl->hl_expire_field,
+			"%s%s", name, EXPIRE_SUFFIX);
 	}
 	else
 	{
-		// hl->hl_expire_field is always \0 terminated because hl is memset to 0 and
-		// length is DBT_FIELD_MAX + 1.
-		strncpy(hl->hl_expire_field, expire_field, DBT_FIELD_MAX);
+		snprintf(hl->hl_expire_field, sizeof hl->hl_expire_field,
+			"%s", expire_field);
 	}
 
-        log_debug("hitlist_create: %s: create=%d update=%d count=%d timeout=%d "
-        	"extend=%d cleanup=%d%s%s", name, hl->hl_create, hl->hl_update,
+        log_debug("hitlist_create: %s: create=%ld update=%ld count=%ld timeout=%ld "
+        	"extend=%ld cleanup=%ld%s%s", name, hl->hl_create, hl->hl_update,
         	hl->hl_count, hl->hl_timeout, hl->hl_extend, hl->hl_cleanup,
 		sum? " sum=": "", sum? sum: "");
 
@@ -235,7 +249,9 @@ hitlist_db_open(hitlist_t *hl, var_t *attrs)
 
 		if (strlen(hl->hl_expire_field))
 		{
-			strncpy(hl->hl_dbt.dbt_expire_field, hl->hl_expire_field, DBT_FIELD_MAX);
+			snprintf(hl->hl_dbt.dbt_expire_field,
+				sizeof hl->hl_dbt.dbt_expire_field,
+				"%s", hl->hl_expire_field);
 		}
 	}
 
@@ -324,20 +340,22 @@ hitlist_lookup(milter_stage_t stage, char *name, var_t *attrs)
 	VAR_INT_T value_diff = 0;
 	VAR_INT_T expire_diff = 0;
 	int update_record = 0;
+	int locked = 0;
 
 	hl = sht_lookup(hitlists, name);
 	if (hl == NULL)
 	{
 		log_error("Unknown hitlist: %s", name);
-		goto exit;
+		return -1;
 	}
 
 	// If the DB is not open yet, there's a race on hl->hl_connected.
 	if (pthread_mutex_lock(&hl->hl_mutex))
 	{
-		log_sys_error("hitlist_db_open: pthread_mutex_lock");
-		goto exit;
+		log_sys_error("hitlist_lookup: pthread_mutex_lock");
+		return -1;
 	}
+	locked = 1;
 
 	// Open Database
 	if (!hl->hl_connected)
@@ -417,9 +435,9 @@ hitlist_lookup(milter_stage_t stage, char *name, var_t *attrs)
 			goto exit;
 		}
 
-		if (addition->v_type != VT_INT)
+		if (addition->v_type != VT_INT || addition->v_data == NULL)
 		{
-			log_error("hitlist: sum field %s must be integer", hl->hl_sum);
+			log_error("hitlist: sum field %s must be non-null integer", hl->hl_sum);
 			goto exit;
 		}
 
@@ -433,7 +451,7 @@ hitlist_lookup(milter_stage_t stage, char *name, var_t *attrs)
 		// Record never expires
 		if (hl->hl_timeout == 0)
 		{
-			*expire = INT_MAX;
+			*expire = LONG_MAX;
 			expire_diff = 0;
 		}
 		// Record is extended every time a match is found
@@ -450,7 +468,8 @@ hitlist_lookup(milter_stage_t stage, char *name, var_t *attrs)
 		}
 
 		// SQL_SAFE_UPDATE
-		if(update_record && hl->hl_dbt.dbt_driver->dd_use_sql)
+		if (update_record && hl->hl_dbt.dbt_driver != NULL &&
+		    hl->hl_dbt.dbt_driver->dd_use_sql)
 		{
 			if (hitlist_sql_safe_update(hl, record, hl->hl_value_field, value_diff,
 				hl->hl_expire_field, expire_diff))
@@ -490,15 +509,15 @@ exit:
 		var_delete(record);
 	}
 
-	if (pthread_mutex_unlock(&hl->hl_mutex))
+	if (locked && pthread_mutex_unlock(&hl->hl_mutex))
 	{
-		log_sys_error("hitlist_db_open: pthread_mutex_unlock");
+		log_sys_error("hitlist_lookup: pthread_mutex_unlock");
 	}
 
 	return success;
 }
 
-int
+static int
 hitlist_register(char *name)
 {
 	hitlist_t *hl;
@@ -573,7 +592,7 @@ hitlist_init(void)
 		return 0;
 	}
 
-	hitlists = sht_create(BUCKETS, free);
+	hitlists = sht_create(BUCKETS, hitlist_destroy);
 	if (hitlists == NULL)
 	{
 		log_die(EX_SOFTWARE, "hitlist_init: sht_create failed");
@@ -600,6 +619,7 @@ hitlist_fini(void)
 	if (hitlists != NULL)
 	{
 		sht_delete(hitlists);
+		hitlists = NULL;
 	}
 
 	return;

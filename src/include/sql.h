@@ -1,8 +1,8 @@
-#ifndef _SQL_H_
-#define _SQL_H_
+#ifndef MOPHER_SQL_H
+#define MOPHER_SQL_H
 
-#define SQL_KEYS	1<<0
-#define SQL_VALUES	1<<1
+#define SQL_KEYS	(1<<0)
+#define SQL_VALUES	(1<<1)
 #define SQL_ALL		(SQL_KEYS | SQL_VALUES)
 
 

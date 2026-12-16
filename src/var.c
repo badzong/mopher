@@ -175,9 +175,9 @@ error:
 static void *
 var_copy_data(var_type_t type, void *data)
 {
-	int size = 0;
+	size_t size = 0;
 	void *copy;
-	blob_t *b;
+	blob_t bval;
 
 	switch (type) {
 	/*
@@ -200,8 +200,12 @@ var_copy_data(var_type_t type, void *data)
 		size = sizeof(var_sockaddr_t);
 		break;
 	case VT_BLOB:
-		b = data;
-		size = *b;
+		memcpy(&bval, data, sizeof bval);
+		if (bval < (blob_t) sizeof(blob_t)) {
+			log_warning("var_copy_data: invalid blob size");
+			return NULL;
+		}
+		size = (size_t) bval;
 		break;
 
 	default:
@@ -237,19 +241,19 @@ var_data_create(var_type_t type)
 		break;
 
 	case VT_INT:
-		p = malloc(sizeof (VAR_INT_T));
+		p = calloc(1, sizeof (VAR_INT_T));
 		break;
 
 	case VT_FLOAT:
-		p = malloc(sizeof (VAR_FLOAT_T));
+		p = calloc(1, sizeof (VAR_FLOAT_T));
 		break;
 
 	case VT_STRING:
-		p = malloc(VAR_STRING_BUFFER_LEN);
+		p = calloc(1, VAR_STRING_BUFFER_LEN);
 		break;
 
 	case VT_ADDR:
-		p = malloc(sizeof (struct sockaddr_storage));
+		p = calloc(1, sizeof (struct sockaddr_storage));
 		break;
 
 	default:
@@ -258,8 +262,8 @@ var_data_create(var_type_t type)
 	}
 
 	if(p == NULL) {
-		log_warning("var_data_create: %s failed",
-			type == VT_LIST ? "ll_create" : "ht_create");
+		log_warning("var_data_create: allocation failed for type %d",
+			type);
 	}
 
 	return p;
@@ -381,8 +385,9 @@ var_init(var_t *v, var_type_t type, char *name, void *data, int flags)
 	 * If data is set var_data_init never returns NULL.
 	 */
 	v->v_data = var_data_init(type, data, flags);
-	if (data && v->v_data == NULL) {
+	if ((data || (flags & VF_CREATE)) && v->v_data == NULL) {
 		log_warning("var_init: var_data_init failed");
+		var_clear_name(v);
 		return -1;
 	}
 
@@ -418,8 +423,13 @@ var_scan_data(var_type_t type, char *str)
 	VAR_FLOAT_T d;
 	struct sockaddr_storage *ss;
 	blob_t *b;
+	char *endptr = NULL;
 
-	if (strcmp(str, "null") == 0) {
+	if (str == NULL) {
+		return NULL;
+	}
+
+	if (type != VT_STRING && strcmp(str, "null") == 0) {
 		return NULL;
 	}
 
@@ -430,12 +440,24 @@ var_scan_data(var_type_t type, char *str)
 		break;
 
 	case VT_INT:
-		i = atol(str);
+		errno = 0;
+		i = strtol(str, &endptr, 10);
+		if (errno != 0 || endptr == str || *endptr != '\0')
+		{
+			log_error("var_scan_data: invalid int '%s'", str);
+			return NULL;
+		}
 		src = &i;
 		break;
 
 	case VT_FLOAT:
-		d = atof(str);
+		errno = 0;
+		d = strtod(str, &endptr);
+		if (errno != 0 || endptr == str || *endptr != '\0')
+		{
+			log_error("var_scan_data: invalid float '%s'", str);
+			return NULL;
+		}
 		src = &d;
 		break;
 
@@ -478,9 +500,9 @@ var_t *
 var_scan(var_type_t type, char *name, char *str)
 {
 	var_t *v = NULL;
-	void *data;
+	void *data = NULL;
 
-	if (str == NULL)
+	if (str == NULL || (type != VT_STRING && strcmp(str, "null") == 0))
 	{
 		v = var_create(type, name, NULL, VF_COPYNAME);
 	}
@@ -494,6 +516,10 @@ var_scan(var_type_t type, char *name, char *str)
 		}
 
 		v = var_create(type, name, data, VF_COPYNAME);
+		if (v == NULL)
+		{
+			free(data);
+		}
 	}
 
 	if (v == NULL)
@@ -507,15 +533,18 @@ var_scan(var_type_t type, char *name, char *str)
 var_t *
 var_scan_scheme(var_t *scheme, char *str)
 {
-	char *name;
 	char *copy = NULL;
 	char *p, *q;
-	int len;
 	ll_t *list;
 	ll_entry_t *pos;
 	var_t *v;
 	var_t *output = NULL;
 	void *data;
+
+	if (scheme == NULL || str == NULL)
+	{
+		return NULL;
+	}
 
 	output = vlist_create(scheme->v_name, VF_KEEPNAME);
 	if (output == NULL)
@@ -531,18 +560,10 @@ var_scan_scheme(var_t *scheme, char *str)
 		goto error;
 	}
 
-	len = p - str;
-	name = strndup(str, len);
-	if (name == NULL)
-	{
-		log_sys_warning("var_scan_scheme: strndup");
-		goto error;
-	}
-
 	copy = util_strdupenc(p + 1, "()");
 	if (copy == NULL)
 	{
-		log_warning("var_scan_scheme: util_strndupenc failed");
+		log_warning("var_scan_scheme: util_strdupenc failed");
 		goto error;
 	}
 
@@ -555,19 +576,26 @@ var_scan_scheme(var_t *scheme, char *str)
 		if (q != NULL)
 		{
 			*(q++) = 0;
-			
 		}
 
-		data = var_scan_data(v->v_type, p);
-		if (data == NULL)
+		if (strcmp(p, "null") == 0)
 		{
-			log_warning("var_scan_scheme: var_scan_data failed");
-			goto error;
+			data = NULL;
+		}
+		else
+		{
+			data = var_scan_data(v->v_type, p);
+			if (data == NULL)
+			{
+				log_warning("var_scan_scheme: var_scan_data failed");
+				goto error;
+			}
 		}
 
 		if (vlist_append_new(output, v->v_type, v->v_name, data,
 		    VF_KEEPNAME))
 		{
+			free(data);
 			log_warning("var_scan_scheme: vlist_append_new "
 			    "failed");
 			goto error;
@@ -580,11 +608,10 @@ var_scan_scheme(var_t *scheme, char *str)
 		goto error;
 	}
 
+	free(copy);
 	return output;
 	
-		
 error:
-
 	if (output)
 	{
 		var_delete(output);
@@ -663,6 +690,23 @@ var_compare(int *cmp, var_t * v1, var_t * v2)
 			log_warning("var_compare: var_cast_copy failed");
 			goto error;
 		}
+	}
+
+	if (left->v_data == NULL || right->v_data == NULL)
+	{
+		if (left->v_data == right->v_data)
+		{
+			*cmp = 0;
+		}
+		else
+		{
+			*cmp = (left->v_data == NULL) ? -1 : 1;
+		}
+		if (copy)
+		{
+			var_delete(copy);
+		}
+		return 0;
 	}
 
 	switch (type)
@@ -816,6 +860,8 @@ var_type_string(var_t *v)
 {
         switch (v->v_type)
         {
+        case VT_NULL:
+                return "NULL";
         case VT_INT:
                 return "INT";
         case VT_FLOAT:
@@ -849,11 +895,14 @@ var_dump_list_or_table(var_t * v, char *buffer, int size)
 	ll_t *ll = NULL;
 	ht_t *ht = NULL;
 
+	if (size < 3) {
+		return -1;
+	}
+
 	is_table = (v->v_type == VT_TABLE);
 
-	if (size > 1) {
-		buffer[0] = is_table ? '{' : '(';
-	}
+	buffer[0] = is_table ? '{' : '(';
+	buffer[1] = 0;
 	len = 1;
 
 	if(is_table) {
@@ -866,10 +915,12 @@ var_dump_list_or_table(var_t * v, char *buffer, int size)
 	}
 
 	while ((tmp = (is_table ? ht_next(ht, &ht_pos) : ll_next(ll, &ll_pos)))
-		&& len < size)
+		!= NULL)
 	{
-
-		if(len > 1 && size > len + 1) {
+		if(len > 1) {
+			if (len + 2 >= size) {
+				return -1;
+			}
 			buffer[len] = ',';
 			buffer[++len] = 0;
 		}
@@ -881,19 +932,23 @@ var_dump_list_or_table(var_t * v, char *buffer, int size)
 			n = var_dump_data(tmp, buffer + len, size - len);
 		}
 
-		if(n == -1) {
+		if(n < 0) {
 			log_warning("var_dump_data: var_dump_data failed");
 			return -1;
 		}
 
 		len += n;
-
+		if (len + 1 >= size) {
+			return -1;
+		}
 	}
 
-	if (size > len + 1) {
-		buffer[len] = is_table ? '}' : ')';
-		buffer[++len] = 0;
+	if (len + 1 >= size) {
+		return -1;
 	}
+
+	buffer[len] = is_table ? '}' : ')';
+	buffer[++len] = 0;
 
 	return len;
 }
@@ -903,33 +958,49 @@ var_dump_data(var_t * v, char *buffer, int size)
 {
 	int len;
 	char addrstr[INET6_ADDRSTRLEN];
-	struct sockaddr_storage *ss = v->v_data;
-	struct sockaddr_in *sin = v->v_data;
-	struct sockaddr_in6 *sin6 = v->v_data;
+	struct sockaddr_storage *ss;
+	struct sockaddr_in *sin;
+	struct sockaddr_in6 *sin6;
 	void *p;
 
-	if(v->v_data == NULL) {
-		return snprintf(buffer, size, "null");
+	if (v == NULL || buffer == NULL || size <= 0) {
+		return -1;
 	}
+
+	if(v->v_data == NULL) {
+		len = snprintf(buffer, (size_t) size, "null");
+		if (len < 0 || len >= size) {
+			log_warning("var_dump_data: buffer exhausted");
+			return -1;
+		}
+		return len;
+	}
+
+	ss = v->v_data;
+	sin = v->v_data;
+	sin6 = v->v_data;
 
 	switch (v->v_type) {
 
 	case VT_INT:
-		len = snprintf(buffer, size, "%ld", *(VAR_INT_T *) v->v_data);
+		len = snprintf(buffer, (size_t) size, "%ld", *(VAR_INT_T *) v->v_data);
 		break;
 
 	case VT_FLOAT:
 		len =
-		    snprintf(buffer, size, "%.2f", *(VAR_FLOAT_T *) v->v_data);
+		    snprintf(buffer, (size_t) size, "%.2f", *(VAR_FLOAT_T *) v->v_data);
 		break;
 
 	case VT_STRING:
-		len = strlen(v->v_data);
-		if (len < size)
 		{
-			strcpy(buffer, v->v_data);
+			size_t slen = strlen(v->v_data);
+			if (slen >= (size_t) size) {
+				log_warning("var_dump_data: buffer exhausted");
+				return -1;
+			}
+			memcpy(buffer, v->v_data, slen + 1);
+			len = (int) slen;
 		}
-
 		break;
 
 	case VT_ADDR:
@@ -937,9 +1008,15 @@ var_dump_data(var_t * v, char *buffer, int size)
 		{
 			p = (void *) &sin6->sin6_addr;
 		}
-		else
+		else if (ss->ss_family == AF_INET)
 		{
 			p = (void *) &sin->sin_addr;
+		}
+		else
+		{
+			log_warning("var_dump_data: unsupported address family %d",
+				ss->ss_family);
+			return -1;
 		}
 
 		if (inet_ntop(ss->ss_family, p, addrstr, sizeof(addrstr))
@@ -948,12 +1025,15 @@ var_dump_data(var_t * v, char *buffer, int size)
 			return -1;
 		}
 
-		len = strlen(addrstr);
-		if (len < size)
 		{
-			strcpy(buffer, addrstr);
+			size_t alen = strlen(addrstr);
+			if (alen >= (size_t) size) {
+				log_warning("var_dump_data: buffer exhausted");
+				return -1;
+			}
+			memcpy(buffer, addrstr, alen + 1);
+			len = (int) alen;
 		}
-
 		break;
 
 	case VT_BLOB:
@@ -970,7 +1050,7 @@ var_dump_data(var_t * v, char *buffer, int size)
 		break;
 
 	case VT_POINTER:
-		len = snprintf(buffer, size, "(%p)", v->v_data);
+		len = snprintf(buffer, (size_t) size, "(%p)", v->v_data);
 		break;
 
 	default:
@@ -978,8 +1058,8 @@ var_dump_data(var_t * v, char *buffer, int size)
 		return -1;
 	}
 
-	if (len >= size) {
-		log_warning("var_dump_data: buffer exhasted");
+	if (len < 0 || len >= size) {
+		log_warning("var_dump_data: buffer exhausted");
 		return -1;
 	}
 
@@ -990,25 +1070,36 @@ int
 var_dump(var_t * v, char *buffer, int size)
 {
 	int len = 0;
+	int n;
+
+	if (v == NULL || buffer == NULL || size < 2)
+	{
+		return -1;
+	}
 
 	if (v->v_name)
 	{
-		len = strlen(v->v_name);
+		size_t nlen = strlen(v->v_name);
 
-		if (len >= size) {
-			log_warning("var_dump: buffer exhasted");
+		if (nlen + 2 > (size_t) size) {
+			log_warning("var_dump: buffer exhausted");
 			return -1;
 		}
 
-		strncpy(buffer, v->v_name, len);
+		memcpy(buffer, v->v_name, nlen);
+		len = (int) nlen;
 	}
 
 	buffer[len] = '=';
 	buffer[++len] = 0;
 
-	len += var_dump_data(v, buffer + len, size - len);
+	n = var_dump_data(v, buffer + len, size - len);
+	if (n < 0)
+	{
+		return -1;
+	}
 
-	return len;
+	return len + n;
 }
 
 int
@@ -1018,10 +1109,11 @@ var_dump_stdout(var_t *v)
 	int r;
 
 	r = var_dump(v, buffer, sizeof buffer);
-	printf("%s", buffer);
-
-	// Add newline and flush stdout
-	printf("\n");
+	if (r < 0)
+	{
+		return -1;
+	}
+	printf("%s\n", buffer);
 
 	return r;
 }
@@ -1082,16 +1174,20 @@ var_as_int(var_t *v)
 		break;
 
 	case VT_STRING:
-		errno = 0;
-
-		i = strtol(v->v_data, NULL, 10);
-
-		/*
-		 * Arbitrary strings should return a true value
-		 */
-		if (errno && strcmp(v->v_data, "0"))
 		{
-			i = strlen(v->v_data);
+			char *endptr = NULL;
+			errno = 0;
+
+			i = strtol(v->v_data, &endptr, 10);
+
+			/*
+			 * Arbitrary non-numeric strings should return a true value
+			 */
+			if ((errno != 0 || endptr == v->v_data || *endptr != '\0') &&
+			    strcmp(v->v_data, "0") != 0)
+			{
+				i = (VAR_INT_T) strlen(v->v_data);
+			}
 		}
 
 		break;
@@ -1147,18 +1243,18 @@ var_as_float(var_t *v)
 		break;
 
 	case VT_STRING:
-		f = strtof(v->v_data, NULL);
+		f = strtod(v->v_data, NULL);
 		break;
 
 	default:
-		log_error("var_as_int: bad type");
+		log_error("var_as_float: bad type");
 		return NULL;
 	}
 
 	copy = var_create(VT_FLOAT, v->v_name, &f, VF_COPY);
 	if (copy == NULL)
 	{
-		log_error("var_as_int: var_create failed");
+		log_error("var_as_float: var_create failed");
 	}
 
 	return copy;
@@ -1271,15 +1367,24 @@ var_intval(var_t *v)
 	var_t *copy;
 	VAR_INT_T i;
 
+	if (v == NULL || v->v_data == NULL)
+	{
+		return 0;
+	}
+
 	if (v->v_type == VT_INT)
 	{
 		return * (VAR_INT_T *) v->v_data;
 	}
 
 	copy = var_cast_copy(VT_INT, v);
-	if (copy == NULL)
+	if (copy == NULL || copy->v_data == NULL)
 	{
 		log_error("var_intval: var_cast_copy failed");
+		if (copy)
+		{
+			var_delete(copy);
+		}
 		return 0;
 	}
 
@@ -1289,3 +1394,163 @@ var_intval(var_t *v)
 
 	return i;
 }
+
+#ifdef DEBUG
+
+void
+var_test(int n)
+{
+	var_t *v1, *v2, *vc, *tbl, *lst, *scheme, *rec;
+	VAR_INT_T iv = 100 + n;
+	VAR_FLOAT_T fv = 2.5;
+	char buf[256];
+	int cmp;
+	struct sockaddr_storage *addr;
+
+	// Basic creation, copy, compare, true, intval
+	v1 = var_create(VT_INT, "num", &iv, VF_COPY);
+	TEST_ASSERT(v1 != NULL);
+	TEST_ASSERT(var_true(v1) == 1);
+	TEST_ASSERT(var_intval(v1) == iv);
+
+	vc = VAR_COPY(v1);
+	TEST_ASSERT(vc != NULL);
+	TEST_ASSERT(var_compare(&cmp, v1, vc) == 0 && cmp == 0);
+	var_delete(vc);
+
+	// NULL var / NULL data safety
+	v2 = var_create(VT_INT, "empty", NULL, VF_COPYNAME);
+	TEST_ASSERT(v2 != NULL);
+	TEST_ASSERT(var_true(v2) == 0);
+	TEST_ASSERT(var_intval(v2) == 0);
+	TEST_ASSERT(var_intval(NULL) == 0);
+	TEST_ASSERT(var_compare(&cmp, v1, v2) == 0 && cmp == 1);
+	TEST_ASSERT(var_compare(&cmp, v2, v1) == 0 && cmp == -1);
+	TEST_ASSERT(var_compare(&cmp, v2, v2) == 0 && cmp == 0);
+	var_delete(v1);
+	var_delete(v2);
+
+	// var_scan & literal "null" string preservation (regression test!)
+	v1 = var_scan(VT_STRING, "s", "null");
+	TEST_ASSERT(v1 != NULL);
+	TEST_ASSERT(v1->v_data != NULL);
+	TEST_ASSERT(strcmp((char *) v1->v_data, "null") == 0);
+	var_delete(v1);
+
+	v1 = var_scan(VT_STRING, "s", NULL);
+	TEST_ASSERT(v1 != NULL && v1->v_data == NULL);
+	var_delete(v1);
+
+	v1 = var_scan(VT_INT, "i", "null");
+	TEST_ASSERT(v1 != NULL && v1->v_data == NULL);
+	var_delete(v1);
+
+	v1 = var_scan(VT_INT, "i", "42");
+	TEST_ASSERT(v1 != NULL && *(VAR_INT_T *) v1->v_data == 42);
+	var_delete(v1);
+
+	v1 = var_scan(VT_FLOAT, "f", "3.25");
+	TEST_ASSERT(v1 != NULL && *(VAR_FLOAT_T *) v1->v_data == 3.25);
+	var_delete(v1);
+
+	// var_cast_copy edge cases
+	v1 = var_create(VT_STRING, "s", "123abc", VF_COPY);
+	TEST_ASSERT(v1 != NULL);
+	vc = var_cast_copy(VT_INT, v1);
+	TEST_ASSERT(vc != NULL && *(VAR_INT_T *) vc->v_data == 6);
+	var_delete(vc);
+	var_delete(v1);
+
+	v1 = var_create(VT_STRING, "s", "0", VF_COPY);
+	vc = var_cast_copy(VT_INT, v1);
+	TEST_ASSERT(vc != NULL && *(VAR_INT_T *) vc->v_data == 0);
+	var_delete(vc);
+	var_delete(v1);
+
+	v1 = var_create(VT_STRING, "s", "1.75", VF_COPY);
+	vc = var_cast_copy(VT_FLOAT, v1);
+	TEST_ASSERT(vc != NULL && *(VAR_FLOAT_T *) vc->v_data == 1.75);
+	var_delete(vc);
+	var_delete(v1);
+
+	// var_dump boundary checks
+	v1 = var_create(VT_STRING, "key", "value", VF_COPY);
+	TEST_ASSERT(var_dump(v1, buf, sizeof buf) > 0);
+	TEST_ASSERT(strcmp(buf, "key=value") == 0);
+	TEST_ASSERT(var_dump(v1, buf, 4) == -1);
+	TEST_ASSERT(var_dump(v1, buf, 1) == -1);
+	TEST_ASSERT(var_dump_data(v1, buf, 3) == -1);
+	var_delete(v1);
+
+	// var_scan_scheme valid & malformed
+	scheme = vlist_scheme("rec",
+		"k", VT_INT, VF_KEEPNAME | VF_KEY,
+		"s", VT_STRING, VF_KEEPNAME,
+		"f", VT_FLOAT, VF_KEEPNAME,
+		NULL);
+	TEST_ASSERT(scheme != NULL);
+	rec = var_scan_scheme(scheme, "rec=(7,hello,1.50)");
+	TEST_ASSERT(rec != NULL);
+	TEST_ASSERT(*(VAR_INT_T *) vlist_record_get(rec, "k") == 7);
+	TEST_ASSERT(strcmp((char *) vlist_record_get(rec, "s"), "hello") == 0);
+	var_delete(rec);
+	TEST_ASSERT(var_scan_scheme(scheme, "rec=(7)") == NULL);
+	var_delete(scheme);
+
+	// vtable operations including rename & self-rename UAF regression
+	tbl = vtable_create("tbl", VF_KEEPNAME);
+	TEST_ASSERT(tbl != NULL);
+	TEST_ASSERT(vtable_set_new(tbl, VT_INT, "a", &iv, VF_COPY) == 0);
+	TEST_ASSERT(vtable_set_new(tbl, VT_FLOAT, "b", &fv, VF_COPY) == 0);
+	TEST_ASSERT(vtable_set_new(tbl, VT_STRING, "c", "hello", VF_COPY) == 0);
+
+	{
+		VAR_INT_T *pi = NULL;
+		VAR_FLOAT_T *pf = NULL;
+		char *ps = NULL;
+		TEST_ASSERT(vtable_dereference(tbl, "a", &pi, "b", &pf, "c", &ps, NULL) == 3);
+		TEST_ASSERT(*pi == iv && *pf == fv && strcmp(ps, "hello") == 0);
+	}
+
+	// Self-rename must not UAF
+	TEST_ASSERT(vtable_rename(tbl, "c", "c") == 0);
+	TEST_ASSERT(strcmp((char *) vtable_get(tbl, "c"), "hello") == 0);
+	TEST_ASSERT(vtable_rename(tbl, "c", "c2") == 0);
+	TEST_ASSERT(vtable_get(tbl, "c") == NULL);
+	TEST_ASSERT(strcmp((char *) vtable_get(tbl, "c2"), "hello") == 0);
+
+	// vtable_list_append & vtable_list_get
+	TEST_ASSERT(vtable_list_append(tbl, "mylist",
+		var_create(VT_STRING, NULL, "item1", VF_COPYDATA)) == 0);
+	TEST_ASSERT(vtable_list_append(tbl, "mylist",
+		var_create(VT_STRING, NULL, "item2", VF_COPYDATA)) == 0);
+	lst = vtable_list_get(tbl, "mylist");
+	TEST_ASSERT(lst != NULL && lst->v_type == VT_LIST);
+	TEST_ASSERT(((ll_t *) lst->v_data)->ll_size == 2);
+	// Non-list key must return NULL from vtable_list_get
+	TEST_ASSERT(vtable_list_get(tbl, "a") == NULL);
+
+	// vlist_record_from_table preserving schema types
+	addr = util_strtoaddr("192.0.2.1");
+	TEST_ASSERT(addr != NULL);
+	TEST_ASSERT(vtable_set_new(tbl, VT_ADDR, "ip", addr, VF_COPY) == 0);
+	free(addr);
+	scheme = vlist_scheme("fromtbl",
+		"a", VT_INT, VF_KEEPNAME | VF_KEY,
+		"ip", VT_ADDR, VF_KEEPNAME,
+		"missing", VT_STRING, VF_KEEPNAME,
+		NULL);
+	rec = vlist_record_from_table(scheme, tbl);
+	TEST_ASSERT(rec != NULL);
+	TEST_ASSERT(*(VAR_INT_T *) vlist_record_get(rec, "a") == iv);
+	TEST_ASSERT(vlist_record_lookup(rec, "missing")->v_type == VT_STRING);
+	TEST_ASSERT(vlist_record_lookup(rec, "missing")->v_data == NULL);
+	var_delete(rec);
+	var_delete(scheme);
+
+	vtable_remove(tbl, "a");
+	TEST_ASSERT(vtable_get(tbl, "a") == NULL);
+	var_delete(tbl);
+}
+
+#endif

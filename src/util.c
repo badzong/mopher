@@ -20,24 +20,31 @@
 #include <grp.h>
 #include <ctype.h>
 
+#include <limits.h>
+#include <time.h>
 #include <log.h>
 
 #define ADDR6_LEN 16
-#define ADDR6_STRLEN 40
+#define ADDR6_STRLEN INET6_ADDRSTRLEN
 #define BUFLEN 1024
 
 char *
 util_strdupenc(const char *src, const char *encaps)
 {
 	char *dup;
-	int len;
+	size_t len;
+
+	if (src == NULL || encaps == NULL) {
+		return NULL;
+	}
 
 	len = strlen(src);
 
 	/*
 	 * No encapsulation found.
 	 */
-	if (!(src[0] == encaps[0] && src[len - 1] == encaps[1])) {
+	if (len < 2 || strlen(encaps) < 2 ||
+	    !(src[0] == encaps[0] && src[len - 1] == encaps[1])) {
 		return strdup(src);
 	}
 
@@ -54,11 +61,22 @@ util_strdupenc(const char *src, const char *encaps)
 int
 util_quote(char *buffer, int size, char *str, char *quotes)
 {
-	int len;
+	size_t len, qlen;
 	char start = 0;
 	char end = 0;
 
-	if (strlen(quotes) == 1)
+	if (buffer == NULL || str == NULL || quotes == NULL || size <= 0)
+	{
+		return -1;
+	}
+
+	qlen = strlen(quotes);
+	if (qlen == 0)
+	{
+		log_error("util_quote: empty quote specification");
+		return -1;
+	}
+	else if (qlen == 1)
 	{
 		start = end = quotes[0];
 	}
@@ -75,14 +93,14 @@ util_quote(char *buffer, int size, char *str, char *quotes)
 	}
 
 	len = strlen(str);
-	if (len + 2 >= size)
+	if (len + 3 > (size_t) size)
 	{
 		log_error("util_quote: buffer exhausted");
 		return -1;
 	}
 
 	buffer[0] = start;
-	strcpy(buffer + 1, str);
+	memcpy(buffer + 1, str, len);
 	buffer[len + 1] = end;
 	buffer[len + 2] = 0;
 
@@ -140,10 +158,10 @@ util_strmail(char *buffer, int size, const char *src)
 int
 util_strdomain(char *buffer, int size, const char *src)
 {
-	char *start;
-	int len;
+	const char *start;
+	size_t len;
 
-	if (src == NULL)
+	if (buffer == NULL || src == NULL || size <= 0)
 	{
 		return -1;
 	}
@@ -151,26 +169,21 @@ util_strdomain(char *buffer, int size, const char *src)
 	start = strrchr(src, '@');
 	if (start == NULL)
 	{
-		if (size)
-		{
-			buffer[0] = 0;
-			return 0;
-		}
-
-		return -1;
+		buffer[0] = 0;
+		return 0;
 	}
 
 	start += 1;
 
 	len = strlen(start);
-	if (len > size + 1)
+	if (len >= (size_t) size)
 	{
 		return -1;
 	}
 
-	strncpy(buffer, start, len + 1);
+	memcpy(buffer, start, len + 1);
 
-	return len; 
+	return (int) len; 
 }
 
 
@@ -187,7 +200,7 @@ util_strtoaddr(const char *str)
 	}
 
 	if((ss = (struct sockaddr_storage *)
-		malloc(sizeof(struct sockaddr_storage))) == NULL)
+		calloc(1, sizeof(struct sockaddr_storage))) == NULL)
 	{
 		return NULL;
 	}
@@ -206,6 +219,7 @@ util_strtoaddr(const char *str)
 	else
 	{
 		log_error("util_strtoaddr: bad address string: %s", str);
+		free(ss);
 		return NULL;
 	}
 
@@ -306,12 +320,19 @@ void
 util_addr_prefix(struct sockaddr_storage *ss, int prefix)
 {
 	int bits;
-	unsigned long hostaddr;
-	unsigned long mask;
+	uint32_t hostaddr;
+	uint32_t mask;
 	unsigned char *byte;
+	struct sockaddr_in *sin;
+	struct sockaddr_in6 *sin6;
 
-	struct sockaddr_in *sin = (struct sockaddr_in *) ss;
-	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) ss;
+	if (ss == NULL)
+	{
+		return;
+	}
+
+	sin = (struct sockaddr_in *) ss;
+	sin6 = (struct sockaddr_in6 *) ss;
 
 	if (ss->ss_family == AF_INET)
 	{
@@ -320,12 +341,13 @@ util_addr_prefix(struct sockaddr_storage *ss, int prefix)
 		{
 			return;
 		}
-		if (bits > 32)
+		if (bits >= 32)
 		{
-			bits = 32;
+			sin->sin_addr.s_addr = 0;
+			return;
 		}
 
-		mask = ~((1 << bits) - 1) & 0xffffffff;
+		mask = ~((1U << bits) - 1U);
 		hostaddr = ntohl(sin->sin_addr.s_addr);
 		sin->sin_addr.s_addr = htonl(hostaddr & mask);
 
@@ -347,7 +369,7 @@ util_addr_prefix(struct sockaddr_storage *ss, int prefix)
 		byte = sin6->sin6_addr.s6_addr + sizeof sin6->sin6_addr.s6_addr - 1;
 		for (; bits > 0; --byte, bits -= 8)
 		{
-			*byte = bits > 8? 0: *byte & ~((1 << bits) - 1) & 0xff;
+			*byte = bits >= 8 ? 0 : (unsigned char) (*byte & ~((1U << bits) - 1U));
 		}
 	}
 
@@ -382,40 +404,72 @@ int
 util_file(char *path, char **buffer)
 {
 	struct stat fs;
-	int fd, n;
+	int fd;
+	ssize_t n;
+	size_t total, fsize;
+	char *buf;
 
-	if (stat(path, &fs) == -1) {
-		log_sys_warning("util_file: stat '%s'", path);
+	if (path == NULL || buffer == NULL)
+	{
 		return -1;
 	}
 
-	if (fs.st_size == 0) {
-		log_notice("util_file: '%s' is empty", path);
-		return 0;
-	}
-
-	if((*buffer = (char *) malloc(fs.st_size + 1)) == NULL) {
-		log_sys_warning("util_file: malloc");
-		return -1;
-
-	}
+	*buffer = NULL;
 
 	if ((fd = open(path, O_RDONLY)) == -1) {
 		log_sys_warning("util_file: open '%s'", path);
 		return -1;
 	}
 
-	if ((n = read(fd, *buffer, fs.st_size)) == -1) {
-		log_sys_warning("util_file: read '%s'", path);
+	if (fstat(fd, &fs) == -1) {
+		log_sys_warning("util_file: fstat '%s'", path);
+		close(fd);
 		return -1;
+	}
+
+	if (fs.st_size < 0 || (uintmax_t) fs.st_size >= (uintmax_t) INT_MAX) {
+		log_warning("util_file: '%s' invalid size", path);
+		close(fd);
+		return -1;
+	}
+
+	if (fs.st_size == 0) {
+		log_notice("util_file: '%s' is empty", path);
+		close(fd);
+		return 0;
+	}
+
+	fsize = (size_t) fs.st_size;
+	if ((buf = (char *) malloc(fsize + 1)) == NULL) {
+		log_sys_warning("util_file: malloc");
+		close(fd);
+		return -1;
+	}
+
+	total = 0;
+	while (total < fsize) {
+		n = read(fd, buf + total, fsize - total);
+		if (n == -1) {
+			if (errno == EINTR) {
+				continue;
+			}
+			log_sys_warning("util_file: read '%s'", path);
+			free(buf);
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			break;
+		}
+		total += (size_t) n;
 	}
 
 	close(fd);
 
-	// Terminate file
-	(*buffer)[n] = 0;
+	buf[total] = 0;
+	*buffer = buf;
 
-	return n;
+	return (int) total;
 }
 
 struct sockaddr_storage *
@@ -431,16 +485,21 @@ util_hostaddr(struct sockaddr_storage *ss)
 		return NULL;
 	}
 
-	cleancopy = (struct sockaddr_storage *)
-		malloc(sizeof(struct sockaddr_storage));
-
-	if (cleancopy == NULL)
+	if (ss->ss_family != AF_INET && ss->ss_family != AF_INET6)
 	{
-		log_sys_warning("util_hostaddr: malloc");
+		log_warning("util_hostaddr: unsupported address family %d",
+			ss->ss_family);
 		return NULL;
 	}
 
-	memset(cleancopy, 0, sizeof(struct sockaddr_storage));
+	cleancopy = (struct sockaddr_storage *)
+		calloc(1, sizeof(struct sockaddr_storage));
+
+	if (cleancopy == NULL)
+	{
+		log_sys_warning("util_hostaddr: calloc");
+		return NULL;
+	}
 
 	cleancopy->ss_family = ss->ss_family;
 
@@ -547,24 +606,36 @@ util_block_signals(int sig, ...)
 		return -1;
 	}
 
+	if (sig == 0)
+	{
+		return 0;
+	}
+
+	if (sigaddset(&sigset, sig))
+	{
+		log_sys_error("util_block_signals: sigaddset");
+		return -1;
+	}
+
 	va_start(ap, sig);
 
 	while ((signal = va_arg(ap, int)))
 	{
 		if (sigaddset(&sigset, signal))
 		{
+			va_end(ap);
 			log_sys_error("util_block_signals: sigaddset");
 			return -1;
 		}
 	}
-	
+
+	va_end(ap);
+
 	if (pthread_sigmask(SIG_BLOCK, &sigset, NULL))
 	{
 		log_sys_error("util_block_signals: pthread_sigmask");
 		return -1;
 	}
-
-	va_end(ap);
 
 	return 0;
 }
@@ -582,24 +653,36 @@ util_unblock_signals(int sig, ...)
 		return -1;
 	}
 
+	if (sig == 0)
+	{
+		return 0;
+	}
+
+	if (sigaddset(&sigset, sig))
+	{
+		log_sys_error("util_unblock_signals: sigaddset");
+		return -1;
+	}
+
 	va_start(ap, sig);
 
 	while ((signal = va_arg(ap, int)))
 	{
 		if (sigaddset(&sigset, signal))
 		{
+			va_end(ap);
 			log_sys_error("util_unblock_signals: sigaddset");
 			return -1;
 		}
 	}
-	
+
+	va_end(ap);
+
 	if (pthread_sigmask(SIG_UNBLOCK, &sigset, NULL))
 	{
 		log_sys_error("util_unblock_signals: pthread_sigmask");
 		return -1;
 	}
-
-	va_end(ap);
 
 	return 0;
 }
@@ -665,6 +748,7 @@ util_thread_create(pthread_t *thread, void *callback, void *arg)
 {
 	pthread_attr_t attr;
 	util_thread_t *ut;
+	int r;
 
 	ut = (util_thread_t *) malloc(sizeof (util_thread_t));
 	if (ut == NULL)
@@ -672,30 +756,39 @@ util_thread_create(pthread_t *thread, void *callback, void *arg)
 		log_sys_error("util_thread_create: malloc");
 		return -1;
 	}
-	
+
 	ut->ut_callback = callback;
 	ut->ut_arg = arg;
 
-	if (pthread_attr_init(&attr))
+	if ((r = pthread_attr_init(&attr)) != 0)
 	{
+		errno = r;
 		log_sys_error("util_thread_create: pthread_attr_init");
+		free(ut);
 		return -1;
 	}
 
-	if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE))
+	if ((r = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE)) != 0)
 	{
+		errno = r;
 		log_sys_error("util_thread_create: pthread_attr_setdetachstate");
+		pthread_attr_destroy(&attr);
+		free(ut);
 		return -1;
 	}
 
-	if (pthread_create(thread, NULL, util_thread_init, ut))
+	if ((r = pthread_create(thread, &attr, util_thread_init, ut)) != 0)
 	{
+		errno = r;
 		log_sys_error("util_thread_create: pthread_create");
+		pthread_attr_destroy(&attr);
+		free(ut);
 		return -1;
 	}
 
-	if (pthread_attr_destroy(&attr))
+	if ((r = pthread_attr_destroy(&attr)) != 0)
 	{
+		errno = r;
 		log_sys_error("util_thread_create: pthread_attr_destroy");
 		return -1;
 	}
@@ -707,12 +800,12 @@ util_thread_create(pthread_t *thread, void *callback, void *arg)
 void
 util_thread_join(pthread_t thread)
 {
-	static char *edeadlk = "Deadlock";
-	static char *einval  = "Thread not joinable";
-	static char *esrch   = "No such thread";
-	static char *enknwn  = "Unknown error";
+	static const char *edeadlk = "Deadlock";
+	static const char *einval  = "Thread not joinable";
+	static const char *esrch   = "No such thread";
+	static const char *enknwn  = "Unknown error";
 
-	char *e = NULL;
+	const char *e = NULL;
 	int r;
 
 	r = pthread_join(thread, NULL);
@@ -727,7 +820,7 @@ util_thread_join(pthread_t thread)
 
 	if (e)
 	{
-		log_sys_error("dbt_clear: pthread_mutex_join: %s", e);
+		log_error("util_thread_join: pthread_join: %s", e);
 	}
 
 	return;
@@ -737,22 +830,11 @@ util_thread_join(pthread_t thread)
 int
 util_now(struct timespec *ts)
 {
-	struct timeval	tv;
-
-	/*
-	 * Get current time
-	 */
-	if (gettimeofday(&tv, NULL))
+	if (clock_gettime(CLOCK_REALTIME, ts) == -1)
 	{
-		log_sys_error("util_now: gettimeofday");
+		log_sys_error("util_now: clock_gettime");
 		return -1;
 	}
-
-	/*
-	 * Convert into timespec
-	 */
-	ts->tv_sec = tv.tv_sec;
-	ts->tv_nsec = tv.tv_usec * 1000;
 
 	return 0;
 }
@@ -763,7 +845,14 @@ util_concat(char *buffer, int size, ...)
 {
 	va_list ap;
 	char *part;
-	int len, n;
+	size_t len, n;
+
+	if (buffer == NULL || size <= 0)
+	{
+		return -1;
+	}
+
+	buffer[0] = 0;
 
 	va_start(ap, size);
 
@@ -777,17 +866,18 @@ util_concat(char *buffer, int size, ...)
 
 		n = strlen(part);
 
-		if (len + n > size - 1)
+		if (n > (size_t) size - 1 - len)
 		{
+			va_end(ap);
 			return -1;
 		}
 
-		strcpy(buffer + len, part);
+		memcpy(buffer + len, part, n + 1);
 	}
 
 	va_end(ap);
 
-	return len;
+	return (int) len;
 }
 
 
@@ -804,6 +894,11 @@ util_setgid(char *name)
 	if (gr == NULL)
 	{
 		log_die(EX_SOFTWARE, "unknown group: %s", name);
+	}
+
+	if (geteuid() == 0 && setgroups(0, NULL) == -1)
+	{
+		log_sys_die(EX_OSERR, "util_setgid: setgroups");
 	}
 
 	if (setgid(gr->gr_gid))
@@ -843,7 +938,7 @@ void
 util_daemonize(void)
 {
 	pid_t pid;
-	int r;
+	int fd;
 
 	/*
 	 * Fork into background.
@@ -869,21 +964,36 @@ util_daemonize(void)
 		exit(EX_OSERR);
 	}
 
+	if (chdir("/") == -1)
+	{
+		perror("util_daemonize: chdir");
+		exit(EX_OSERR);
+	}
+
 	/*
 	 * Redirect stdin, stdout, stderr to /dev/null
 	 */
-	close(STDIN_FILENO);
-	close(STDOUT_FILENO);
-	close(STDERR_FILENO);
-
-	r  = (open("/dev/null", O_RDONLY) == -1);
-	r |= (open("/dev/null", O_WRONLY) == -1);
-	r |= (open("/dev/null", O_WRONLY) == -1);
-
-	if (r)
+	fd = open("/dev/null", O_RDWR);
+	if (fd == -1)
 	{
 		perror("util_daemonize: open");
 		exit(EX_OSERR);
+	}
+
+	if (dup2(fd, STDIN_FILENO) == -1 ||
+	    dup2(fd, STDOUT_FILENO) == -1 ||
+	    dup2(fd, STDERR_FILENO) == -1)
+	{
+		if (fd > STDERR_FILENO)
+		{
+			close(fd);
+		}
+		exit(EX_OSERR);
+	}
+
+	if (fd > STDERR_FILENO)
+	{
+		close(fd);
 	}
 
 	return;
@@ -894,28 +1004,36 @@ void
 util_pidfile(char *path)
 {
 	pid_t pid;
-	char string[6];
+	char string[32];
 	int fd, len;
+	int flags = O_WRONLY | O_CREAT | O_EXCL;
 
-	if (util_file_exists(path))
-	{
-		log_die(EX_SOFTWARE, "util_pidfile: %s exists", path);
-	}
+#ifdef O_NOFOLLOW
+	flags |= O_NOFOLLOW;
+#endif
 
 	pid = getpid();
 
-	len = snprintf(string, sizeof string, "%hu", pid);
-
-	fd = open(path, O_WRONLY | O_CREAT | O_EXCL,
-	    S_IRUSR | S_IRGRP | S_IROTH);
-	if (fd == -1)
+	len = snprintf(string, sizeof string, "%ld\n", (long) pid);
+	if (len < 0 || (size_t) len >= sizeof string)
 	{
-		log_sys_die(EX_SOFTWARE, "util_pidfile: open");
-		return;
+		log_die(EX_SOFTWARE, "util_pidfile: snprintf failed");
 	}
 
-	if (write(fd, string, len) == -1)
+	fd = open(path, flags, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+	if (fd == -1)
 	{
+		if (errno == EEXIST)
+		{
+			log_die(EX_SOFTWARE, "util_pidfile: %s exists", path);
+		}
+		log_sys_die(EX_SOFTWARE, "util_pidfile: open");
+	}
+
+	if (write(fd, string, (size_t) len) != len)
+	{
+		close(fd);
+		unlink(path);
 		log_sys_die(EX_SOFTWARE, "util_pidfile: write");
 	}
 
@@ -964,21 +1082,21 @@ util_dirname(char *buffer, int size, char *path)
 {
 	struct stat s;
 	char *p;
-	int len;
+	size_t len;
 
-	if (path == NULL)
+	if (buffer == NULL || path == NULL || size <= 0)
 	{
 		return -1;
 	}
 
 	len = strlen(path);
-	if (size < len + 1)
+	if ((size_t) size < len + 1)
 	{
 		log_error("util_dirname: buffer exhausted");
 		return -1;
 	}
 
-	strcpy(buffer, path);
+	memcpy(buffer, path, len + 1);
 
 	if (stat(path, &s))
 	{
@@ -989,11 +1107,11 @@ util_dirname(char *buffer, int size, char *path)
 	/*
 	 * Path already is a directory
 	 */
-	if (s.st_mode & S_IFDIR)
+	if (S_ISDIR(s.st_mode))
 	{
-		while(buffer[--len] == '/' && len > 1)
+		while (len > 1 && buffer[len - 1] == '/')
 		{
-			buffer[len] = 0;
+			buffer[--len] = 0;
 		}
 
 		return 0;
@@ -1008,7 +1126,14 @@ util_dirname(char *buffer, int size, char *path)
 		return -1;
 	}
 
-	*p = 0;
+	if (p == buffer)
+	{
+		buffer[1] = 0;
+	}
+	else
+	{
+		*p = 0;
+	}
 
 	return 0;
 }
@@ -1016,8 +1141,14 @@ util_dirname(char *buffer, int size, char *path)
 int
 util_stripped_filename(char *buffer, int size, char *path)
 {
-	char *filename;
+	const char *filename;
 	char *ending;
+	size_t flen;
+
+	if (buffer == NULL || path == NULL || size <= 0)
+	{
+		return -1;
+	}
 
 	filename = strrchr(path, '/');
 	if (filename == NULL)
@@ -1030,21 +1161,21 @@ util_stripped_filename(char *buffer, int size, char *path)
 		filename++;
 
 		// Trailing slash
-		if (strlen(filename) == 0)
+		if (filename[0] == '\0')
 		{
 			buffer[0] = 0;
 			return 0;
 		}
 	}
-	
 
-	if (size <= strlen(filename))
+	flen = strlen(filename);
+	if ((size_t) size <= flen)
 	{
 		log_error("util_stripped_filename: buffer exhausted");
 		return -1;
 	}
 
-	strcpy(buffer, filename);
+	memcpy(buffer, filename, flen + 1);
 
 	ending = strchr(buffer, '.');
 	if (ending != NULL)
@@ -1065,10 +1196,10 @@ util_tolower(char *p)
 
 	for (; *p; ++p)
 	{
-		// Convert to lowercase
-		if (isupper((int) *p))
+		unsigned char c = (unsigned char) *p;
+		if (isupper(c))
 		{
-			*p = (char) tolower((int) *p);
+			*p = (char) tolower(c);
 		}
 	}
 
@@ -1103,8 +1234,32 @@ util_test(int n)
 	TEST_ASSERT(strcmp(p, "test") == 0);
 	free(p);
 
+	TEST_ASSERT((p = util_strdupenc("", "\"\"")) != NULL);
+	TEST_ASSERT(strcmp(p, "") == 0);
+	free(p);
+
+	TEST_ASSERT((p = util_strdupenc("\"\"", "\"\"")) != NULL);
+	TEST_ASSERT(strcmp(p, "") == 0);
+	free(p);
+
+	TEST_ASSERT((p = util_strdupenc("\"", "\"\"")) != NULL);
+	TEST_ASSERT(strcmp(p, "\"") == 0);
+	free(p);
+
 	/*
-	 * util_strmail
+	 * util_quote
+	 */
+	TEST_ASSERT(util_quote(buffer, sizeof buffer, "hello", "\"") == 0);
+	TEST_ASSERT(strcmp(buffer, "\"hello\"") == 0);
+	TEST_ASSERT(util_quote(buffer, sizeof buffer, "hello", "<>") == 0);
+	TEST_ASSERT(strcmp(buffer, "<hello>") == 0);
+	TEST_ASSERT(util_quote(buffer, sizeof buffer, "a\"b", "\"") == -1);
+	TEST_ASSERT(util_quote(buffer, sizeof buffer, "hello", "") == -1);
+	TEST_ASSERT(util_quote(buffer, 3, "hello", "\"") == -1);
+	TEST_ASSERT(util_quote(NULL, sizeof buffer, "hello", "\"") == -1);
+
+	/*
+	 * util_strmail & util_strdomain
 	 */
 	TEST_ASSERT(util_strmail(buffer, sizeof buffer, "Test <test@test.com>") > 0);
 	TEST_ASSERT(strcmp(buffer, "test@test.com") == 0);
@@ -1113,20 +1268,74 @@ util_test(int n)
 	TEST_ASSERT(util_strmail(buffer, sizeof buffer, "Test >test@test.com<") == -1);
 	TEST_ASSERT(util_strmail(buffer, sizeof buffer, NULL) == -1);
 
+	TEST_ASSERT(util_strdomain(buffer, sizeof buffer, "user@example.com") == 11);
+	TEST_ASSERT(strcmp(buffer, "example.com") == 0);
+	// Exact buffer size fit (11 + 1 = 12) and off-by-one overflow (11)
+	TEST_ASSERT(util_strdomain(buffer, 12, "user@example.com") == 11);
+	TEST_ASSERT(strcmp(buffer, "example.com") == 0);
+	TEST_ASSERT(util_strdomain(buffer, 11, "user@example.com") == -1);
+	TEST_ASSERT(util_strdomain(buffer, sizeof buffer, "no-at-sign") == 0);
+	TEST_ASSERT(buffer[0] == '\0');
+	TEST_ASSERT(util_strdomain(buffer, sizeof buffer, NULL) == -1);
+
 	/*
-         * util_strtoaddr, util_addrtostr
+         * util_strtoaddr, util_addrtostr, util_addr_prefix, util_hostaddr
 	 */
 	TEST_ASSERT((ss = util_strtoaddr("127.0.0.1")) != NULL);
 	TEST_ASSERT((p = util_addrtostr(ss)) != NULL);
 	TEST_ASSERT(strcmp(p, "127.0.0.1") == 0);
 	free(p);
+	{
+		struct sockaddr_storage *ha = util_hostaddr(ss);
+		TEST_ASSERT(ha != NULL);
+		TEST_ASSERT(util_addrcmp(ha, ss) == 0);
+		free(ha);
+	}
 	free(ss);
 
 	TEST_ASSERT((ss = util_strtoaddr("1234::5678")) != NULL);
 	TEST_ASSERT((p = util_addrtostr(ss)) != NULL);
 	TEST_ASSERT(strcmp(p, "1234::5678") == 0);
 	free(p);
+	{
+		struct sockaddr_storage *ha = util_hostaddr(ss);
+		TEST_ASSERT(ha != NULL);
+		TEST_ASSERT(util_addrcmp(ha, ss) == 0);
+		free(ha);
+	}
 	free(ss);
+
+	// Non-IP address family must fail cleanly
+	{
+		struct sockaddr_storage nonip;
+		memset(&nonip, 0, sizeof nonip);
+		nonip.ss_family = AF_UNIX;
+		TEST_ASSERT(util_hostaddr(&nonip) == NULL);
+	}
+
+	// util_addr_prefix IPv4 (/24, /0, /32) and IPv6 (/56, /64, /0, /128)
+	TEST_ASSERT((ss = util_strtoaddr("192.168.12.34")) != NULL);
+	util_addr_prefix(ss, 24);
+	TEST_ASSERT((p = util_addrtostr(ss)) != NULL);
+	TEST_ASSERT(strcmp(p, "192.168.12.0") == 0);
+	free(p);
+	util_addr_prefix(ss, 0);
+	TEST_ASSERT((p = util_addrtostr(ss)) != NULL);
+	TEST_ASSERT(strcmp(p, "0.0.0.0") == 0);
+	free(p);
+	free(ss);
+
+	TEST_ASSERT((ss = util_strtoaddr("2001:db8:abcd:ef12::1234")) != NULL);
+	util_addr_prefix(ss, 56);
+	TEST_ASSERT((p = util_addrtostr(ss)) != NULL);
+	TEST_ASSERT(strcmp(p, "2001:db8:abcd:ef00::") == 0);
+	free(p);
+	util_addr_prefix(ss, 0);
+	TEST_ASSERT((p = util_addrtostr(ss)) != NULL);
+	TEST_ASSERT(strcmp(p, "::") == 0);
+	free(p);
+	free(ss);
+	util_addr_prefix(NULL, 24);
 
 	TEST_ASSERT(util_strtoaddr(NULL) == NULL);
 
@@ -1152,18 +1361,64 @@ util_test(int n)
 	/*
  	 * util_file
  	 */
-	TEST_ASSERT((i = util_file("/etc/fstab", &p)) > 0);
-	// Strlen should match file size
-	TEST_ASSERT(strlen(p) == i);
-	free(p);
+	{
+		char tmpfile[128];
+		FILE *fp;
+		const char *payload = "mopher util_file test payload\nline2\n";
+
+		snprintf(tmpfile, sizeof tmpfile, "/tmp/mopher_util_test_%ld_%d.tmp",
+		    (long) getpid(), n);
+		fp = fopen(tmpfile, "wb");
+		TEST_ASSERT(fp != NULL);
+		TEST_ASSERT(fwrite(payload, 1, strlen(payload), fp) == strlen(payload));
+		fclose(fp);
+
+		TEST_ASSERT((i = util_file(tmpfile, &p)) == (int) strlen(payload));
+		TEST_ASSERT(strlen(p) == (size_t) i);
+		TEST_ASSERT(strcmp(p, payload) == 0);
+		free(p);
+		unlink(tmpfile);
+	}
 
 	TEST_ASSERT((i = util_file("/etc/hosts", &p)) > 0);
 	// Strlen should match file size
-	TEST_ASSERT(strlen(p) == i);
+	TEST_ASSERT(strlen(p) == (size_t) i);
 	free(p);
 
-	// MUst fail
-	TEST_ASSERT(util_file("/nonexisten", &p) == -1);
+	// Must fail
+	TEST_ASSERT(util_file("/nonexistent", &p) == -1);
+
+	/*
+	 * util_pidfile
+	 */
+	{
+		char pidpath[128];
+		char *pidbuf = NULL;
+		int pidlen;
+
+		snprintf(pidpath, sizeof pidpath, "/tmp/mopher_pid_test_%ld_%d.pid",
+		    (long) getpid(), n);
+		unlink(pidpath);
+		util_pidfile(pidpath);
+		pidlen = util_file(pidpath, &pidbuf);
+		TEST_ASSERT(pidlen > 0 && pidbuf != NULL);
+		TEST_ASSERT(atol(pidbuf) == (long) getpid());
+		free(pidbuf);
+		unlink(pidpath);
+	}
+
+	/*
+	 * util_block_signals / util_unblock_signals (first signal must be blocked!)
+	 */
+	{
+		sigset_t cur;
+		TEST_ASSERT(util_block_signals(SIGUSR2, 0) == 0);
+		TEST_ASSERT(sigprocmask(SIG_SETMASK, NULL, &cur) == 0);
+		TEST_ASSERT(sigismember(&cur, SIGUSR2) == 1);
+		TEST_ASSERT(util_unblock_signals(SIGUSR2, 0) == 0);
+		TEST_ASSERT(sigprocmask(SIG_SETMASK, NULL, &cur) == 0);
+		TEST_ASSERT(sigismember(&cur, SIGUSR2) == 0);
+	}
 
 	/*
 	 * util_addrcmp
@@ -1213,12 +1468,17 @@ util_test(int n)
 	 */
 	TEST_ASSERT(util_concat(buffer, sizeof buffer, "foo", "bar", "99", NULL) == 8);
 	TEST_ASSERT(strcmp(buffer, "foobar99") == 0);
+	TEST_ASSERT(util_concat(buffer, sizeof buffer, NULL) == 0);
+	TEST_ASSERT(buffer[0] == '\0');
+	TEST_ASSERT(util_concat(buffer, 5, "foo", "bar", NULL) == -1);
 
 	/*
 	 * util_dirname
 	 */
-	TEST_ASSERT(util_dirname(buffer, sizeof buffer, "/etc/fstab") == 0);
+	TEST_ASSERT(util_dirname(buffer, sizeof buffer, "/etc/hosts") == 0);
 	TEST_ASSERT(strcmp(buffer, "/etc") == 0);
+
+	TEST_ASSERT(util_dirname(buffer, sizeof buffer, "/nonexistent_file") == -1);
 
 	TEST_ASSERT(util_dirname(buffer, sizeof buffer, "/tmp") == 0);
 	TEST_ASSERT(strcmp(buffer, "/tmp") == 0);
@@ -1248,11 +1508,11 @@ util_test(int n)
 	TEST_ASSERT(strlen(buffer) == 0);
 
 	/*
-         * util_tolower
+         * util_tolower (including non-ASCII high-bit bytes)
          */
-	strncpy(buffer, "FOOBAR", sizeof buffer);
+	snprintf(buffer, sizeof buffer, "FOOBAR\xc3\x80");
 	util_tolower(buffer);
-	TEST_ASSERT(strcmp(buffer, "foobar") == 0);
+	TEST_ASSERT(strcmp(buffer, "foobar\xc3\x80") == 0);
 	
 	return;
 }

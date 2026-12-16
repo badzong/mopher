@@ -1,7 +1,8 @@
-#ifndef _VAR_H_
-#define _VAR_H_
+#ifndef MOPHER_VAR_H
+#define MOPHER_VAR_H
 
 #include <stdarg.h>
+#include <sys/socket.h>
 
 #include <hash.h>
 #include <ht.h>
@@ -11,31 +12,31 @@
 #define VAR_STRING_BUFFER_LEN 1024
 
 #define VF_REF		0
-#define VF_COPYNAME	1<<0
-#define VF_COPYDATA	1<<1
-#define VF_KEEPNAME	1<<2
-#define VF_KEEPDATA	1<<3
-#define VF_CREATE	1<<4
+#define VF_COPYNAME	(1<<0)
+#define VF_COPYDATA	(1<<1)
+#define VF_KEEPNAME	(1<<2)
+#define VF_KEEPDATA	(1<<3)
+#define VF_CREATE	(1<<4)
 
 /*
  * VF_KEY is used in dbt.c to distinct between key and non-key values
  */
-#define VF_KEY		1<<5
+#define VF_KEY		(1<<5)
 
 /*
  * VF_EXP_FREE is used in exp.c to mark resources that have to be freed after
  * evaluation.
  */
-#define VF_EXP_FREE	1<<6
+#define VF_EXP_FREE	(1<<6)
 
 /*
  * VF_SQL_UPDATE is used in SQL databases to avoid race conditions
  */
-#define VF_SQL_SAFE_UPDATE	1<<7
+#define VF_SQL_SAFE_UPDATE	(1<<7)
 
 
-#define VF_KEEP		VF_KEEPNAME | VF_KEEPDATA
-#define VF_COPY		VF_COPYNAME | VF_COPYDATA
+#define VF_KEEP		(VF_KEEPNAME | VF_KEEPDATA)
+#define VF_COPY		(VF_COPYNAME | VF_COPYDATA)
 
 typedef struct sockaddr_storage var_sockaddr_t;
 
@@ -54,7 +55,7 @@ typedef struct var {
     int		 v_flags;
 } var_t;
 
-#define VAR_COPY(v) var_create(v->v_type, v->v_name, v->v_data, VF_COPY)
+#define VAR_COPY(v) var_create((v)->v_type, (v)->v_name, (v)->v_data, VF_COPY)
 #define VAR_MAX_TYPE(v1, v2) ((v1)->v_type > (v2)->v_type ? (v1)->v_type : (v2)->v_type)
 
 /*
@@ -80,4 +81,8 @@ int var_dump_stdout(var_t * v);
 var_t * var_cast_copy(var_type_t type, var_t *v);
 VAR_INT_T var_intval(var_t *v);
 
-#endif /* _VAR_H_ */
+#ifdef DEBUG
+void var_test(int n);
+#endif
+
+#endif /* MOPHER_VAR_H */

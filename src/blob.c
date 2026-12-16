@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <mopher.h>
@@ -5,18 +6,38 @@
 blob_t
 blob_size(blob_t datlen)
 {
-	return datlen + sizeof (blob_t);
+	if (datlen < 0 || datlen > LONG_MAX - (blob_t) sizeof (blob_t))
+	{
+		return -1;
+	}
+	return datlen + (blob_t) sizeof (blob_t);
+}
+
+static blob_t
+blob_read_size(const void *b)
+{
+	blob_t sz;
+	memcpy(&sz, b, sizeof sz);
+	return sz;
 }
 
 blob_t
 blob_data_size(blob_t *b)
 {
+	blob_t sz;
+
 	if (b == NULL)
 	{
 		return 0;
 	}
 
-	return *b - sizeof (blob_t);
+	sz = blob_read_size(b);
+	if (sz < (blob_t) sizeof (blob_t))
+	{
+		return 0;
+	}
+
+	return sz - (blob_t) sizeof (blob_t);
 }
 
 void *
@@ -35,18 +56,25 @@ blob_data(blob_t *b)
 int
 blob_init(void *buffer, blob_t buflen, void *data, blob_t datlen)
 {
-	blob_t *b = buffer;
 	blob_t size;
-	
+
+	if (buffer == NULL || datlen < 0 || (datlen > 0 && data == NULL))
+	{
+		return -1;
+	}
+
 	size = blob_size(datlen);
-	if (size > buflen)
+	if (size < 0 || size > buflen)
 	{
 		log_error("blob_init: buffer exhausted");
 		return -1;
 	}
 
-	*b = size;
-	memcpy(blob_data(b), data, datlen);
+	memcpy(buffer, &size, sizeof size);
+	if (datlen > 0)
+	{
+		memcpy((char *) buffer + sizeof (blob_t), data, (size_t) datlen);
+	}
 
 	return 0;
 }
@@ -57,9 +85,18 @@ blob_create(void *data, blob_t datlen)
 	blob_t *b;
 	blob_t size;
 
-	size = blob_size(datlen);
+	if (datlen < 0 || (datlen > 0 && data == NULL))
+	{
+		return NULL;
+	}
 
-	b = malloc(size);
+	size = blob_size(datlen);
+	if (size < 0)
+	{
+		return NULL;
+	}
+
+	b = malloc((size_t) size);
 	if (b == NULL)
 	{
 		log_sys_error("blob_create: malloc");
@@ -79,13 +116,22 @@ blob_create(void *data, blob_t datlen)
 int
 blob_copy(void *buffer, blob_t size, blob_t *b)
 {
-	if (*b > size)
+	blob_t bsz;
+
+	if (buffer == NULL || b == NULL)
 	{
 		log_error("blob_copy: buffer exhausted");
 		return -1;
 	}
 
-	memcpy(buffer, b, *b);
+	bsz = blob_read_size(b);
+	if (bsz < (blob_t) sizeof (blob_t) || bsz > size)
+	{
+		log_error("blob_copy: buffer exhausted");
+		return -1;
+	}
+
+	memcpy(buffer, b, (size_t) bsz);
 
 	return 0;
 }
@@ -94,6 +140,11 @@ blob_t *
 blob_get_copy(blob_t *b)
 {
         blob_t *copy;
+
+        if (b == NULL || blob_read_size(b) < (blob_t) sizeof (blob_t))
+        {
+                return NULL;
+        }
 
         copy = blob_create(blob_data(b), blob_data_size(b));
         if (copy == NULL)
@@ -143,12 +194,38 @@ error:
 int
 blob_dump(char *buffer, int size, blob_t *b)
 {
-	return base64_encode(buffer, size, blob_data(b), blob_data_size(b));
+	blob_t dsize;
+
+	if (buffer == NULL || b == NULL || *b < (blob_t) sizeof (blob_t))
+	{
+		return -1;
+	}
+
+	dsize = blob_data_size(b);
+	if (dsize > INT_MAX)
+	{
+		return -1;
+	}
+
+	return base64_encode(buffer, size, blob_data(b), (int) dsize);
 }
 
 int
 blob_compare(blob_t *left, blob_t *right)
 {
+	if (left == NULL && right == NULL)
+	{
+		return 0;
+	}
+	if (left == NULL)
+	{
+		return -1;
+	}
+	if (right == NULL)
+	{
+		return 1;
+	}
+
 	if (*left < *right)
 	{
 		return -1;
@@ -159,7 +236,12 @@ blob_compare(blob_t *left, blob_t *right)
 		return 1;
 	}
 
-	return memcmp(left, right, *left);
+	if (*left < (blob_t) sizeof (blob_t))
+	{
+		return 0;
+	}
+
+	return memcmp(left, right, (size_t) *left);
 }
 
 #ifdef DEBUG
@@ -212,6 +294,37 @@ blob_test(int n)
 	TEST_ASSERT(*b == strlen(str) + 1 + sizeof (blob_t));
 	TEST_ASSERT(strcmp(blob_data(b), str) == 0);
 	free(b);
+
+	// Empty 0-byte blob round-trip
+	b = blob_create("", 0);
+	TEST_ASSERT(b != NULL);
+	TEST_ASSERT(*b == (blob_t) sizeof (blob_t));
+	TEST_ASSERT(blob_data_size(b) == 0);
+	TEST_ASSERT(blob_dump(buffer, sizeof buffer, b) == 0);
+	TEST_ASSERT(buffer[0] == '\0');
+	free(b);
+
+	// Unequal comparisons & error bounds
+	{
+		blob_t *b1 = blob_create("aaa", 3);
+		blob_t *b2 = blob_create("aab", 3);
+		blob_t *b3 = blob_create("aaaa", 4);
+		TEST_ASSERT(b1 != NULL && b2 != NULL && b3 != NULL);
+		TEST_ASSERT(blob_compare(b1, b2) < 0);
+		TEST_ASSERT(blob_compare(b2, b1) > 0);
+		TEST_ASSERT(blob_compare(b1, b3) < 0);
+		TEST_ASSERT(blob_compare(b3, b1) > 0);
+		TEST_ASSERT(blob_copy(buffer, 2, b1) == -1);
+		TEST_ASSERT(blob_dump(buffer, 2, b1) == -1);
+		free(b1);
+		free(b2);
+		free(b3);
+	}
+
+	TEST_ASSERT(blob_init(buffer, sizeof buffer, str, -1) == -1);
+	TEST_ASSERT(blob_init(buffer, 4, str, 10) == -1);
+	TEST_ASSERT(blob_create(NULL, 10) == NULL);
+	TEST_ASSERT(blob_create(str, -1) == NULL);
 
 	return;
 }

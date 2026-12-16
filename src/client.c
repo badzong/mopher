@@ -215,7 +215,7 @@ client_send(client_t *c, var_t *record)
 		return -1;
 	}
 
-	len = var_dump(record, buffer, sizeof buffer - 1);
+	len = var_dump(record, buffer, sizeof buffer - 2);
 	if (len == -1)
 	{
 		log_error("client_send: var_dump failed");
@@ -297,12 +297,8 @@ static void *
 client_main(void *arg)
 {
 	int		r, incomplete = 0;
+	int		locked = 0;
 	struct timespec	ts;
-
-	/*
-	 * Client thread is running
-	 */
-	client_running = 1;
 
 	/*
 	 * Get current time
@@ -312,6 +308,7 @@ client_main(void *arg)
 		log_error("client_main: util_now failed");
 		goto error;
 	}
+	ts.tv_sec += cf_client_retry_interval;
 
 	log_debug("client_main: client thread running");
 
@@ -320,6 +317,8 @@ client_main(void *arg)
 		log_sys_error("client_main: pthread_mutex_lock");
 		goto error;
 	}
+	locked = 1;
+	client_running = 1;
 
 	while (client_running)
 	{
@@ -341,7 +340,8 @@ client_main(void *arg)
 		 */
 		else if (r != ETIMEDOUT)
 		{
-			log_sys_error("client_main: pthread_cond_wait");
+			errno = r;
+			log_sys_error("client_main: pthread_cond_timedwait");
 			break;
 		}
 
@@ -353,7 +353,14 @@ client_main(void *arg)
 			incomplete = client_reconnect();
 		}
 
-		ts.tv_sec += cf_client_retry_interval;
+		if (util_now(&ts) == 0)
+		{
+			ts.tv_sec += cf_client_retry_interval;
+		}
+		else
+		{
+			ts.tv_sec += cf_client_retry_interval;
+		}
 	}
 
 	log_debug("client_main: shutdown");
@@ -361,7 +368,7 @@ client_main(void *arg)
 error:
 	client_running = 0;
 
-	if (pthread_mutex_unlock(&client_mutex))
+	if (locked && pthread_mutex_unlock(&client_mutex))
 	{
 		log_sys_error("client_main: pthread_mutex_unlock");
 	}
@@ -376,18 +383,14 @@ client_sync(dbt_t *dbt, var_t *record)
 {
 	var_t	*copy;
 
+	(void) dbt;
+
 	/*
 	 * No one to sync with
 	 */
-	if (client_servers->ll_size == 0) 
+	if (client_servers == NULL || client_servers->ll_size == 0)
 	{
 		return 0;
-	}
-
-	if (client_running == 0)
-	{
-		log_error("client_sync: client thread has terminated");
-		return -1;
 	}
 
 	copy = VAR_COPY(record);
@@ -399,17 +402,33 @@ client_sync(dbt_t *dbt, var_t *record)
 
 	if (pthread_mutex_lock(&client_mutex))
 	{
+		var_delete(copy);
 		log_sys_error("client_sync: pthread_mutex_lock");
+		return -1;
+	}
+
+	if (client_running == 0)
+	{
+		pthread_mutex_unlock(&client_mutex);
+		var_delete(copy);
+		log_error("client_sync: client thread has terminated");
+		return -1;
+	}
+
+	if (LL_ENQUEUE(client_queue, copy) == -1)
+	{
+		pthread_mutex_unlock(&client_mutex);
+		var_delete(copy);
+		log_error("client_sync: LL_ENQUEUE failed");
 		return -1;
 	}
 
 	if (pthread_cond_signal(&client_cond))
 	{
 		log_sys_error("client_sync: pthread_cond_signal");
+		pthread_mutex_unlock(&client_mutex);
 		return -1;
 	}
-
-	LL_ENQUEUE(client_queue, copy);
 
 	if (pthread_mutex_unlock(&client_mutex))
 	{
@@ -421,7 +440,7 @@ client_sync(dbt_t *dbt, var_t *record)
 
 
 int
-client_init()
+client_init(void)
 {
 	var_t *servers;
 	ht_t *server_table;
@@ -460,6 +479,12 @@ client_init()
 		secret = vtable_get(server, "secret");
 		myname = vtable_get(server, "myname");
 
+		if (path == NULL)
+		{
+			log_error("client_init: server \"%s\" missing socket", name);
+			return -1;
+		}
+
 		if (myname == NULL)
 		{
 			myname = cf_hostname;
@@ -475,10 +500,10 @@ client_init()
 	/*
 	 * Set client id
 	 */
-	len = snprintf(client_id, sizeof client_id, "%s:%d", cf_hostname,
-	    getpid());
+	len = snprintf(client_id, sizeof client_id, "%s:%ld", cf_hostname,
+	    (long) getpid());
 
-	if (len >= sizeof client_id)
+	if (len < 0 || (size_t) len >= sizeof client_id)
 	{
 		log_error("client_init: buffer exhausted");
 		return -1;
@@ -512,9 +537,15 @@ client_init()
 void
 client_clear(void)
 {
-	if (client_servers->ll_size == 0) 
+	if (client_servers == NULL)
+	{
+		return;
+	}
+
+	if (client_servers->ll_size == 0)
 	{
 		ll_delete(client_servers, (ll_delete_t) client_delete);
+		client_servers = NULL;
 		return;
 	}
 
@@ -537,11 +568,16 @@ client_clear(void)
 
 	if (pthread_join(client_thread, NULL))
 	{
-		log_sys_error("client_clear: pthread_mutex_join");
+		log_sys_error("client_clear: pthread_join");
 	}
 
-	ll_delete(client_queue, (ll_delete_t) var_delete);
+	if (client_queue)
+	{
+		ll_delete(client_queue, (ll_delete_t) var_delete);
+		client_queue = NULL;
+	}
 	ll_delete(client_servers, (ll_delete_t) client_delete);
+	client_servers = NULL;
 
 	return;
 }

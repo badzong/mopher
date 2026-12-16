@@ -16,7 +16,8 @@
 static int   moctl_debug = LOG_ERR;
 static char *moctl_config;
 static char *moctl_server;
-static int   moctl_socket;
+static int   moctl_socket = -1;
+static int   moctl_cf_loaded;
 
 typedef struct moctl_command {
 	char	*mc_cmdline;
@@ -29,40 +30,40 @@ static moctl_command_t moctl_commands[] = {
 	{"dump", "table_dump", 2, 1},
 	{"greylist dump", "greylist_dump", 2, 1},
 	{"greylist pass", "greylist_pass", 5, 0},
-	{NULL, NULL, 0}
+	{NULL, NULL, 0, 0}
 };
 
 static void
 moctl_usage(void)
 {
 	log_error("Usage: mopherctl [-h] [-d level] [-c file] [-s host] command");
-	log_error("");
+	log_error("%s", "");
 	log_error("mopherctl controls the mopher daemon.");
-	log_error("");
+	log_error("%s", "");
 	log_error("Available options are:");
-	log_error("");
+	log_error("%s", "");
 	log_error("-h      Show usage message.");
-	log_error("");
+	log_error("%s", "");
 	log_error("-d level");
 	log_error("        Set debug severity level to level");
-	log_error("");
+	log_error("%s", "");
 	log_error("-c file");
 	log_error("        Read configuration from file.");
-	log_error("");
+	log_error("%s", "");
 	log_error("-s host");
 	log_error("        Connect to host.");
-	log_error("");
+	log_error("%s", "");
 	log_error("Available commands are:");
-	log_error("");
+	log_error("%s", "");
 	log_error("dump <table>");
 	log_error("        Print raw content of table.");
-	log_error("");
+	log_error("%s", "");
 	log_error("greylist dump");
 	log_error("        Print formatted content of the greylist-table.");
-	log_error("");
+	log_error("%s", "");
 	log_error("greylist pass <origin> <from> <rcpt>");
 	log_error("        Temporarily whitelist triplet.");
-	log_error("");
+	log_error("%s", "");
 
 	exit(EX_USAGE);
 }
@@ -85,6 +86,7 @@ moctl_init(void)
 			cf_path(moctl_config);
 		}
 		cf_init();
+		moctl_cf_loaded = 1;
 		moctl_server = cf_control_socket;
 	}
 
@@ -170,13 +172,17 @@ main(int argc, char **argv)
 		len = strlen(cmdline);
 		strncat(cmdline, argv[i], sizeof cmdline - len - 1);
 	}
-	args = i - 1;
+	args = argc - optind;
 
 	// Translate argv into server command
 	for (cmd = moctl_commands; cmd->mc_cmdline != NULL; ++cmd)
 	{
 		index = strlen(cmd->mc_cmdline);
-		if(strncmp(cmdline, cmd->mc_cmdline, index))
+		if (strncmp(cmdline, cmd->mc_cmdline, (size_t) index) != 0)
+		{
+			continue;
+		}
+		if (cmdline[index] != '\0' && cmdline[index] != ' ')
 		{
 			continue;
 		}
@@ -220,14 +226,16 @@ main(int argc, char **argv)
 
 
 	// Cleanup
-	if (moctl_socket)
+	if (moctl_socket >= 0)
 	{
 		close(moctl_socket);
+		moctl_socket = -1;
 	}
 
-	if (moctl_config)
+	if (moctl_cf_loaded)
 	{
 		cf_clear();
+		moctl_cf_loaded = 0;
 	}
 
 	return 0;

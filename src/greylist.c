@@ -1,5 +1,7 @@
 #include <config.h>
 
+#include <limits.h>
+#include <pthread.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +117,7 @@ greylist_listed(milter_stage_t stage, char *name, var_t *mailspec)
 	 * greylist_listed is amibguous for multi recipient messages in stages
 	 * other than MS_ENVRCPT.
 	 */
-	if (stage == MS_ENVFROM)
+	if (stage == MS_ENVRCPT)
 	{
 		goto load;
 	}
@@ -261,12 +263,12 @@ greylist_init(void)
 	}
 
 	/*
-	 * Register symbols. Symbols are not cached due to abiguity.
+	 * Register symbols. Symbols are not cached due to ambiguity.
 	 */
 	for (p = greylist_tuple_symbols; *p; ++p)
 	{
 		acl_symbol_register(*p, MS_OFF_ENVRCPT, greylist_tuple_symbol,
-		    AS_CACHE);
+		    AS_NOCACHE);
 	}
 
 	acl_symbol_register("greylist_listed", MS_OFF_ENVRCPT, greylist_listed,
@@ -487,7 +489,7 @@ greylist_recipient(greylist_t * gl, VAR_INT_T *delayed, var_t *mailspec,
 	VAR_INT_T *visa;
 	VAR_INT_T *passed;
 	VAR_INT_T defer = 1;
-	int passed_delay;
+	VAR_INT_T passed_delay;
 
 	*delayed = 0;
 
@@ -671,19 +673,21 @@ greylist(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	ll_entry_t *pos;
 	VAR_INT_T *received;
 	var_t *rcpt;
-	int defer;
+	int defer = 0;
 	VAR_INT_T delay = 0, max_delay = 0;
 
 
 	/*
-	 * Get origin, enfrom, envrcpt, recipients and received
+	 * Get origin, envfrom, envrcpt, recipients and received
 	 */
-	if (vtable_dereference(mailspec, "origin", &origin,
+	vtable_dereference(mailspec, "origin", &origin,
 	    "envfrom_addr", &envfrom, "envrcpt_addr", &envrcpt,
 	    "recipient_list", &recipients, "received", &received,
-	    NULL) < 4)
+	    NULL);
+
+	if (origin == NULL || envfrom == NULL || received == NULL)
 	{
-		log_error("greylist: vtable_dereference failed");
+		log_error("greylist: missing required mailspec symbols");
 		return ACL_ERROR;
 	}
 
@@ -693,12 +697,22 @@ greylist(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	 */
 	if (stage == MS_ENVRCPT)
 	{
+		if (envrcpt == NULL)
+		{
+			log_error("greylist: missing envrcpt_addr");
+			return ACL_ERROR;
+		}
 		defer = greylist_recipient(gl, &max_delay, mailspec, origin,
 		    envfrom, envrcpt, *received);
 	}
 
 	else
 	{
+		if (recipients == NULL)
+		{
+			log_error("greylist: missing recipient_list");
+			return ACL_ERROR;
+		}
 		pos = LL_START(recipients);
 		while ((rcpt = ll_next(recipients, &pos)))
 		{
@@ -766,7 +780,7 @@ greylist_pass(char *origin, char *envfrom, char *envrcpt)
 	VAR_INT_T *attempts;
 	VAR_INT_T *visa;
 	VAR_INT_T *passed;
-	int now;
+	VAR_INT_T now;
 
 	/*
 	 * Lookup greylist record
@@ -810,6 +824,7 @@ greylist_pass(char *origin, char *envfrom, char *envrcpt)
 	 */
 	if (*passed > 0)
 	{
+		var_delete(record);
 		return 0;
 	}
 
@@ -866,9 +881,12 @@ greylist_dump_record(dbt_t *dbt, var_t *record)
 	char dump[DUMP_RECORD_BUFLEN];
 	char *p;
 	int len;
-	int expire_time;
-	int delay_time;
-	int now;
+	int prev_size;
+	VAR_INT_T expire_time;
+	VAR_INT_T delay_time;
+	VAR_INT_T now;
+
+	(void) dbt;
 
 	/*
 	 * Previous error
@@ -882,58 +900,54 @@ greylist_dump_record(dbt_t *dbt, var_t *record)
             &expire, &connections, &deadline, &delay, &attempts, &visa,
             &passed))
         {
-                log_sys_error("greylist_dump_record: vlist_dereference failed");
+                log_error("greylist_dump_record: vlist_dereference failed");
 		greylist_dump_buffer_size = -1;
 		return -1;
-		
+
         }
 
-	now = time(NULL);
+	now = (VAR_INT_T) time(NULL);
 	expire_time = *expire - now;
-	
+
 	if (*passed > 0)
 	{
 		len = snprintf(dump, sizeof dump,
-		    "%s: %s > %s: status=visa, messages=%ld, expires=%d\n",
+		    "%s: %s > %s: status=visa, messages=%ld, expires=%ld\n",
 		    origin, envfrom, envrcpt, *passed, expire_time);
 	}
 	else
 	{
 		delay_time = now - *created;
 		len = snprintf(dump, sizeof dump, "%s: %s > %s: "
-		    "status=defer, delay=%d/%ld, attempts=%ld/%ld, "
-		    "expires=%d\n", origin, envfrom, envrcpt, delay_time,
+		    "status=defer, delay=%ld/%ld, attempts=%ld/%ld, "
+		    "expires=%ld\n", origin, envfrom, envrcpt, delay_time,
 		    *delay, *connections, *attempts, expire_time);
 	}
 
-	if (len >= sizeof dump)
+	if (len < 0 || (size_t) len >= sizeof dump)
 	{
 		log_error("greylist_dump_record: buffer exhausted");
 		greylist_dump_buffer_size = -1;
 		return -1;
 	}
 
-	greylist_dump_buffer_size += len;
+	prev_size = greylist_dump_buffer_size;
+	if (len > INT_MAX - 1 - prev_size)
+	{
+		log_error("greylist_dump_record: dump size overflow");
+		greylist_dump_buffer_size = -1;
+		return -1;
+	}
 
-	p = realloc(*greylist_dump_buffer, greylist_dump_buffer_size + 1);
+	p = realloc(*greylist_dump_buffer, (size_t) (prev_size + len + 1));
 	if (p == NULL)
 	{
 		greylist_dump_buffer_size = -1;
 		return -1;
 	}
 
-	/*
-         * First record
-         */
-	if (greylist_dump_buffer_size == len)
-	{
-		strcpy(p, dump);
-	}
-	else
-	{
-		strcat(p, dump);
-	}
-
+	memcpy(p + prev_size, dump, (size_t) len + 1);
+	greylist_dump_buffer_size = prev_size + len;
 	*greylist_dump_buffer = p;
 
 	return 0;
@@ -942,6 +956,8 @@ greylist_dump_record(dbt_t *dbt, var_t *record)
 int
 greylist_dump(char **dump)
 {
+	int result;
+
 	/*
 	 * arguments to greylist_dump_record are passed through static globals
 	 * hence greylist_dump is mutex.
@@ -964,7 +980,10 @@ greylist_dump(char **dump)
 	greylist_dump_buffer = dump;
 	greylist_dump_buffer_size = 0;
 
-	dbt_db_walk(&greylist_dbt, (dbt_db_callback_t) greylist_dump_record);
+	if (dbt_db_walk(&greylist_dbt, (dbt_db_callback_t) greylist_dump_record))
+	{
+		greylist_dump_buffer_size = -1;
+	}
 
 	if (greylist_dump_buffer_size == -1)
 	{
@@ -980,10 +999,12 @@ greylist_dump(char **dump)
 	}
 
 error:
+	result = greylist_dump_buffer_size;
+
 	if (pthread_mutex_unlock(&greylist_dump_mutex))
 	{
 		log_sys_error("greylist_dump: pthread_mutex_unlock");
 	}
 
-	return greylist_dump_buffer_size;
+	return result;
 }

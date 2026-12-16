@@ -11,18 +11,33 @@
 #include <netdb.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <time.h>
 
 #include <log.h>
 
 static int
 sock_unix_listen(char *path, int backlog)
 {
-	int fd = 0;
+	int fd = -1;
 	struct sockaddr_un sa;
+	size_t plen;
+
+	if (path == NULL) {
+		return -1;
+	}
+
+	plen = strlen(path);
+	if (plen == 0 || plen >= sizeof(sa.sun_path)) {
+		log_error("sock_unix_listen: invalid socket path length");
+		return -1;
+	}
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sun_family = AF_LOCAL;
-	strncpy(sa.sun_path, path, sizeof(sa.sun_path));
+	memcpy(sa.sun_path, path, plen + 1);
 
 	fd = socket(AF_LOCAL, SOCK_STREAM, 0);
 	if(fd == -1) {
@@ -50,7 +65,7 @@ sock_unix_listen(char *path, int backlog)
 
 error:
 
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
 	}
 
@@ -62,8 +77,9 @@ error:
 void
 sock_unix_unlink(char *uri)
 {
-	if(strncmp(uri, "unix:", 5)) {
-		log_error("sock_unix_unlink: bad socket name \"%s\"", uri + 5);
+	if (uri == NULL || strncmp(uri, "unix:", 5) != 0) {
+		log_error("sock_unix_unlink: bad socket name \"%s\"",
+			uri ? uri : "(null)");
 		return;
 	}
 
@@ -76,18 +92,35 @@ sock_unix_unlink(char *uri)
 	return;
 }
 
+static int64_t
+sock_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1) {
+		return (int64_t) time(NULL) * 1000;
+	}
+
+	return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 int
 sock_connect_timeout(int fd, struct sockaddr *sa, socklen_t len, int timeout)
 {
 	int arg, opt;
 	socklen_t optlen = sizeof opt;
-	fd_set fdset;
-	struct timeval tv; 
+	struct pollfd pfd;
 	int success = -1;
-	int deadline = time(NULL) + timeout;
-	
+	int64_t deadline_ms;
+
+	if (timeout < 0)
+	{
+		timeout = 0;
+	}
+	deadline_ms = sock_monotonic_ms() + (int64_t) timeout * 1000;
+
 	// Get Flags
-	arg = fcntl(fd, F_GETFL, NULL);
+	arg = fcntl(fd, F_GETFL);
 	if (arg == -1)
 	{
 		log_sys_error("sock_connect_timeout: fcntl");
@@ -96,7 +129,7 @@ sock_connect_timeout(int fd, struct sockaddr *sa, socklen_t len, int timeout)
 
 	// Add O_NONBLOCK
 	if (fcntl(fd, F_SETFL, arg | O_NONBLOCK) == -1)
-	{ 
+	{
 		log_sys_error("sock_connect_timeout: fcntl");
 		return -1;
 	}
@@ -112,15 +145,15 @@ sock_connect_timeout(int fd, struct sockaddr *sa, socklen_t len, int timeout)
 	}
 
 	while (success == -1)
-	{ 
-		// Recalculate timeout in case of EINTR
-		tv.tv_sec = deadline - time(NULL); 
-		tv.tv_usec = 0; 
+	{
+		int64_t rem_ms = deadline_ms - sock_monotonic_ms();
+		int poll_ms = (rem_ms <= 0) ? 0 : (rem_ms > INT_MAX ? INT_MAX : (int) rem_ms);
 
-		FD_ZERO(&fdset); 
-		FD_SET(fd, &fdset); 
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
 
-		switch(select(fd + 1, NULL, &fdset, NULL, &tv))
+		switch(poll(&pfd, 1, poll_ms))
 		{
 		case -1:
 			if (errno == EINTR)
@@ -128,7 +161,7 @@ sock_connect_timeout(int fd, struct sockaddr *sa, socklen_t len, int timeout)
 				continue;
 			}
 
-			log_sys_error("sock_connect_timeout: select");
+			log_sys_error("sock_connect_timeout: poll");
 			return -1;
 
 		// Time exceeded
@@ -138,23 +171,24 @@ sock_connect_timeout(int fd, struct sockaddr *sa, socklen_t len, int timeout)
 
 		default:
 			success = 0;
+			break;
 		}
 	}
 
 	// Socket connected
 	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *) &opt, &optlen) == -1)
-	{ 
-	 	log_sys_error("sock_connect_timeout: getsockopt");
+	{
+		log_sys_error("sock_connect_timeout: getsockopt");
 		return -1;
-	} 
+	}
 	if (opt)
 	{
 		log_notice("sock_connect_timeout: connection failed");
 		return -1;
 	}
 
-	// Get Flags 
-	arg = fcntl(fd, F_GETFL, NULL);
+	// Get Flags
+	arg = fcntl(fd, F_GETFL);
 	if (arg == -1)
 	{
 		log_sys_error("sock_connect_timeout: fcntl");
@@ -163,7 +197,7 @@ sock_connect_timeout(int fd, struct sockaddr *sa, socklen_t len, int timeout)
 
 	// Remove O_NONBLOCK
 	if (fcntl(fd, F_SETFL, arg & (~O_NONBLOCK)) == -1)
-	{ 
+	{
 		log_sys_error("sock_connect_timeout: fcntl");
 		return -1;
 	}
@@ -177,6 +211,17 @@ sock_unix_connect(char *path, int timeout)
 {
 	int fd;
 	struct sockaddr_un sa;
+	size_t plen;
+
+	if (path == NULL) {
+		return -1;
+	}
+
+	plen = strlen(path);
+	if (plen == 0 || plen >= sizeof(sa.sun_path)) {
+		log_error("sock_unix_connect: invalid socket path length");
+		return -1;
+	}
 
 	fd = socket(AF_LOCAL, SOCK_STREAM, 0);
 	if (fd == -1) {
@@ -187,7 +232,7 @@ sock_unix_connect(char *path, int timeout)
 	memset(&sa, 0, sizeof sa);
 
 	sa.sun_family = AF_LOCAL;
-	strcpy(sa.sun_path, path);
+	memcpy(sa.sun_path, path, plen + 1);
 
 	if(sock_connect_timeout(fd, (struct sockaddr *) &sa, sizeof sa, timeout))
 	{
@@ -218,7 +263,7 @@ sock_inet_listen(char *bindaddr, char *port, int backlog)
 
 	e = getaddrinfo(bindaddr, port, &hints, &res);
 	if (e) {
-		log_sys_error("sock_inet_listen: getaddrinfo: %s",
+		log_error("sock_inet_listen: getaddrinfo: %s",
 			gai_strerror(e));
 		return -1;
 	}
@@ -252,7 +297,8 @@ sock_inet_listen(char *bindaddr, char *port, int backlog)
 	}
 
 	if(listen(fd, backlog) == -1) {
-		log_sys_die(EX_OSERR, "sock_inet_listen: listen \"%d\"", port);
+		close(fd);
+		log_sys_die(EX_OSERR, "sock_inet_listen: listen \"%s\"", port);
 	}
 
 	return fd;
@@ -272,7 +318,7 @@ sock_inet_connect(char *host, char *port, int timeout)
 	hints.ai_socktype = SOCK_STREAM;
 
 	if((e = getaddrinfo(host, port, &hints, &ai))) {
-		log_sys_error("sock_inet_connect: getaddrinfo %s:%s: %s",
+		log_error("sock_inet_connect: getaddrinfo %s:%s: %s",
 			host, port, gai_strerror(e));
 		return -1;
 	}
@@ -309,22 +355,31 @@ sock_listen(char *uri, int backlog)
 {
 	char *bindaddr;
 	char *port;
+	int r;
+
+	if (uri == NULL) {
+		return -1;
+	}
 
 	if(strncmp(uri, "unix:", 5) == 0) {
 		return sock_unix_listen(uri + 5, backlog);
 	}
-	
+
 	if(strncmp(uri, "inet:", 5) == 0) {
-		if((bindaddr = strrchr(uri + 5, '@'))) {
-			port = uri + 5;
+		if ((port = strdup(uri + 5)) == NULL) {
+			log_sys_error("sock_listen: strdup");
+			return -1;
+		}
+		if((bindaddr = strrchr(port, '@'))) {
 			*bindaddr++ = 0;
 		}
 		else {
 			bindaddr = NULL;
-			port = uri + 5;
 		}
 
-		return sock_inet_listen(bindaddr, port, backlog);
+		r = sock_inet_listen(bindaddr, port, backlog);
+		free(port);
+		return r;
 	}
 
 	log_error("sock_listen: bad socket string \"%s\"", uri);
@@ -340,13 +395,17 @@ sock_connect(char *uri)
 	char *port;
 	int r;
 
+	if (uri == NULL) {
+		return -1;
+	}
+
 	/*
 	 * UNIX domain sockets
 	 */
 	if(strncmp(uri, "unix:", 5) == 0) {
 		return sock_unix_connect(uri + 5, cf_connect_timeout);
 	}
-	
+
 	if(strncmp(uri, "inet:", 5) != 0) {
 		log_error("sock_connect: bad socket uri '%s'", uri);
 		return -1;
@@ -359,9 +418,10 @@ sock_connect(char *uri)
 		log_sys_error("sock_connect: strdup");
 		return -1;
 	}
-	
+
 	if((host = strrchr(port, '@')) == NULL) {
 		log_error("sock_connect: bad socket string \"%s\"", port);
+		free(port);
 		return -1;
 	}
 	*host++ = 0;
@@ -381,7 +441,7 @@ sock_connect_config(char *confkey)
 	uri = cf_get_value(VT_STRING, confkey, NULL);
 	if (uri == NULL)
 	{
-		log_error("sock_connect_config: unkown config key %s", confkey);
+		log_error("sock_connect_config: unknown config key %s", confkey);
 		return -1;
 	}
 
@@ -402,6 +462,7 @@ sock_rr_init(sock_rr_t *sr, char *confkey)
 
 	if (cf_load_list(&sr->sr_list, confkey, VT_STRING))
 	{
+		pthread_mutex_destroy(&sr->sr_mutex);
 		log_error("sock_rr_init: cf_load_list for %s failed", confkey);
 		return -1;
 	}
@@ -416,7 +477,7 @@ sock_rr_clear(sock_rr_t *sr)
 {
 	if (pthread_mutex_destroy(&sr->sr_mutex))
 	{
-		log_error("sock_rr_init: pthread_mutex_destroy failed");
+		log_error("sock_rr_clear: pthread_mutex_destroy failed");
 	}
 
 	ll_clear(&sr->sr_list, NULL);
@@ -431,6 +492,11 @@ sock_connect_rr(sock_rr_t *sr)
 	int fd = -1;
 	char *uri;
 
+	if (sr == NULL || sr->sr_list.ll_size == 0)
+	{
+		return -1;
+	}
+
 	for (i = 0; i < cf_connect_retries; ++i)
 	{
 		if (pthread_mutex_lock(&sr->sr_mutex))
@@ -440,22 +506,24 @@ sock_connect_rr(sock_rr_t *sr)
 		}
 
 		uri = ll_next(&sr->sr_list, &sr->sr_pos);
+		if (uri == NULL)
+		{
+			sr->sr_pos = LL_START(&sr->sr_list);
+			uri = ll_next(&sr->sr_list, &sr->sr_pos);
+		}
 
 		if (pthread_mutex_unlock(&sr->sr_mutex))
 		{
 			log_sys_error("sock_connect_rr: pthread_mutex_unlock");
 		}
 
-		// Wrap around
 		if (uri == NULL)
 		{
-			sr->sr_pos = LL_START(&sr->sr_list);
-			--i;
-			continue;
+			break;
 		}
 
 		fd = sock_connect(uri);
-		if (fd > 0)
+		if (fd >= 0)
 		{
 			break;
 		}
@@ -465,3 +533,62 @@ sock_connect_rr(sock_rr_t *sr)
 
 	return fd;
 }
+
+#ifdef DEBUG
+
+void
+sock_test(int n)
+{
+	char uri[128];
+	char long_uri[256];
+	int srv, cli, acc;
+	char msg[16] = "ping";
+	char buf[16];
+	ssize_t r;
+
+	// Oversized unix sun_path must be rejected cleanly
+	memset(long_uri, 'a', sizeof long_uri - 1);
+	memcpy(long_uri, "unix:/tmp/", 10);
+	long_uri[sizeof long_uri - 1] = '\0';
+	TEST_ASSERT(sock_listen(long_uri, 5) == -1);
+	TEST_ASSERT(sock_connect(long_uri) == -1);
+
+	// Invalid URIs must fail cleanly
+	TEST_ASSERT(sock_listen("baduri", 5) == -1);
+	TEST_ASSERT(sock_connect("baduri") == -1);
+	sock_unix_unlink("unix:");
+	sock_unix_unlink("inet:1234@127.0.0.1");
+	sock_unix_unlink(NULL);
+
+	// Unix socket listen -> connect -> accept -> echo round-trip
+	snprintf(uri, sizeof uri, "unix:/tmp/mopher_sock_%ld_%d.sock",
+		(long) getpid(), n);
+	sock_unix_unlink(uri);
+
+	srv = sock_listen(uri, 8);
+	TEST_ASSERT(srv >= 0);
+
+	cli = sock_connect(uri);
+	TEST_ASSERT(cli >= 0);
+
+	acc = accept(srv, NULL, NULL);
+	TEST_ASSERT(acc >= 0);
+
+	r = write(cli, msg, 4);
+	TEST_ASSERT(r == 4);
+	memset(buf, 0, sizeof buf);
+	r = read(acc, buf, 4);
+	TEST_ASSERT(r == 4 && memcmp(buf, "ping", 4) == 0);
+
+	close(acc);
+	close(cli);
+	close(srv);
+	sock_unix_unlink(uri);
+
+	// IPv4 loopback ephemeral listen socket
+	srv = sock_listen("inet:0@127.0.0.1", 8);
+	TEST_ASSERT(srv >= 0);
+	close(srv);
+}
+
+#endif

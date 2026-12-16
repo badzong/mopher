@@ -11,13 +11,16 @@
 static char *mopherd_pidfile;
 
 static int
-mopherd_test(int optind, int argc, char **argv)
+mopherd_test(int arg_index, int argc, char **argv)
 {
 #ifndef DEBUG
+	(void) arg_index;
+	(void) argc;
+	(void) argv;
 	fprintf(stderr, "Test not available. Rebuild mopher with -DDEBUG.\n");
 	exit(EX_SOFTWARE);
 #else
-	test_run(optind, argc, argv);
+	test_run(arg_index, argc, argv);
 	return 0;
 #endif
 }
@@ -26,25 +29,19 @@ void
 mopherd_cleanup(void)
 {
 	milter_clear();
-	log_close();
 
 	/*
 	 * Remove PID file
 	 */
-	if (mopherd_pidfile == NULL)
+	if (mopherd_pidfile != NULL && util_file_exists(mopherd_pidfile) == 1)
 	{
-		return;
+		if (unlink(mopherd_pidfile))
+		{
+			log_sys_error("mopherd_cleanup: unlink");
+		}
 	}
 
-	if (!util_file_exists(mopherd_pidfile))
-	{
-		return;
-	}
-
-	if (unlink(mopherd_pidfile))
-	{
-	 	log_sys_error("mopherd_cleanup: unlink");
-	}
+	log_close();
 
 	return;
 }
@@ -139,9 +136,9 @@ main(int argc, char **argv)
 	log_init(BINNAME, loglevel, 1, foreground);
 
 	/*
-	 * Write PID file.
+	 * Write PID file (skip during -C config check).
 	 */
-	if (mopherd_pidfile)
+	if (mopherd_pidfile && !check_config)
 	{
 		util_pidfile(mopherd_pidfile);
 	}
@@ -152,11 +149,10 @@ main(int argc, char **argv)
 	milter_init();
 
 	/*
-	 * Check configuration and exit
+	 * Check configuration and exit (atexit handles cleanup)
 	 */
 	if (check_config)
 	{
-		milter_clear();
 		printf("%s: configuration ok.\n", BINNAME);
 
 		return 0;

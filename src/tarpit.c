@@ -13,7 +13,6 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	VAR_INT_T delay;
 	VAR_INT_T remaining;
 	VAR_INT_T *stored_delay;
-	int nap;
 	var_t *v;
 
 	SMFICTX *ctx;
@@ -27,8 +26,15 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 
 	if (v->v_type != VT_INT)
 	{
+		exp_free(v);
 		log_error("tarpit: bad delay type. Need integer.");
 		return ACL_ERROR;
+	}
+
+	if (v->v_data == NULL)
+	{
+		exp_free(v);
+		return ACL_NONE;
 	}
 
 	remaining = delay = * ((VAR_INT_T *) v->v_data);
@@ -37,7 +43,7 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 
 	if (delay <= 0)
 	{
-		log_debug("tarpit: delay=%d", delay);
+		log_debug("tarpit: delay=%ld", delay);
 		return ACL_NONE;
 	}
 
@@ -48,17 +54,21 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 		return ACL_ERROR;
 	}
 
-	log_message(LOG_ERR, mailspec, "tarpit: delay=%d", delay);
+	log_message(LOG_ERR, mailspec, "tarpit: delay=%ld", delay);
 
 	for (;;)
 	{
-		nap = UTIL_MIN(remaining, cf_tarpit_progress_interval);
-		remaining -= nap;
+		VAR_INT_T interval = cf_tarpit_progress_interval > 0 ?
+		    cf_tarpit_progress_interval : remaining;
+		VAR_INT_T step = UTIL_MIN(remaining, interval);
+		unsigned int nap_sec = (step > 3600) ? 3600U : (unsigned int) step;
+
+		remaining -= (VAR_INT_T) nap_sec;
 
 		/*
-		 * Make sure we sleep at least nap seconds
+		 * Make sure we sleep at least nap_sec seconds
 		 */
-		while ((nap = sleep(nap)) && milter_running);
+		while ((nap_sec = sleep(nap_sec)) && milter_running);
 
 		if (remaining <= 0)
 		{
@@ -74,7 +84,7 @@ tarpit(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 			return ACL_ERROR;
 		}
 
-		log_message(LOG_DEBUG, mailspec, "tarpit: remaining=%d",
+		log_message(LOG_DEBUG, mailspec, "tarpit: remaining=%ld",
 			remaining);
 
 		/*

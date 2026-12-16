@@ -1,36 +1,39 @@
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <mopher.h>
 
-static char encoder[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static char decoder[256];
-static int initialized;
+static const char encoder[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-static void
-base64_init_decoder(void)
-{
-	int i = 0;
-
-	if (initialized)
-	{
-		return;
-	}
-
-	// -1 is used for error detection
-	memset(decoder, -1, sizeof decoder);
-
-	for (; i < 64; decoder[(int) encoder[i]] = i, ++i);
-
-	initialized = 1;
-
-	return;
-}
+/* Compile-time constant decode table: thread-safe, signed int8_t (-1 = invalid) */
+static const int8_t decoder[256] = {
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+	52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+	-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+	15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+	-1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+	41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+};
 
 static int
 base64_encsize(int size)
 {
+	if (size < 0 || size > (INT_MAX / 4) * 3 - 2)
+	{
+		return -1;
+	}
 	return 4 * ((size + 2) / 3);
 }
 
@@ -40,25 +43,21 @@ base64_encode(char *dest, int size, unsigned char *src, int slen)
 	int dlen, i, j;
 	uint32_t a, b, c, triple;
 
-	dlen = base64_encsize(slen);
-
 	// Sanity checks
-	if (src == NULL || dest == NULL)
+	if (src == NULL || dest == NULL || size <= 0 || slen < 0)
 	{
 		return -1;
 	}
-	if (dlen + 1 > size)
+
+	dlen = base64_encsize(slen);
+	if (dlen < 0 || dlen + 1 > size)
 	{
 		return -1;
 	}
 	if (slen == 0)
 	{
-		if (size > 0)
-		{
-			dest[0] = 0;
-			return 0;
-		}
-		return -1;
+		dest[0] = 0;
+		return 0;
 	}
 
 	for (i = 0, j = 0; i < slen;)
@@ -82,8 +81,12 @@ base64_encode(char *dest, int size, unsigned char *src, int slen)
 	{
 	case 1:
 		dest[j - 2] = '=';
+		/* fall through */
 	case 2:
 		dest[j - 1] = '=';
+		break;
+	default:
+		break;
 	}
 
 	// Always add \0
@@ -98,16 +101,25 @@ base64_enc_malloc(unsigned char *src, int slen)
 	int size;
 	char *buffer;
 
-	size = base64_encsize(slen) + 1;
+	if (src == NULL || slen < 0)
+	{
+		return NULL;
+	}
 
-	buffer = (char *) malloc(size);
+	size = base64_encsize(slen);
+	if (size < 0 || size >= INT_MAX)
+	{
+		return NULL;
+	}
+	size += 1;
+
+	buffer = (char *) malloc((size_t) size);
 	if (buffer == NULL)
 	{
 		return NULL;
 	}
 
-	size = base64_encode(buffer, size, src, slen);
-	if (size == -1)
+	if (base64_encode(buffer, size, src, slen) == -1)
 	{
 		free(buffer);
 		return NULL;
@@ -117,37 +129,49 @@ base64_enc_malloc(unsigned char *src, int slen)
 }
 
 static int
-base64_decsize(char *src)
+base64_decsize_len(const char *src, size_t slen)
 {
-	int slen, size, i;
+	size_t pad = 0;
+	size_t size;
 
-	if (src == NULL)
+	if (src == NULL || slen == 0)
 	{
 		return 0;
 	}
 
-	slen = strlen(src);
-	size = slen / 4 * 3;
+	while (pad < slen && src[slen - pad - 1] == '=')
+	{
+		++pad;
+	}
+	if (pad > 2)
+	{
+		slen -= pad - 2;
+		pad = 2;
+	}
+	if (slen == 0 || (slen % 4) != 0)
+	{
+		return -1;
+	}
+	size = (slen / 4) * 3;
+	if (pad > size || size - pad > (size_t) INT_MAX)
+	{
+		return -1;
+	}
 
-	// Count pad chars
-	for (i = 0 ; src[slen - i - 1] == '='; ++i);
-
-	// Remove at most 2 bytes.
-	return size - (i >= 2? 2: i);
+	return (int) (size - pad);
 }
 
 
 int
 base64_decode(unsigned char *dest, int size, char *src)
 {
-	int slen, dlen, padlen, i, j;
-	uint32_t a, b, c, d, triple;
-
-	// Initialize decoder
-	base64_init_decoder();
+	size_t slen, padlen, i;
+	int dlen, j;
+	int8_t da, db, dc, dd;
+	uint32_t triple;
 
 	// Sanity checks
-	if (src == NULL || dest == NULL)
+	if (src == NULL || dest == NULL || size < 0)
 	{
 		return -1;
 	}
@@ -163,56 +187,60 @@ base64_decode(unsigned char *dest, int size, char *src)
 		return -1;
 	}
 
-	// Remove trailing pad characters.
-	for (padlen = 0; src[slen - padlen - 1] == '='; ++padlen);
+	// Count trailing pad characters safely.
+	for (padlen = 0; padlen < slen && src[slen - padlen - 1] == '='; ++padlen);
+	if (padlen == slen)
+	{
+		return -1;
+	}
 	if (padlen > 2)
 	{
 		slen -= padlen - 2;
+		padlen = 2;
 	}
-	if (slen % 4)
+	if (slen == 0 || (slen % 4) != 0)
 	{
 		return -1;
 	}
 
-	dlen = base64_decsize(src);
-
-	// Check buffer size
-	if (dlen > size)
+	dlen = (int) ((slen / 4) * 3 - padlen);
+	if (dlen < 0 || dlen > size)
 	{
 		return -1;
 	}
 
 	for (i = 0, j = 0; i < slen;)
 	{
-		a = decoder[(int) src[i++]];
-		b = decoder[(int) src[i++]];
-		c = decoder[(int) src[i++]];
-		d = decoder[(int) src[i++]];
+		da = decoder[(unsigned char) src[i++]];
+		db = decoder[(unsigned char) src[i++]];
+		dc = decoder[(unsigned char) src[i++]];
+		dd = decoder[(unsigned char) src[i++]];
 
 		// Sextet 3 and 4 may be zero at the end
 		if (i == slen)
 		{
 			if (src[slen - 1] == '=')
 			{
-				d = 0;
+				dd = 0;
 				if (src[slen - 2] == '=')
 				{
-					c = 0;
+					dc = 0;
 				}
 			}
 		}
 
 		// Non-Base64 char
-		if (a == -1 || b == -1 || c == -1 || d == -1)
+		if (da < 0 || db < 0 || dc < 0 || dd < 0)
 		{
 			return -1;
 		}
 
-		triple = (a << 18) + (b << 12) + (c << 6) + d;
+		triple = ((uint32_t) da << 18) | ((uint32_t) db << 12) |
+		         ((uint32_t) dc << 6) | (uint32_t) dd;
 
-		if (j < size) dest[j++] = (triple >> 16) & 0xFF;
-		if (j < size) dest[j++] = (triple >> 8) & 0xFF;
-		if (j < size) dest[j++] = triple & 0xFF;
+		if (j < dlen) dest[j++] = (unsigned char) ((triple >> 16) & 0xFF);
+		if (j < dlen) dest[j++] = (unsigned char) ((triple >> 8) & 0xFF);
+		if (j < dlen) dest[j++] = (unsigned char) (triple & 0xFF);
 	}
 
 	return dlen;
@@ -222,14 +250,21 @@ unsigned char *
 base64_dec_malloc(char *src, int *size)
 {
 	unsigned char *buffer;
+	int dlen;
 
-	*size = base64_decsize(src) + 1;
-	if (*size < 0)
+	if (src == NULL || size == NULL)
 	{
 		return NULL;
 	}
 
-	buffer = (unsigned char *) malloc(*size);
+	dlen = base64_decsize_len(src, strlen(src));
+	if (dlen < 0 || dlen >= INT_MAX)
+	{
+		return NULL;
+	}
+
+	*size = dlen + 1;
+	buffer = (unsigned char *) malloc((size_t) *size);
 	if (buffer == NULL)
 	{
 		return NULL;
@@ -241,6 +276,7 @@ base64_dec_malloc(char *src, int *size)
 		free(buffer);
 		return NULL;
 	}
+	buffer[*size] = 0;
 
 	return buffer;
 }
@@ -250,12 +286,17 @@ base64_enc_symbol(int argc, void **argv)
 {
 	char *buffer;
 
-	if (argv[0] == NULL)
+	if (argc < 1 || argv == NULL || argv[0] == NULL)
 	{
 		return EXP_EMPTY;
 	}
 
-	buffer = base64_enc_malloc((unsigned char *) argv[0], strlen(argv[0]));
+	buffer = base64_enc_malloc((unsigned char *) argv[0], (int) strlen(argv[0]));
+	if (buffer == NULL)
+	{
+		log_error("base64_enc_symbol: base64_enc_malloc failed");
+		return NULL;
+	}
 
 	return var_create(VT_STRING, NULL, buffer, VF_EXP_FREE);
 }
@@ -266,7 +307,7 @@ base64_dec_symbol(int argc, void **argv)
 {
 	var_t *v;
 
-	if (argv[0] == NULL)
+	if (argc < 1 || argv == NULL || argv[0] == NULL)
 	{
 		return EXP_EMPTY;
 	}
@@ -287,12 +328,10 @@ base64_dec_symbol(int argc, void **argv)
 int
 base64_init(void)
 {
-	base64_init_decoder();
-
 	acl_function_register("base64", AF_SIMPLE,
-	    (acl_function_callback_t) base64_enc_symbol, VT_STRING, 0);
+	    (acl_function_callback_t){ .fc_simple = base64_enc_symbol }, VT_STRING, VT_NULL);
 	acl_function_register("base64_decode", AF_SIMPLE,
-	    (acl_function_callback_t) base64_dec_symbol, VT_STRING, 0);
+	    (acl_function_callback_t){ .fc_simple = base64_dec_symbol }, VT_STRING, VT_NULL);
 
 	return 0;
 }
@@ -317,13 +356,16 @@ struct base64_testcase cases[] = {
 	{"YmFyZm9v", "barfoo", 0, 1},
 	{"dGVzdA==", "test", 0, 1},
 
-	// Edge cases
+	// Edge cases & security regressions
 	{"", "", 0, 1},
+	{"====", NULL, 1, 0},
 	{"dGVzdA===", "test", 0, 0},
 	{"dGVzdA====", "test", 0, 0},
 	{"=", NULL, 1, 0},
 	{"==", NULL, 1, 0},
 	{"-", NULL, 1, 0},
+	{"\x80\x81\x82\x83", NULL, 1, 0},
+	{"\xff\xff\xff\xff", NULL, 1, 0},
 	{"dGVzd=A==", NULL, 1, 0},
 	{"dGVzd=A=", NULL, 1, 0},
 	{"d-GVzdA==", NULL, 1, 0},
@@ -337,13 +379,24 @@ base64_test(int n)
 {
 	int i;
 	char buffer[1024];
+	unsigned char bin_in[] = {0x00, 0xff, 0x00, 0x41, 0x80, 0x7f, 0x00};
+	unsigned char bin_out[16];
 	struct base64_testcase *tc;
 	char *p;
 
 	// Encode and decode n
 	TEST_ASSERT(base64_encode(buffer, sizeof buffer, (void *) &n, sizeof n) > 0);
-	TEST_ASSERT(base64_decode((void *) &i, sizeof i, buffer) > 0);
+	TEST_ASSERT(base64_decode((void *) &i, sizeof i, buffer) == (int) sizeof i);
 	TEST_ASSERT(i == n);
+
+	// Binary data with embedded NULs and high-bit bytes
+	TEST_ASSERT(base64_encode(buffer, sizeof buffer, bin_in, sizeof bin_in) > 0);
+	TEST_ASSERT(base64_decode(bin_out, sizeof bin_in, buffer) == (int) sizeof bin_in);
+	TEST_ASSERT(memcmp(bin_in, bin_out, sizeof bin_in) == 0);
+
+	// Destination buffer too small must fail
+	TEST_ASSERT(base64_decode(bin_out, sizeof bin_in - 1, buffer) == -1);
+	TEST_ASSERT(base64_encode(buffer, 4, bin_in, sizeof bin_in) == -1);
 
 	for (tc = cases; tc->dec; ++tc)
 	{
@@ -356,6 +409,7 @@ base64_test(int n)
 		}
 
 		TEST_ASSERT(p != NULL);
+		TEST_ASSERT((size_t) i == strlen(tc->enc));
 		TEST_ASSERT(strncmp(p, tc->enc, strlen(tc->enc)) == 0);
 		free(p);
 

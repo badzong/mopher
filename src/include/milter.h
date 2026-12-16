@@ -61,7 +61,9 @@ typedef struct milter_symbol {
 } milter_symbol_t;
 
 
-extern int milter_running;
+#include <signal.h>
+
+extern volatile sig_atomic_t milter_running;
 
 /*
  * Prototypes

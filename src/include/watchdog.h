@@ -1,8 +1,13 @@
-#ifndef _WATCHDOG_H_
-#define _WATCHDOG_H_
+#ifndef MOPHER_WATCHDOG_H
+#define MOPHER_WATCHDOG_H
 
 void watchdog(var_t *table, char *stage);
 void watchdog_check(void);
 void watchdog_close(var_t *table);
+void watchdog_clear(void);
 
-#endif /* _WATCHDOG_H_ */
+#ifdef DEBUG
+void watchdog_test(int n);
+#endif
+
+#endif /* MOPHER_WATCHDOG_H */

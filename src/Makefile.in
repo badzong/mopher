@@ -7,6 +7,7 @@
 #
 OUT_A+=			acl_lex.c
 OUT_A+=			acl_yacc.c
+OUT_A+=			cf_defaults.c
 OUT_A+=			cf_lex.c
 OUT_A+=			cf_yacc.c
 
@@ -85,7 +86,7 @@ $(OUT_D): $(OUT_C)
 	@CC@ $(CFLAGS) -o $@ $@.c $> $^ $(LDFLAGS)
 
 .SUFFIXES:
-.SUFFIXES:		.conf .y .l .h .c .o
+.SUFFIXES:		.y .l .h .c .o
 .y.h:			# unset
 .y.o:			# unset
 .l.h:			# unset
@@ -96,5 +97,10 @@ $(OUT_D): $(OUT_C)
 	@LEX@ -t $(LFLAGS) $(LFLAGS.$@) $< >$@
 .c.o:
 	@CC@ -c $(CFLAGS) $(CFLAGS.$@) $< -o $@
-.conf.o:
-	@LD@ -r -b binary -o $@ $<
+cf_defaults.c: cf_defaults.conf
+	@echo '/* Generated from cf_defaults.conf */' > $@
+	@echo '#include <stddef.h>' >> $@
+	@echo 'const char cf_defaults_conf[] = {' >> $@
+	@od -An -tx1 -v $< | @SED@ -e 's/[0-9a-f][0-9a-f]/0x&,/g' >> $@
+	@echo '0x00 };' >> $@
+	@echo 'const size_t cf_defaults_conf_len = sizeof(cf_defaults_conf) - 1;' >> $@

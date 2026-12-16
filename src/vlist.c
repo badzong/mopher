@@ -125,6 +125,7 @@ vlist_scheme(char *scheme, ...)
 
 		if (vlist_append_new(record, type, name, NULL, flags) == -1)
 		{
+			va_end(ap);
 			log_warning("vlist_scheme: vlist_append_new failed");
 
 			var_delete(record);
@@ -148,11 +149,17 @@ vlist_record(var_t *scheme, ...)
 	ll_t *ll;
 	ll_entry_t *pos;
 
+	if (scheme == NULL)
+	{
+		return NULL;
+	}
+
 	va_start(ap, scheme);
 
 	record = vlist_create(scheme->v_name, VF_KEEPNAME);
 	if (record == NULL)
 	{
+		va_end(ap);
 		log_warning("vlist_record: vlist_create failed");
 		return NULL;
 	}
@@ -171,6 +178,7 @@ vlist_record(var_t *scheme, ...)
 		if (vlist_append_new(record, v->v_type, v->v_name, data, flags)
 		    == -1)
 		{
+			va_end(ap);
 			log_warning("vlist_record: vlist_append_new failed");
 
 			var_delete(record);
@@ -209,16 +217,15 @@ vlist_record_from_table(var_t *scheme, var_t *table)
 		name = vs->v_name;
 		vt = vtable_lookup(table, name);
 
-		if (vt == NULL && vs->v_flags & VF_KEY)
+		if (vt == NULL && (vs->v_flags & VF_KEY))
 		{
 			log_error("vlist_record_from_table: \"%s\" is missing "
 				"in vtable and declared as key", name);
 			goto error;
 		}
 
-
 		data = vt == NULL ? NULL : vt->v_data;
-		type = vt == NULL ? VT_NULL : vt->v_type;
+		type = vt == NULL ? vs->v_type : vt->v_type;
 
 		if (vlist_append_new(record, type, name, data,
 			VF_COPY | vs->v_flags) == -1)
@@ -283,18 +290,26 @@ vlist_record_get_combine_key(var_t *record, ...)
 	va_list ap;
 	char *p;
 	char key[BUFLEN];
+	size_t used = 0, plen;
 
 	key[0] = 0;
 
 	va_start(ap, record);
 	while((p = va_arg(ap, char *)) != NULL)
 	{
-		strncat(key, p, sizeof key - 1);
+		plen = strlen(p);
+		if (used + plen >= sizeof key)
+		{
+			va_end(ap);
+			log_error("vlist_record_get_combine_key: key buffer exhausted");
+			return NULL;
+		}
+		memcpy(key + used, p, plen + 1);
+		used += plen;
 	}
 	va_end(ap);
 
 	return vlist_record_get(record, key);
-
 }
 
 

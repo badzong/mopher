@@ -21,7 +21,22 @@ memdb_record_hash(vp_t *vp)
 static int
 memdb_record_match(vp_t *vp1, vp_t *vp2)
 {
-	if (memcmp(vp1->vp_key, vp2->vp_key, vp1->vp_klen))
+	if (vp1->vp_klen != vp2->vp_klen)
+	{
+		return 0;
+	}
+
+	if (vp1->vp_klen == 0)
+	{
+		return 1;
+	}
+
+	if (vp1->vp_key == NULL || vp2->vp_key == NULL)
+	{
+		return 0;
+	}
+
+	if (memcmp(vp1->vp_key, vp2->vp_key, (size_t) vp1->vp_klen))
 	{
 		return 0;
 	}
@@ -65,7 +80,11 @@ memdb_close(dbt_t *dbt)
 {
 	ht_t *ht = dbt->dbt_handle;
 
-	ht_delete(ht);
+	if (ht != NULL)
+	{
+		ht_delete(ht);
+		dbt->dbt_handle = NULL;
+	}
 
 	return;
 }
@@ -117,7 +136,7 @@ memdb_set(dbt_t *dbt, var_t *record)
 
 	vp = vp_pack(record);
 	if (vp == NULL) {
-		log_error("memdb_set: vp_pack failed");
+		log_error("memdb_del: vp_pack failed");
 		goto error;
 	}
 
@@ -147,7 +166,7 @@ memdb_del(dbt_t *dbt, var_t *record)
 
 	vp = vp_pack(record);
 	if (vp == NULL) {
-		log_error("memdb_set: vp_pack failed");
+		log_error("memdb_del: vp_pack failed");
 		goto error;
 	}
 
@@ -166,7 +185,7 @@ error:
 }
 
 
-int
+static int
 memdb_walk(dbt_t *dbt, dbt_db_callback_t callback)
 {
 	ht_t *ht = dbt->dbt_handle;
@@ -185,6 +204,8 @@ memdb_walk(dbt_t *dbt, dbt_db_callback_t callback)
 
 		if(callback(dbt, record)) {
 			log_error("memdb_walk: callback failed");
+			var_delete(record);
+			return -1;
 		}
 
 		var_delete(record);

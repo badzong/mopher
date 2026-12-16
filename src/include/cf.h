@@ -16,6 +16,7 @@ typedef struct cf_constant {
 
 typedef struct cf_symbol {
 	char		*cs_name;
+	var_type_t	 cs_type;
 	void		*cs_ptr;
 } cf_symbol_t;
 
@@ -70,8 +71,6 @@ extern VAR_INT_T	 cf_watchdog_stage_timeout;
  * Prototypes
  */
 
-void cf_run_parser(void);
-int cf_yyinput(char *buffer, int size);
 void cf_clear(void);
 void cf_path(char *path);
 void cf_init(void);

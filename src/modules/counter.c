@@ -36,6 +36,8 @@ counter_lookup(milter_stage_t stage, char *name, var_t *mailspec)
 		log_debug("counter_lookup: hostaddr_str is NULL");
 
 		if (vtable_set_null(mailspec, "counter_relay", VF_KEEPNAME) ||
+		    vtable_set_null(mailspec, "counter_origin", VF_KEEPNAME) ||
+		    vtable_set_null(mailspec, "counter_domain", VF_KEEPNAME) ||
 		    vtable_set_null(mailspec, "counter_penpal", VF_KEEPNAME))
 		{
 			log_error("counter_lookup: vtable_set_null failed");
@@ -82,6 +84,8 @@ counter_lookup(milter_stage_t stage, char *name, var_t *mailspec)
 			log_error("counter_lookup: vtable_set_new failed");
 			return -1;
 		}
+
+		return 0;
 	}
 	else if (lookup_origin)
 	{
@@ -307,13 +311,13 @@ counter_update_record(dbt_t *dbt, char *prefix, var_t *mailspec, counter_add_t a
 	expire	= vlist_record_get(record, expire_key);
 	count	= vlist_record_get(record, prefix);
 
-	log_message(LOG_NOTICE, mailspec, "counter: %s=%ld", prefix, *count);
-
 	if (updated == NULL || expire == NULL || count == NULL)
 	{
 		log_error("counter_update_record: vlist_record_get failed");
 		goto error;
 	}
+
+	log_message(LOG_NOTICE, mailspec, "counter: %s=%ld", prefix, *count);
 
 	*updated = *received;
 	++(*count);

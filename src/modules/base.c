@@ -1,7 +1,12 @@
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <mopher.h>
+
+static pthread_mutex_t mopher_header_mutex = PTHREAD_MUTEX_INITIALIZER;
+static var_t *mopher_header_config;
+static ll_t *mopher_header_ll;
 
 static char *cast_keys[] = { "INT", "FLOAT", "STRING", NULL };
 static var_type_t cast_values[] = { VT_INT, VT_FLOAT, VT_STRING, VT_NULL };
@@ -92,15 +97,20 @@ cast(int argc, ll_t *args)
 		return NULL;
 	}
 
-	if (type->v_type != VT_INT)
+	if (type->v_type != VT_INT || type->v_data == NULL)
 	{
 		log_error("cast: bad TYPE: usage cast(TYPE, expression)");
 		return NULL;
 	}
 
 	vt = type->v_data;
+	if (*vt <= VT_NULL || *vt > VT_MAX)
+	{
+		log_error("cast: invalid target type %ld", *vt);
+		return NULL;
+	}
 
-	copy = var_cast_copy(*vt, var);
+	copy = var_cast_copy((var_type_t) *vt, var);
 
 	if (copy)
 	{
@@ -131,26 +141,27 @@ mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	int n;
 	int len = 0;
 
-	static var_t *config;
-	static ll_t *ll;
+	ll_t *ll;
 	ll_entry_t *pos;
 	var_t *item;
 	var_t *symbol;
-	
+	char *p;
 
-	// Get header symbols from config
-	if (config == NULL)
+	(void) at;
+
+	// Get header symbols from config (thread-safe lazy init)
+	pthread_mutex_lock(&mopher_header_mutex);
+	if (mopher_header_config == NULL)
 	{
-		config = cf_get(VT_LIST, "mopher_header_symbols", NULL);
-		if (config == NULL)
+		mopher_header_config = cf_get(VT_LIST, "mopher_header_symbols", NULL);
+		if (mopher_header_config != NULL)
 		{
-			log_error("mopher_header: cf_get failed");
-			return -1;
+			mopher_header_ll = mopher_header_config->v_data;
 		}
-		ll = config->v_data;
 	}
+	ll = mopher_header_ll;
+	pthread_mutex_unlock(&mopher_header_mutex);
 
-	// Sanity check
 	if (ll == NULL)
 	{
 		log_error("mopher_header: config list is empty");
@@ -183,6 +194,7 @@ mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		return 0;
 	}
 
+	buffer[0] = 0;
 	pos = LL_START(ll);
 	while ((item = ll_next(ll, &pos)))
 	{
@@ -209,14 +221,14 @@ mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 			continue;
 		}
 
-		if (len && len + 2 < sizeof buffer)
+		if (len && (size_t) len + 2 < sizeof buffer)
 		{
 			buffer[len] = ' ';
 			++len;
 			buffer[len] = 0;
 		}
 
-		n = var_dump(symbol, buffer + len, sizeof buffer - len);
+		n = var_dump(symbol, buffer + len, (int) sizeof buffer - len);
 		if (n == -1)
 		{
 			log_error("mopher_header: var_dump failed");
@@ -228,11 +240,20 @@ mopher_header(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 
 	if (len)
 	{
+		/* Sanitize CR/LF to prevent SMTP header injection */
+		for (p = buffer; *p; ++p)
+		{
+			if (*p == '\r' || *p == '\n')
+			{
+				*p = ' ';
+			}
+		}
+
 		if (smfi_chgheader(ctx, cf_mopher_header_name, 1, buffer) != MI_SUCCESS)
-        	{
-                	log_error("mopher_header: smfi_chgheader failed");
-                	return -1;
-        	}
+		{
+			log_error("mopher_header: smfi_chgheader failed");
+			return -1;
+		}
 	}
 
 	return 0;
@@ -250,15 +271,15 @@ base_init(void)
 	 * Functions
 	 */
 	acl_function_register("type", AF_COMPLEX,
-	    (acl_function_callback_t) type);
+	    (acl_function_callback_t){ .fc_complex = type });
 	acl_function_register("size", AF_COMPLEX,
-	    (acl_function_callback_t) size);
+	    (acl_function_callback_t){ .fc_complex = size });
 	acl_function_register("cast", AF_COMPLEX,
-	    (acl_function_callback_t) cast);
+	    (acl_function_callback_t){ .fc_complex = cast });
 	acl_function_register("nil", AF_COMPLEX,
-	    (acl_function_callback_t) nil);
+	    (acl_function_callback_t){ .fc_complex = nil });
 	acl_function_register("fail", AF_COMPLEX,
-	    (acl_function_callback_t) fail);
+	    (acl_function_callback_t){ .fc_complex = fail });
 
 	/*
 	 * Constants
@@ -279,4 +300,13 @@ base_init(void)
 	}
 
 	return 0;
+}
+
+void
+base_fini(void)
+{
+	pthread_mutex_lock(&mopher_header_mutex);
+	mopher_header_config = NULL;
+	mopher_header_ll = NULL;
+	pthread_mutex_unlock(&mopher_header_mutex);
 }

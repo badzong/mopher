@@ -1,19 +1,20 @@
+#include <config.h>
+
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <mopher.h>
 
-
-#define BUFSIZE 10000
-
 static acl_action_type_t
-pipe_socket(char *dest, char *message, int size)
+pipe_socket(char *dest, const char *message, size_t size)
 {
 	int sock;
-	int n;
-	
+	size_t sent = 0;
+
 	sock = sock_connect(dest);
 	if (sock == -1)
 	{
@@ -21,11 +22,32 @@ pipe_socket(char *dest, char *message, int size)
 		return ACL_ERROR;
 	}
 
-	n = write(sock, message, size);
-	if (n == -1)
+	while (sent < size)
 	{
-		log_sys_error("pipe_socket: write");
-		return ACL_ERROR;
+		ssize_t n = send(sock, message + sent, size - sent,
+#ifdef MSG_NOSIGNAL
+			MSG_NOSIGNAL
+#else
+			0
+#endif
+		);
+		if (n == -1)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			log_sys_error("pipe_socket: send");
+			close(sock);
+			return ACL_ERROR;
+		}
+		if (n == 0)
+		{
+			log_error("pipe_socket: peer closed connection");
+			close(sock);
+			return ACL_ERROR;
+		}
+		sent += (size_t) n;
 	}
 
 	close(sock);
@@ -34,11 +56,10 @@ pipe_socket(char *dest, char *message, int size)
 }
 
 static acl_action_type_t
-pipe_exec(char *dest, char *message, int size)
+pipe_exec(char *dest, const char *message, size_t size)
 {
 	FILE *fp;
 	int status;
-
 
 	fp = popen(dest, "w");
 	if (fp == NULL)
@@ -47,7 +68,7 @@ pipe_exec(char *dest, char *message, int size)
 		return ACL_ERROR;
 	}
 
-	if (fwrite(message, size, 1, fp) != 1)
+	if (size > 0 && fwrite(message, size, 1, fp) != 1)
 	{
 		log_sys_error("pipe_exec: fwrite");
 		pclose(fp);
@@ -74,41 +95,44 @@ pipe_action(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 	char *dest;
 	char *message;
 	int size;
-	acl_action_type_t a;
-	
+	acl_action_type_t a = ACL_ERROR;
+
 	v = exp_eval(exp, mailspec);
 	if (v == NULL)
 	{
-		log_error("pipe_exec: exp_eval failed");
+		log_error("pipe_action: exp_eval failed");
 		return ACL_ERROR;
 	}
 
-	if (v->v_type != VT_STRING)
+	if (v->v_type != VT_STRING || v->v_data == NULL)
 	{
-		log_error("pipe_exec: bad expression in mail.acl");
+		log_error("pipe_action: bad expression in mail.acl");
+		exp_free(v);
 		return ACL_ERROR;
 	}
 
 	dest = v->v_data;
-	log_message(LOG_ERR, mailspec, "pipe_exec: %s", dest);
+	log_message(LOG_INFO, mailspec, "pipe: %s", dest);
 
 	size = milter_message(mailspec, &message);
 	if (size == -1)
 	{
-		log_error("pipe_exec: milter_message failed");
+		log_error("pipe_action: milter_message failed");
+		exp_free(v);
 		return ACL_ERROR;
 	}
 
 	if (strncmp(dest, "inet:", 5) == 0 || strncmp(dest, "unix:", 5) == 0)
 	{
-		a = pipe_socket(dest, message, size);
+		a = pipe_socket(dest, message, (size_t) size);
 	}
 	else
 	{
-		a = pipe_exec(dest, message, size);
+		a = pipe_exec(dest, message, (size_t) size);
 	}
 
 	free(message);
+	exp_free(v);
 
 	return a;
 }

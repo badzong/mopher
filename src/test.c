@@ -143,8 +143,11 @@ test_run(int optind, int argc, char **argv)
 	test_handler_t *handler;
 
 	test_handler_t multi_threaded_tests[] = {
+		{"hash.c", NULL, hash_unit_test, NULL},
+		{"ht.c", NULL, ht_test, NULL},
 		{"ll.c", NULL, ll_test, NULL},
 		{"sht.c", NULL, sht_test, NULL},
+		{"var.c", NULL, var_test, NULL},
 		{"util.c", NULL, util_test, NULL},
 		{"vp.c", NULL, vp_test, NULL},
 		{"msgmod.c", NULL, msgmod_test, NULL},
@@ -153,6 +156,8 @@ test_run(int optind, int argc, char **argv)
 		{"sql.c", NULL, sql_test, NULL},
 		{"base64.c", NULL, base64_test, NULL},
 		{"blob.c", NULL, blob_test, NULL},
+		{"sock.c", NULL, sock_test, NULL},
+		{"watchdog.c", NULL, watchdog_test, watchdog_clear},
 
 		// Database drivers are tested through dbt.c
                 {"memdb.c", dbt_test_memdb_init, dbt_test_stage1, dbt_test_clear },

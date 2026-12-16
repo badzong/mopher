@@ -17,6 +17,7 @@
  * Configuration file path
  */
 static char *cf_filename;
+static int cf_filename_alloc;
 
 /*
  * Configuration table
@@ -32,8 +33,8 @@ extern int cf_parse(void);
 /*
  * Default Configuration cf_defaults.conf is compiled in.
  */
-extern char _binary_cf_defaults_conf_start;
-extern char _binary_cf_defaults_conf_end;
+extern const char cf_defaults_conf[];
+extern const size_t cf_defaults_conf_len;
 
 /*
  * Parser stucture for parser()
@@ -79,38 +80,38 @@ VAR_INT_T	 cf_watchdog_stage_timeout;
  * Symbol table
  */
 static cf_symbol_t cf_symbols[] = {
-	{ "random_milter_id", &cf_random_milter_id },
-	{ "hashtable_buckets", &cf_hashtable_buckets },
-	{ "syslog_facility", &cf_syslog_facility },
-	{ "workdir_path", &cf_workdir_path },
-	{ "mopherd_group", &cf_mopherd_group },
-	{ "mopherd_user", &cf_mopherd_user },
-	{ "module_path", &cf_module_path },
-	{ "greylist_deadline", &cf_greylist_deadline },
-	{ "greylist_visa", &cf_greylist_visa },
-	{ "acl_path", &cf_acl_path },
-	{ "acl_log_level", &cf_acl_log_level },
-	{ "milter_socket", &cf_milter_socket },
-	{ "milter_socket_timeout", &cf_milter_socket_timeout },
-	{ "milter_socket_permissions", &cf_milter_socket_permissions },
-	{ "milter_wait", &cf_milter_wait },
-	{ "cleanup_interval", &cf_dbt_cleanup_interval },
-	{ "fatal_database_errors", &cf_dbt_fatal_errors },
-	{ "hostname", &cf_hostname },
-	{ "client_retry_interval", &cf_client_retry_interval },
-	{ "control_socket", &cf_control_socket },
-	{ "control_socket_permissions", &cf_control_socket_permissions },
-	{ "tarpit_progress_interval", &cf_tarpit_progress_interval },
-	{ "counter_expire_low", &cf_counter_expire_low },
-	{ "counter_expire_high", &cf_counter_expire_high },
-	{ "counter_threshold", &cf_counter_threshold },
-	{ "dblog_expire", &cf_dblog_expire },
-	{ "mopher_header", &cf_mopher_header },
-	{ "mopher_header_name", &cf_mopher_header_name },
-	{ "connect_timeout", &cf_connect_timeout },
-	{ "connect_retries", &cf_connect_retries },
-	{ "watchdog_stage_timeout", &cf_watchdog_stage_timeout },
-	{ NULL, NULL }
+	{ "random_milter_id", VT_INT, &cf_random_milter_id },
+	{ "hashtable_buckets", VT_INT, &cf_hashtable_buckets },
+	{ "syslog_facility", VT_INT, &cf_syslog_facility },
+	{ "workdir_path", VT_STRING, &cf_workdir_path },
+	{ "mopherd_group", VT_STRING, &cf_mopherd_group },
+	{ "mopherd_user", VT_STRING, &cf_mopherd_user },
+	{ "module_path", VT_STRING, &cf_module_path },
+	{ "greylist_deadline", VT_INT, &cf_greylist_deadline },
+	{ "greylist_visa", VT_INT, &cf_greylist_visa },
+	{ "acl_path", VT_STRING, &cf_acl_path },
+	{ "acl_log_level", VT_INT, &cf_acl_log_level },
+	{ "milter_socket", VT_STRING, &cf_milter_socket },
+	{ "milter_socket_timeout", VT_INT, &cf_milter_socket_timeout },
+	{ "milter_socket_permissions", VT_INT, &cf_milter_socket_permissions },
+	{ "milter_wait", VT_INT, &cf_milter_wait },
+	{ "cleanup_interval", VT_INT, &cf_dbt_cleanup_interval },
+	{ "fatal_database_errors", VT_INT, &cf_dbt_fatal_errors },
+	{ "hostname", VT_STRING, &cf_hostname },
+	{ "client_retry_interval", VT_INT, &cf_client_retry_interval },
+	{ "control_socket", VT_STRING, &cf_control_socket },
+	{ "control_socket_permissions", VT_INT, &cf_control_socket_permissions },
+	{ "tarpit_progress_interval", VT_INT, &cf_tarpit_progress_interval },
+	{ "counter_expire_low", VT_INT, &cf_counter_expire_low },
+	{ "counter_expire_high", VT_INT, &cf_counter_expire_high },
+	{ "counter_threshold", VT_INT, &cf_counter_threshold },
+	{ "dblog_expire", VT_INT, &cf_dblog_expire },
+	{ "mopher_header", VT_INT, &cf_mopher_header },
+	{ "mopher_header_name", VT_STRING, &cf_mopher_header_name },
+	{ "connect_timeout", VT_INT, &cf_connect_timeout },
+	{ "connect_retries", VT_INT, &cf_connect_retries },
+	{ "watchdog_stage_timeout", VT_INT, &cf_watchdog_stage_timeout },
+	{ NULL, VT_NULL, NULL }
 };
 
 /*
@@ -195,10 +196,11 @@ cf_setup_hostname(void **data)
 {
 	char buffer[1024];
 
-	if (gethostname(buffer, sizeof(buffer))) {
+	if (gethostname(buffer, sizeof(buffer) - 1)) {
 		log_sys_error("cf_setup_hostname: gethostname failed");
 		strcpy(buffer, "unknown");
 	}
+	buffer[sizeof(buffer) - 1] = '\0';
 
 	*data = strdup(buffer);
 	if (*data == NULL) {
@@ -257,6 +259,11 @@ cf_load_symbols(void)
 			continue;
 		}
 
+		if (v->v_type != symbol->cs_type) {
+			log_die(EX_CONFIG, "cf_load_symbols: type mismatch for \"%s\"",
+				symbol->cs_name);
+		}
+
 		switch(v->v_type) {
 		case VT_INT:
 			*(VAR_INT_T *) symbol->cs_ptr =
@@ -273,7 +280,7 @@ cf_load_symbols(void)
 			break;
 
 		default:
-			log_die(EX_CONFIG, "cf_symbols_load: bad type");
+			log_die(EX_CONFIG, "cf_load_symbols: bad type");
 		}
 	}
 
@@ -283,21 +290,22 @@ cf_load_symbols(void)
 static void
 cf_load_defaults(void)
 {
-	char *buffer = &_binary_cf_defaults_conf_start;
-	size_t size = &_binary_cf_defaults_conf_end - buffer;
+	FILE *fp;
 
-	cf_in = fmemopen(buffer, size, "r");
-	if (cf_in == NULL)
+	fp = fmemopen((void *) cf_defaults_conf, cf_defaults_conf_len, "r");
+	if (fp == NULL)
 	{
 		log_sys_die(EX_OSERR, "cf_load_defaults: fmemopen failed");
 	}
+	cf_in = fp;
 
 	log_debug("cf_init: load default configuration");
 
 	parser(&cf_parser, "BUILT-IN CONFIGURATION", 0, &cf_in, cf_parse);
 	parser_clear(&cf_parser);
 
-	fclose(cf_in);
+	fclose(fp);
+	cf_in = NULL;
 
 	return;
 }
@@ -317,9 +325,27 @@ cf_load_file(char *file)
 void
 cf_clear(void)
 {
+	cf_symbol_t *symbol;
+
 	if (cf_config)
 	{
 		var_delete(cf_config);
+		cf_config = NULL;
+	}
+
+	for (symbol = cf_symbols; symbol->cs_name; ++symbol)
+	{
+		if (symbol->cs_type == VT_STRING)
+		{
+			*((char **) symbol->cs_ptr) = NULL;
+		}
+	}
+
+	if (cf_filename_alloc && cf_filename)
+	{
+		free(cf_filename);
+		cf_filename = NULL;
+		cf_filename_alloc = 0;
 	}
 
 	return;
@@ -328,11 +354,19 @@ cf_clear(void)
 void
 cf_path(char *path)
 {
+	if (cf_filename_alloc && cf_filename)
+	{
+		free(cf_filename);
+		cf_filename = NULL;
+		cf_filename_alloc = 0;
+	}
+
 	cf_filename = strdup(path);
 	if (cf_filename == NULL)
 	{
 		log_sys_die(EX_OSERR, "cf_file: strdup");
 	}
+	cf_filename_alloc = 1;
 
 	return;
 }
@@ -385,7 +419,7 @@ cf_constant(char *name)
 	{
 		if (strcmp(cc->cc_name, name) == 0)
 		{
-			return var_create(cc->cc_type, NULL, cc->cc_ptr, VF_KEEP);
+			return var_create(cc->cc_type, NULL, cc->cc_ptr, VF_KEEPDATA);
 		}
 	}
 
@@ -418,6 +452,8 @@ cf_set_keylist(var_t *table, ll_t *keys, var_t *v)
 
 		if(v->v_name == NULL) {
 			v->v_name = key;
+		} else {
+			free(key);
 		}
 
 		if(vtable_set(table, v) == -1) {
@@ -428,6 +464,11 @@ cf_set_keylist(var_t *table, ll_t *keys, var_t *v)
 	}
 
 	if((sub = vtable_lookup(table, key))) {
+		if (sub->v_type != VT_TABLE) {
+			free(key);
+			log_die(EX_CONFIG, "cf_set_keylist: '%s' is not a table",
+				sub->v_name);
+		}
 		cf_set_keylist(sub, keys, v);
 
 		/*

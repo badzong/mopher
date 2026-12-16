@@ -19,4 +19,8 @@ int sock_connect_rr(sock_rr_t *sr);
 void sock_rr_clear(sock_rr_t *sr);
 int sock_rr_init(sock_rr_t *sr, char *confkey);
 
+#ifdef DEBUG
+void sock_test(int n);
+#endif
+
 #endif /* _SOCK_H_ */

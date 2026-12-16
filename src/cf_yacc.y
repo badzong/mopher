@@ -1,14 +1,18 @@
 %{
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <arpa/inet.h>
 
 #include "mopher.h"
 
-#define cf_error cf_parser_error
-
-extern var_t *cf_config;
 int cf_lex(void);
+
+static void
+cf_error(const char *msg)
+{
+	cf_parser_error("%s", msg);
+}
 
 %}
 
@@ -62,7 +66,7 @@ value		: '{' table '}'     { $$ = $2; }
 		| '{' table ',' '}' { $$ = $2; }
 		| '(' list ')'      { $$ = $2; }
 		| '(' list ',' ')'  { $$ = $2; }
-		| ID                { $$ = cf_constant($1); }
+		| ID                { $$ = cf_constant($1); free($1); }
 		| SCALAR
 		;
 

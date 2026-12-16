@@ -23,9 +23,14 @@ bdb_open(dbt_t *dbt)
 {
 	DB *db = NULL;
 
+	if (dbt->dbt_path == NULL)
+	{
+		log_error("bdb_open: dbt_path is NULL");
+		return -1;
+	}
 
 	db = OPEN185(dbt->dbt_path, O_RDWR|O_CREAT,
-		S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP, DB_BTREE, NULL);
+		S_IRUSR|S_IWUSR, DB_BTREE, NULL);
 	if (db == NULL)
 	{
 		log_error("bdb_open: db_open failed");
@@ -42,8 +47,12 @@ static void
 bdb_close(dbt_t *dbt)
 {
 	DB *db = dbt->dbt_handle;
-	
-	db->close(db);
+
+	if (db != NULL)
+	{
+		db->close(db);
+		dbt->dbt_handle = NULL;
+	}
 
 	return;
 }
@@ -76,7 +85,7 @@ bdb_get(dbt_t *dbt, var_t *record, var_t **result)
 	case 0:
 		break;
 	case 1:
-		log_info("bdb_get: no record found");
+		log_debug("bdb_get: no record found");
 		goto exit;
 	default:
 		log_error("bdb_get: DB->get failed");
@@ -150,8 +159,8 @@ error:
 static int
 bdb_del(dbt_t *dbt, var_t *v)
 {
-	DB *db =dbt->dbt_handle;
-	DBT k, d;
+	DB *db = dbt->dbt_handle;
+	DBT k;
 	vp_t *vp;
 	int r;
 
@@ -162,15 +171,12 @@ bdb_del(dbt_t *dbt, var_t *v)
 	}
 
 	memset(&k, 0, sizeof k);
-	memset(&d, 0, sizeof d);
 
 	k.data = vp->vp_key;
 	k.size = vp->vp_klen;
-	d.data = vp->vp_data;
-	d.size = vp->vp_dlen;
 
 	r = db->del(db, &k, 0);
-	if (r) {
+	if (r < 0) {
 		log_warning("bdb_del: DB->del failed");
 		goto error;
 	}
@@ -189,7 +195,7 @@ error:
 }
 
 
-int
+static int
 bdb_walk(dbt_t *dbt, dbt_db_callback_t callback)
 {
 	DB *db = dbt->dbt_handle;
@@ -204,7 +210,7 @@ bdb_walk(dbt_t *dbt, dbt_db_callback_t callback)
 
 	for(flags = R_FIRST; (r = db->seq(db, &k, &d, flags)) == 0; flags = R_NEXT)
 	{
-		vp_init(&vp, k.data, k.size, d.data, d.size);
+		vp_init(&vp, k.data, (int) k.size, d.data, (int) d.size);
 
 		record = vp_unpack(&vp, dbt->dbt_scheme);
 		if (record == NULL) {
@@ -214,12 +220,14 @@ bdb_walk(dbt_t *dbt, dbt_db_callback_t callback)
 
 		if(callback(dbt, record)) {
 			log_warning("bdb_walk: callback failed");
+			var_delete(record);
+			return -1;
 		}
 
 		var_delete(record);
 	}
 	if(r != 1) {
-		log_warning("bdb_walk: DBC->get failed");
+		log_warning("bdb_walk: DB->seq failed");
 		return -1;
 	}
 

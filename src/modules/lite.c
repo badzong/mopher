@@ -48,18 +48,34 @@ error:
 	if (*stmt != NULL)
 	{
 		sqlite3_finalize(*stmt);
+		*stmt = NULL;
 	}
 
 	return -1;
 }
 
+static void
+lite_free_result(void *res)
+{
+	if (res != NULL)
+	{
+		sqlite3_finalize((sqlite3_stmt *) res);
+	}
+}
+
 static sqlite3_stmt *
 lite_get_row(sqlite3 *db, sqlite3_stmt *stmt, int nrow)
 {
-	// The first row has been stepped in lite_exec!!
+	if (stmt == NULL)
+	{
+		return NULL;
+	}
+
+	// The first row has been stepped in lite_exec!
+	// sqlite3_data_count(stmt) > 0 iff sqlite3_step returned SQLITE_ROW.
 	if (nrow == 0)
 	{
-		return stmt;
+		return sqlite3_data_count(stmt) > 0 ? stmt : NULL;
 	}
 
 	switch(sqlite3_step(stmt))
@@ -81,6 +97,8 @@ lite_get_row(sqlite3 *db, sqlite3_stmt *stmt, int nrow)
 static char *
 lite_get_value(sqlite3 *conn, sqlite3_stmt *stmt, int nrow, int field)
 {
+	(void) conn;
+	(void) nrow;
 	return (char *) sqlite3_column_text(stmt, field);
 }
 
@@ -91,14 +109,24 @@ lite_open(dbt_t *dbt)
 	int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
 		SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_PRIVATECACHE;
 
+	if (dbt->dbt_path == NULL)
+	{
+		log_error("lite_open: %s: path is NULL", dbt->dbt_name);
+		return -1;
+	}
+
 	if (sqlite3_open_v2(dbt->dbt_path, &db, flags, NULL))
 	{
-		log_error("lite_open: %s: %s", dbt->dbt_table,
-			sqlite3_errmsg(db));
+		log_error("lite_open: %s: %s", dbt->dbt_name,
+			db ? sqlite3_errmsg(db) : "out of memory");
 		goto error;
 	}
 
-	log_debug("lite_open: %s: connection ok", dbt->dbt_table);
+	sqlite3_busy_timeout(db, 5000);
+	sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+		NULL, NULL, NULL);
+
+	log_debug("lite_open: %s: connection ok", dbt->dbt_name);
 
 	dbt->dbt_handle = db;
 
@@ -107,40 +135,54 @@ lite_open(dbt_t *dbt)
 error:
 	if (db != NULL)
 	{
-		sqlite3_close(db);
+		sqlite3_close_v2(db);
 	}
 
 	return -1;
-	
 }
 
 static int
 lite_esc_identifier(sqlite3 *conn, char *buffer, int size, char *str)
 {
+	(void) conn;
 	return util_quote(buffer, size, str, "\"");
 }
 
 static int
 lite_esc_value(sqlite3 *conn, char *buffer, int size, char *str)
 {
-	char *p;
+	const char *p;
 	int n;
 
+	(void) conn;
+
+	if (buffer == NULL || str == NULL || size < 3)
+	{
+		return -1;
+	}
+
 	buffer[0] = '\'';
-	for (n = 1, p = str; *p && n < size - 1; ++n, ++p)
+	for (n = 1, p = str; *p; ++p)
 	{
 		if (*p == '\'')
 		{
-			buffer[n] = '\'';
-			++n;
+			if (n + 3 >= size)
+			{
+				log_error("lite_esc_value: buffer exhausted");
+				return -1;
+			}
+			buffer[n++] = '\'';
+			buffer[n++] = '\'';
 		}
-		buffer[n] = *p;
-	}
-
-	if (n >= size - 1)
-	{
-		log_error("lite_esc_value: buffer exhausted");
-		return -1;
+		else
+		{
+			if (n + 2 >= size)
+			{
+				log_error("lite_esc_value: buffer exhausted");
+				return -1;
+			}
+			buffer[n++] = *p;
+		}
 	}
 
 	buffer[n] = '\'';
@@ -152,28 +194,38 @@ lite_esc_value(sqlite3 *conn, char *buffer, int size, char *str)
 static int
 lite_table_exists(sqlite3 *conn, char *table)
 {
-	sqlite3_stmt *res;
-	char query[BUFLEN];
-	int tuples, affected;
-	int n;
+	sqlite3_stmt *stmt = NULL;
+	int exists = 0;
+	static const char sql[] =
+		"SELECT name FROM sqlite_master WHERE type='table' AND name=?;";
 
-	n = snprintf(query, sizeof query,
-		"SELECT name FROM sqlite_master WHERE type='table' AND name='%s';",
-		table);
-	if (n >= sizeof query)
+	if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK)
 	{
-		log_die(EX_SOFTWARE, "lite_table_exists: buffer exhausted");
+		log_die(EX_SOFTWARE, "lite_table_exists: %s", sqlite3_errmsg(conn));
 	}
 
-	// Execute query and clear result. If we have a tuple, the table
-	// exists.
-	if (lite_exec(conn, &res, query, &tuples, &affected))
+	if (sqlite3_bind_text(stmt, 1, table, -1, SQLITE_STATIC) != SQLITE_OK)
 	{
-		log_die(EX_SOFTWARE, "lite_table_exists: lite_exec failed");
+		sqlite3_finalize(stmt);
+		log_die(EX_SOFTWARE, "lite_table_exists: %s", sqlite3_errmsg(conn));
 	}
-	sqlite3_finalize(res);
 
-	return tuples;
+	switch (sqlite3_step(stmt))
+	{
+	case SQLITE_ROW:
+		exists = 1;
+		break;
+	case SQLITE_DONE:
+		exists = 0;
+		break;
+	default:
+		sqlite3_finalize(stmt);
+		log_die(EX_SOFTWARE, "lite_table_exists: %s", sqlite3_errmsg(conn));
+	}
+
+	sqlite3_finalize(stmt);
+
+	return exists;
 }
 
 static void
@@ -181,7 +233,7 @@ lite_close(dbt_t *dbt)
 {
 	if (dbt->dbt_handle)
 	{
-		if (sqlite3_close(dbt->dbt_handle) != SQLITE_OK)
+		if (sqlite3_close_v2(dbt->dbt_handle) != SQLITE_OK)
 		{
 			log_error("lite_close: %s",
 				sqlite3_errmsg(dbt->dbt_handle));
@@ -212,7 +264,7 @@ lite_init(void)
 	dbt_driver.dd_sql.sql_esc_value      = (sql_escape_t) lite_esc_value;
 	dbt_driver.dd_sql.sql_exec           = (sql_exec_t) lite_exec;
 	dbt_driver.dd_sql.sql_table_exists   = (sql_table_exists_t) lite_table_exists;
-	dbt_driver.dd_sql.sql_free_result    = (sql_free_result_t) sqlite3_finalize;
+	dbt_driver.dd_sql.sql_free_result    = lite_free_result;
 	dbt_driver.dd_sql.sql_get_row        = (sql_get_row_t) lite_get_row;
 	dbt_driver.dd_sql.sql_get_value      = (sql_get_value_t) lite_get_value;
 

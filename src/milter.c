@@ -10,10 +10,16 @@
 #include <libmilter/mfapi.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <sys/time.h>
 
 #include <mopher.h>
+
+#define MILTER_MAX_HEADERSIZE (16 * 1024 * 1024)
+#define MILTER_MAX_BODYSIZE   (64 * 1024 * 1024)
 
 #define MSN_INIT	"init"
 #define MSN_CONNECT	"connect"
@@ -76,9 +82,11 @@ static milter_symbol_t milter_symbols[] = {
  * Milter ID
  */
 static unsigned int milter_random_seed;
+static pthread_mutex_t milter_random_mutex = PTHREAD_MUTEX_INITIALIZER;
 static const char milter_alpha62[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-int milter_running = 1;
+volatile sig_atomic_t milter_running = 1;
+static int milter_initialized;
 
 
 static int
@@ -86,6 +94,7 @@ milter_get_id(char *id, int len)
 {
 	struct timeval tv;
 	unsigned long long x;
+	unsigned int rnd;
 	int i = 0;
 
 	if (len < IDLEN || len < 17)
@@ -100,20 +109,25 @@ milter_get_id(char *id, int len)
 		return -1;
 	}
 
-	memset(id, 0, len);
+	memset(id, 0, (size_t) len);
 
 	/*
 	 * The id uses 62 different characters and is 16 characters long. We
 	 * therefore need slightly more than 95 bits.
 	 */
-	x = rand_r(&milter_random_seed); // 5 random chars
+	pthread_mutex_lock(&milter_random_mutex);
+	rnd = (unsigned int) rand_r(&milter_random_seed);
+	pthread_mutex_unlock(&milter_random_mutex);
+
+	x = rnd; // 5 random chars
 	for (; i < 5; ++i)
 	{
 		id[i] = milter_alpha62[x % 62];
 		x /= 62;
 	}
 
-	x = tv.tv_sec << 32 | tv.tv_usec; // 11 chars from timestamp
+	x = ((unsigned long long) (uint64_t) tv.tv_sec << 32) |
+	    (unsigned long long) (uint32_t) tv.tv_usec; // 11 chars from timestamp
 	for (; i < 16; ++i)
 	{
 		id[i] = milter_alpha62[x % 62];
@@ -131,32 +145,39 @@ milter_origin(char *buffer, int size, char *hostname, char *hostaddr)
 	 * Save only the domainname in the greylist tuple. Useful for
 	 * greylisting mail farms.
 	 */
-	int len;
+	size_t len;
 
-	// Hostname is known
-	if (strcmp(hostaddr, "(null)") && strncmp(hostname + 1, hostaddr, strlen(hostaddr)))
+	if (buffer == NULL || size <= 0 || hostaddr == NULL)
+	{
+		return -1;
+	}
+
+	// Hostname is known and not bracketed literal IP "[hostaddr]"
+	if (hostname != NULL && hostname[0] != '\0' &&
+	    strcmp(hostaddr, "(null)") != 0 &&
+	    !(hostname[0] == '[' && strncmp(hostname + 1, hostaddr, strlen(hostaddr)) == 0))
 	{
 		// Make sure we have punycode
-		len = regdom_punycode(buffer, size, hostname);
-		if (len == -1)
+		int r = regdom_punycode(buffer, size, hostname);
+		if (r == -1)
 		{
 			log_error("milter_origin: regdom failed");
 		}
 
-		return len;
+		return r;
 	}
 
- 	// Hostname is unset "(null)" or set to hostaddr
+	// Hostname is unset "(null)" or set to hostaddr
 	len = strlen(hostaddr);
-	if (len >= size)
+	if (len >= (size_t) size)
 	{
 		log_error("milter_origin: buffer exhausted");
 		return -1;
 	}
 
-	strcpy(buffer, hostaddr);
+	memcpy(buffer, hostaddr, len + 1);
 
-	return len;
+	return (int) len;
 }
 
 
@@ -262,11 +283,16 @@ milter_priv_clear_msg(milter_priv_t *mp)
 	milter_symbol_t *ms;
 	milter_stage_t stages;
 
+	if (mp == NULL)
+	{
+		return;
+	}
+
 	stages = MS_CONNECT | MS_UNKNOWN | MS_HELO;
 
 	for (ms = milter_symbols; ms->ms_name; ++ms)
 	{
-		if (ms->ms_stage | stages)
+		if (ms->ms_stage & stages)
 		{
 			continue;
 		}
@@ -803,7 +829,7 @@ milter_data(SMFICTX * ctx)
 		goto exit;
 	}
 
-	log_message(LOG_DEBUG, mp->mp_table, "");
+	log_message(LOG_DEBUG, mp->mp_table, "%s", "");
 
 	stat = milter_acl(MS_DATA, MSN_DATA, mp);
 
@@ -818,7 +844,8 @@ static sfsistat
 milter_header(SMFICTX * ctx, char *headerf, char *headerv)
 {
 	milter_priv_t *mp;
-	int32_t len;
+	size_t len;
+	char *new_header;
 	sfsistat stat = SMFIS_TEMPFAIL;
 	char *message_id;
 
@@ -833,13 +860,20 @@ milter_header(SMFICTX * ctx, char *headerf, char *headerv)
 	 * headerf: headerv\r\n
 	 */
 	len = strlen(headerf) + strlen(headerv) + 5;
+	if (len > MILTER_MAX_HEADERSIZE ||
+	    (size_t) mp->mp_headerlen > MILTER_MAX_HEADERSIZE - len)
+	{
+		log_error("milter_header: header size limit exceeded");
+		goto exit;
+	}
 
-	if ((mp->mp_header = (char *) realloc(mp->mp_header,
-	    mp->mp_headerlen + len)) == NULL)
+	if ((new_header = (char *) realloc(mp->mp_header,
+	    (size_t) mp->mp_headerlen + len)) == NULL)
 	{
 		log_sys_error("milter_header: realloc");
 		goto exit;
 	}
+	mp->mp_header = new_header;
 
 	snprintf(mp->mp_header + mp->mp_headerlen, len, "%s: %s\r\n", headerf,
 	    headerv);
@@ -847,7 +881,7 @@ milter_header(SMFICTX * ctx, char *headerf, char *headerv)
 	/*
 	 * Don't count \0
 	 */
-	mp->mp_headerlen += len - 1;
+	mp->mp_headerlen += (VAR_INT_T) (len - 1);
 
 	if (vtable_setv(mp->mp_table,
 	    VT_STRING, "header_name", headerf,
@@ -871,6 +905,7 @@ milter_header(SMFICTX * ctx, char *headerf, char *headerv)
 			if (vtable_set_new(mp->mp_table, VT_STRING,
 				"message_id", message_id, VF_KEEPNAME))
 			{
+				free(message_id);
 				log_error("milter_header: vtable_set_new failed");
 				goto exit;
 			}
@@ -894,7 +929,7 @@ milter_header(SMFICTX * ctx, char *headerf, char *headerv)
 	}
 
 	log_message(LOG_DEBUG, mp->mp_table,
-	    "header=%s size=%d", headerf, len);
+	    "header=%s size=%zu", headerf, len);
 
 	stat = milter_acl(MS_HEADER, MSN_HEADER, mp);
 
@@ -924,10 +959,10 @@ milter_eoh(SMFICTX * ctx)
 	    VT_NULL))
 	{
 		log_error("milter_eoh: vtable_setv failed");
-		return SMFIS_TEMPFAIL;
+		goto exit;
 	}
 
-	log_message(LOG_DEBUG, mp->mp_table, "headers=%d",
+	log_message(LOG_DEBUG, mp->mp_table, "headers=%ld",
 	    mp->mp_headerlen);
 
 	stat = milter_acl(MS_EOH, MSN_EOH, mp);
@@ -942,6 +977,7 @@ static sfsistat
 milter_body(SMFICTX * ctx, unsigned char *body, size_t len)
 {
 	milter_priv_t *mp;
+	char *new_body;
 	sfsistat stat = SMFIS_TEMPFAIL;
 
 	mp = milter_common_init(ctx, MS_BODY, MSN_BODY);
@@ -951,19 +987,27 @@ milter_body(SMFICTX * ctx, unsigned char *body, size_t len)
 		goto exit;
 	}
 
-	if ((mp->mp_body = (char *) realloc(mp->mp_body,
-	    mp->mp_bodylen + len + 1)) == NULL)
+	if (len > MILTER_MAX_BODYSIZE ||
+	    (size_t) mp->mp_bodylen > MILTER_MAX_BODYSIZE - len)
+	{
+		log_error("milter_body: body size limit exceeded");
+		goto exit;
+	}
+
+	if ((new_body = (char *) realloc(mp->mp_body,
+	    (size_t) mp->mp_bodylen + len + 1)) == NULL)
 	{
 		log_sys_error("milter_body: realloc");
 		goto exit;
 	}
+	mp->mp_body = new_body;
 
 	memcpy(mp->mp_body + mp->mp_bodylen, body, len);
 
-	mp->mp_bodylen += len;
+	mp->mp_bodylen += (VAR_INT_T) len;
 	mp->mp_body[mp->mp_bodylen] = 0;
 
-	log_message(LOG_DEBUG, mp->mp_table, "body=%d", len);
+	log_message(LOG_DEBUG, mp->mp_table, "body=%zu", len);
 
 	stat = milter_acl(MS_BODY, MSN_BODY, mp);
 
@@ -1012,7 +1056,7 @@ milter_eom(SMFICTX * ctx)
 	}
 
 	log_message(LOG_ERR, mp->mp_table,
-	    "message=%d headers=%d body=%d",
+	    "message=%ld headers=%ld body=%ld",
 	    message_size, mp->mp_headerlen, mp->mp_bodylen);
 
 	stat = milter_acl(MS_EOM, MSN_EOM, mp);
@@ -1038,7 +1082,7 @@ milter_abort(SMFICTX * ctx)
 		goto exit;
 	}
 
-	log_message(LOG_ERR, mp->mp_table, "");
+	log_message(LOG_ERR, mp->mp_table, "%s", "");
 
 	milter_acl(MS_ABORT, MSN_ABORT, mp);
 
@@ -1068,7 +1112,7 @@ milter_close(SMFICTX * ctx)
 	 */
 	milter_acl(MS_CLOSE, MSN_CLOSE, mp);
 
-	log_message(LOG_ERR, mp->mp_table, "");
+	log_message(LOG_ERR, mp->mp_table, "%s", "");
 
 	/*
 	 * Remove connection from watchdog list
@@ -1125,12 +1169,17 @@ milter_init(void)
 	milter_random_seed = tv.tv_usec;
 
 	/*
+	 * Ignore SIGPIPE to avoid crashing on broken backend/client sockets
+	 */
+	util_signal(SIGPIPE, SIG_IGN);
+
+	/*
 	 * Drop privileges
 	 */
-	if (getuid() == 0)
+	if (geteuid() == 0)
 	{
-		runs_as_nobody = strcmp(cf_mopherd_user, "nobody") == 0;
-		runs_as_nogroup = strcmp(cf_mopherd_group, "nogroup") == 0;
+		runs_as_nobody = cf_mopherd_user && strcmp(cf_mopherd_user, "nobody") == 0;
+		runs_as_nogroup = cf_mopherd_group && strcmp(cf_mopherd_group, "nogroup") == 0;
 
 		if (runs_as_nobody || runs_as_nogroup)
 		{
@@ -1164,7 +1213,7 @@ milter_init(void)
 		log_sys_die(EX_OSERR, "milter_init: chdir to \"%s\"",
 		    cf_workdir_path);
 	}
-		
+
 
 	/*
 	 * Other initializations
@@ -1179,6 +1228,7 @@ milter_init(void)
 
 	acl_read();
 	dbt_open_databases();
+	milter_initialized = 1;
 
 	return;
 }
@@ -1187,6 +1237,13 @@ milter_init(void)
 void
 milter_clear(void)
 {
+	if (!milter_initialized)
+	{
+		return;
+	}
+	milter_initialized = 0;
+
+	watchdog_clear();
 	regdom_clear();
 	acl_clear();
 	dbt_clear();
@@ -1234,7 +1291,7 @@ milter(void)
 	/*
 	 * Prepare smfiDesc
 	 */
-	bzero(&smfid, sizeof(struct smfiDesc));
+	memset(&smfid, 0, sizeof(struct smfiDesc));
 
 	smfid.xxfi_name		= "libmilter";
 	smfid.xxfi_version	= SMFI_VERSION;
@@ -1319,7 +1376,7 @@ milter_set_reply(var_t *mailspec, char *code, char *xcode, char *message)
 	}
 
 	log_message(LOG_DEBUG, mailspec, "set_reply: rcode=%s xcode=%s "
-	    "message=%s\n", code, xcode, message);
+	    "message=%s\n", code, xcode ? xcode : "(none)", message);
 
 	if (smfi_setreply(ctx, code, xcode, message) != MI_SUCCESS)
 	{
@@ -1336,23 +1393,44 @@ milter_dump_message(char *buffer, int size, var_t *mailspec)
 {
 	VAR_INT_T *header_size, *body_size;
 	char *header, *body;
-	int total;
+	size_t hlen, blen, total;
+
+	if (buffer == NULL || size <= 0)
+	{
+		return -1;
+	}
 
 	if (acl_symbol_dereference(mailspec, "headers", &header,
 	    "headers_size", &header_size, "body", &body,
 	    "body_size", &body_size, NULL))
 	{
-		log_error("milter_dump_message: vtable_dereference failed");
+		log_error("milter_dump_message: acl_symbol_dereference failed");
+		return -1;
+	}
+
+	if (header_size == NULL || body_size == NULL ||
+	    *header_size < 0 || *body_size < 0)
+	{
+		log_error("milter_dump_message: invalid message sizes");
+		return -1;
+	}
+
+	hlen = (header != NULL) ? (size_t) *header_size : 0;
+	blen = (body != NULL) ? (size_t) *body_size : 0;
+
+	if (hlen > (size_t) INT_MAX - 3 || blen > (size_t) INT_MAX - 3 - hlen)
+	{
+		log_error("milter_dump_message: message size overflow");
 		return -1;
 	}
 
 	/*
 	 * headers + \r\n + body + \0
 	 */
-	total = *header_size + 2 + *body_size;
-	if (size < total + 1)
+	total = hlen + 2 + blen;
+	if ((size_t) size < total + 1)
 	{
-		log_error("milter_dump_message: buffer exhausted %d < %d",
+		log_error("milter_dump_message: buffer exhausted %d < %zu",
 		    size, total + 1);
 		return -1;
 	}
@@ -1360,12 +1438,19 @@ milter_dump_message(char *buffer, int size, var_t *mailspec)
 	/*
 	 * Build message
 	 */
-	strcpy(buffer, header);
-	strcat(buffer, "\r\n");
-	memcpy(buffer + *header_size + 2, body, *body_size);
+	if (hlen > 0)
+	{
+		memcpy(buffer, header, hlen);
+	}
+	buffer[hlen] = '\r';
+	buffer[hlen + 1] = '\n';
+	if (blen > 0)
+	{
+		memcpy(buffer + hlen + 2, body, blen);
+	}
 	buffer[total] = 0;
 
-	return total;
+	return (int) total;
 }
 
 

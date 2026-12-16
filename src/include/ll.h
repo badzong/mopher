@@ -29,7 +29,7 @@ typedef void (*ll_delete_t)(void *data);
  */
 
 void ll_init(ll_t * ll);
-ll_t * ll_create();
+ll_t * ll_create(void);
 void ll_walk(ll_t * ll, void (*callback) (void *item, void *item_data), void *data);
 void ll_clear(ll_t * ll, void (*destroy) (void *data));
 void ll_delete(ll_t * ll, void (*destroy) (void *data));

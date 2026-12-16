@@ -757,6 +757,8 @@ acl_symbol_dereference(var_t *mailspec, ...)
 		}
 	}
 
+	va_end(ap);
+
 	return errors;
 }
 
@@ -847,7 +849,7 @@ acl_log(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 		return ACL_ERROR;
 	}
 
-	if (v->v_type == VT_STRING)
+	if (v->v_type == VT_STRING && v->v_data != NULL)
 	{
 		message = v->v_data;
 	}
@@ -861,7 +863,7 @@ acl_log(milter_stage_t stage, char *stagename, var_t *mailspec, void *data,
 		message = buffer;
 	}
 
-	log_message(level, mailspec, "%s", message);
+	log_message((int) level, mailspec, "%s", message);
 
 	exp_free(v);
 
@@ -972,10 +974,10 @@ acl_match(var_t *mailspec, VAR_INT_T matched, VAR_INT_T stage,
 
 exit:
 	// First match in this stage
-	if (matched)
+	if (matched && rule != NULL && line != NULL)
 	{
-		log_message(LOG_ERR, mailspec, "match: stage=%s rule=%d "
-			"file=%s line=%d reply=%s", stagename, *rule, filename, *line, response);
+		log_message(LOG_ERR, mailspec, "match: stage=%s rule=%ld "
+			"file=%s line=%ld reply=%s", stagename, *rule, filename, *line, response);
 	}
 
 	if (vtable_setv(mailspec,
@@ -1100,6 +1102,15 @@ acl_set_reply(acl_reply_t *ar, acl_action_type_t type, var_t *mailspec)
 		goto error;
 	}
 
+	if (strlen(code) != 3 ||
+	    code[0] < '0' || code[0] > '9' ||
+	    code[1] < '0' || code[1] > '9' ||
+	    code[2] < '0' || code[2] > '9')
+	{
+		log_error("acl_set_reply: invalid SMTP code '%s'", code);
+		goto error;
+	}
+
 	switch(type)
 	{
 	case ACL_REJECT:
@@ -1131,6 +1142,12 @@ acl_set_reply(acl_reply_t *ar, acl_action_type_t type, var_t *mailspec)
 	if (message == NULL)
 	{
 		log_error("acl_set_reply: acl_eval_reply failed");
+		goto error;
+	}
+
+	if (strchr(message, '\r') || strchr(message, '\n'))
+	{
+		log_error("acl_set_reply: reply message contains CR/LF");
 		goto error;
 	}
 	
@@ -1235,16 +1252,22 @@ acl(milter_stage_t stage, char *stagename, var_t *mailspec, int depth)
 
 		aa = ar->ar_action;
 
-		log_message(LOG_NOTICE, mailspec, "acl: %s: rule number %d in "
-			"table \"%s\" on line %d matched", aa->aa_filename, i,
+		log_message(LOG_NOTICE, mailspec, "acl: %s: rule number %ld in "
+			"table \"%s\" on line %ld matched", aa->aa_filename, i,
 			stagename, aa->aa_line);
+
+		if (aa->aa_type < 0 || aa->aa_type >= (int) (sizeof(acl_action_handlers) / sizeof(acl_action_handlers[0])))
+		{
+			log_error("acl: invalid action type %d", aa->aa_type);
+			return ACL_ERROR;
+		}
 
 		/*
 		 * Check if action is allowed at this stage
 		 */
 		if ((acl_action_handlers[aa->aa_type].ah_stages & stage) == 0)
 		{
-			log_debug("acl: rule %d in %s: bad action",
+			log_debug("acl: rule %ld in %s: bad action",
 			    i, stagename);
 			return ACL_ERROR;
 		}
@@ -1272,8 +1295,8 @@ acl(milter_stage_t stage, char *stagename, var_t *mailspec, int depth)
 			return ACL_NONE;
 
 		case ACL_ERROR:
-			log_error("acl: %s: rule number %d in table \"%s\" on "
-				"line %d failed", aa->aa_filename, i, stagename, aa->aa_line);
+			log_error("acl: %s: rule number %ld in table \"%s\" on "
+				"line %ld failed", aa->aa_filename, i, stagename, aa->aa_line);
 			return ACL_ERROR;
 
 		default:
@@ -1292,8 +1315,11 @@ acl(milter_stage_t stage, char *stagename, var_t *mailspec, int depth)
 			}
 		}
 
-		acl_match(mailspec, 1, stage, stagename, &i, aa->aa_filename, &aa->aa_line,
-			acl_stati[response]);
+		if (response >= 0 && response < (int) (sizeof(acl_stati) / sizeof(acl_stati[0])))
+		{
+			acl_match(mailspec, 1, stage, stagename, &i, aa->aa_filename, &aa->aa_line,
+				acl_stati[response]);
+		}
 
 		return response;
 	}
@@ -1391,16 +1417,19 @@ acl_clear(void)
 	if (acl_tables)
 	{
 		sht_delete(acl_tables);
+		acl_tables = NULL;
 	}
 
 	if (acl_symbols)
 	{
 		sht_delete(acl_symbols);
+		acl_symbols = NULL;
 	}
 
 	if (acl_update_callbacks)
 	{
 		ll_delete(acl_update_callbacks, NULL);
+		acl_update_callbacks = NULL;
 	}
 
 	return;

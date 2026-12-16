@@ -10,20 +10,25 @@ sht_clear(sht_t *sht)
 	sht_record_t *sr;
 	ht_pos_t pos;
 
-	if (sht->sht_delete != NULL)
+	if (sht == NULL)
 	{
-		ht_start(sht->sht_ht, &pos);
-		while ((sr = ht_next(sht->sht_ht, &pos)) != NULL)
-		{
-			if (sr->sr_data != NULL)
-			{
-				sht->sht_delete(sr->sr_data);
-			}
-		}
+		return;
 	}
 
-	if (sht->sht_ht)
+	if (sht->sht_ht != NULL)
 	{
+		if (sht->sht_delete != NULL)
+		{
+			ht_start(sht->sht_ht, &pos);
+			while ((sr = ht_next(sht->sht_ht, &pos)) != NULL)
+			{
+				if (sr->sr_data != NULL)
+				{
+					sht->sht_delete(sr->sr_data);
+				}
+			}
+		}
+
 		ht_delete(sht->sht_ht);
 	}
 
@@ -133,10 +138,10 @@ sht_create(int buckets, sht_delete_t del)
 {
 	sht_t *sht = NULL;
 
-	sht = (sht_t *) malloc(sizeof (sht_t));
+	sht = (sht_t *) calloc(1, sizeof (sht_t));
 	if (sht == NULL)
 	{
-		log_sys_error("sht_create: malloc");
+		log_sys_error("sht_create: calloc");
 		goto error;
 	}
 
@@ -197,7 +202,13 @@ sht_lookup(sht_t *sht, char *key)
 {
 	sht_record_t *sr, lookup;
 
+	if (sht == NULL || sht->sht_ht == NULL || key == NULL)
+	{
+		return NULL;
+	}
+
 	lookup.sr_key = key;
+	lookup.sr_data = NULL;
 	sr = ht_lookup(sht->sht_ht, &lookup);
 	if (sr == NULL)
 	{
@@ -213,14 +224,20 @@ sht_remove(sht_t *sht, char *key)
 {
 	sht_record_t *sr, lookup;
 
+	if (sht == NULL || sht->sht_ht == NULL || key == NULL)
+	{
+		return;
+	}
+
 	lookup.sr_key = key;
+	lookup.sr_data = NULL;
 	sr = ht_lookup(sht->sht_ht, &lookup);
 	if (sr == NULL)
 	{
 		return;
 	}
 
-	if (sht->sht_delete)
+	if (sht->sht_delete && sr->sr_data != NULL)
 	{
 		sht->sht_delete(sr->sr_data);
 	}
@@ -234,7 +251,25 @@ sht_remove(sht_t *sht, char *key)
 int
 sht_replace(sht_t *sht, char *key, void *data)
 {
-	sht_remove(sht, key);
+	sht_record_t *sr, lookup;
+
+	if (sht == NULL || sht->sht_ht == NULL || key == NULL)
+	{
+		return -1;
+	}
+
+	lookup.sr_key = key;
+	lookup.sr_data = NULL;
+	sr = ht_lookup(sht->sht_ht, &lookup);
+	if (sr != NULL)
+	{
+		if (sht->sht_delete && sr->sr_data != NULL && sr->sr_data != data)
+		{
+			sht->sht_delete(sr->sr_data);
+		}
+		sr->sr_data = data;
+		return 0;
+	}
 
 	return sht_insert(sht, key, data);
 }

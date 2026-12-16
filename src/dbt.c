@@ -86,19 +86,21 @@ dbt_close(dbt_t *dbt)
 		return;
 	}
 
+	DBT_DB_CLOSE(dbt);
+
 	if ((dbt->dbt_driver->dd_flags & DBT_LOCK))
 	{
 		if(pthread_mutex_destroy(&dbt->dbt_mutex))
 		{
-			log_sys_error("dbt_close: ptrhead_mutex_destroy");
+			log_sys_error("dbt_close: pthread_mutex_destroy");
 		}
+		pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
 	}
-
-	DBT_DB_CLOSE(dbt);
 
 	if (dbt->dbt_scheme)
 	{
 		var_delete(dbt->dbt_scheme);
+		dbt->dbt_scheme = NULL;
 	}
 
 	dbt->dbt_open = 0;
@@ -176,15 +178,15 @@ dbt_db_set(dbt_t *dbt, var_t *record)
 		return -1;
 	}
 
-	if (dbt_sync)
-	{
-		client_sync(dbt, record);
-	}
-
 	r = dbt->dbt_driver->dd_set(dbt, record);
 	if (r < 0 && cf_dbt_fatal_errors)
 	{
 		log_die(EX_SOFTWARE, "fatal database error");
+	}
+
+	if (r == 0 && dbt_sync)
+	{
+		client_sync(dbt, record);
 	}
 
 	dbt_unlock(dbt);
@@ -424,7 +426,10 @@ dbt_db_load_into_table(dbt_t *dbt, var_t *table)
 		{
 			log_error("dbt_db_load_into_table: var_table_set_new "
 			    "failed");
-
+			if (record)
+			{
+				var_delete(record);
+			}
 			return -1;
 		}
 	}
@@ -443,6 +448,7 @@ dbt_register(char *name, dbt_t *dbt)
 {
 	var_t *config;
 	char *config_key;
+	VAR_INT_T *port = NULL;
 
 	config_key = dbt->dbt_config_key == NULL? name: dbt->dbt_config_key;
 
@@ -464,17 +470,19 @@ dbt_register(char *name, dbt_t *dbt)
 	}
 
 	/*
-	 * Fill configuration into dbt. CAVEAT: No real error checking. A bad
-	 * or incomplete configuration should be determined by the database
-	 * driver.
+	 * Fill configuration into dbt.
 	 */
-	if (vtable_dereference(config, "driver", &dbt->dbt_drivername,
+	vtable_dereference(config, "driver", &dbt->dbt_drivername,
 	    "path", &dbt->dbt_path, "host", &dbt->dbt_host,
-	    "port", &dbt->dbt_port, "user", &dbt->dbt_user,
+	    "port", &port, "user", &dbt->dbt_user,
 	    "pass", &dbt->dbt_pass, "database", &dbt->dbt_database,
-	    NULL) == -1)
+	    NULL);
+
+	dbt->dbt_port = port ? *port : 0;
+
+	if (dbt->dbt_drivername == NULL)
 	{
-		log_error("dbt_register: vtable_dereference failed");
+		log_error("dbt_register: missing driver for \"%s\"", name);
 		return -1;
 	}
 
@@ -501,8 +509,8 @@ dbt_register(char *name, dbt_t *dbt)
 
 	if (strlen(dbt->dbt_expire_field) == 0)
 	{
-		snprintf(dbt->dbt_expire_field, DBT_FIELD_MAX, "%s%s", dbt->dbt_name,
-			EXPIRE_SUFFIX);
+		snprintf(dbt->dbt_expire_field, sizeof dbt->dbt_expire_field,
+			"%s%s", dbt->dbt_name, EXPIRE_SUFFIX);
 	}
 
 	/*
@@ -518,6 +526,7 @@ dbt_register(char *name, dbt_t *dbt)
 	 * Store dbt in dbt_tables
 	 */
 	if (sht_insert(dbt_tables, name, dbt)) {
+		pthread_mutex_unlock(&dbt_janitor_mutex);
 		log_error("dbt_register: ht_insert failed");
 		return -1;
 	}
@@ -543,9 +552,9 @@ dbt_common_validate(dbt_t *dbt, var_t *record)
 	expire = vlist_record_get(record, dbt->dbt_expire_field);
 	if (expire == NULL)
 	{
-		log_die(EX_SOFTWARE, "dbt_common_vaildate: table \"%s\" must "
+		log_die(EX_SOFTWARE, "dbt_common_validate: table \"%s\" must "
 		    "set %s_expire to use dbt_common_validate", dbt->dbt_name,
-		    dbt->dbt_name, dbt->dbt_name);
+		    dbt->dbt_name);
 	}
 
 	/*
@@ -702,16 +711,17 @@ dbt_janitor(void *arg)
 	time_t now;
 	dbt_t *dbt;
 	int deleted;
-	unsigned long schedule;
+	time_t schedule;
+	int has_schedule;
 	struct timespec	ts;
 	int r;
 	ht_pos_t pos;
 	char log_message[BUFLEN];
 	int log_len;
 
-	log_debug("dbt_janitor: janitor thread running");
+	(void) arg;
 
-	dbt_janitor_running = 1;
+	log_debug("dbt_janitor: janitor thread running");
 
 	if (pthread_mutex_lock(&dbt_janitor_mutex))
 	{
@@ -724,7 +734,7 @@ dbt_janitor(void *arg)
 		if (util_now(&ts))
 		{
 			log_error("dbt_janitor: util_now failed");
-			return NULL;
+			break;
 		}
 
 		/*
@@ -771,14 +781,18 @@ dbt_janitor(void *arg)
 
 			if (deleted > 0)
 			{
-				log_len += snprintf(log_message + log_len,
-					sizeof log_message - log_len, " %s=%d",
+				int written = snprintf(log_message + log_len,
+					sizeof log_message - (size_t) log_len, " %s=%d",
 					dbt->dbt_name, deleted);
-				if (log_len >= sizeof log_message)
+				if (written < 0 || (size_t) (log_len + written) >= sizeof log_message)
 				{
 					log_error("dbt_janitor: log buffer exhausted");
 					log_len = 0;
 					log_message[0] = 0;
+				}
+				else
+				{
+					log_len += written;
 				}
 			}
 
@@ -798,7 +812,8 @@ dbt_janitor(void *arg)
 		/*
 		 * Schedule next run
 		 */
-		schedule = 0xffffffff;
+		has_schedule = 0;
+		schedule = 0;
 
 		sht_start(dbt_tables, &pos);
 		while ((dbt = sht_next(dbt_tables, &pos)))
@@ -808,22 +823,23 @@ dbt_janitor(void *arg)
 				continue;
 			}
 
-			if (dbt->dbt_cleanup_schedule < schedule)
+			if (!has_schedule || dbt->dbt_cleanup_schedule < schedule)
 			{
 				schedule = dbt->dbt_cleanup_schedule;
+				has_schedule = 1;
 			}
 		}
 
 		/*
-		 * Happens only if no table is registed
+		 * Happens only if no table is registered
 		 */
-		if (schedule == 0xffffffff)
+		if (!has_schedule)
 		{
 			schedule = now + 1;
 		}
 
-		log_debug("dbt_janitor: sleeping for %lu seconds",
-		    schedule - now);
+		log_debug("dbt_janitor: sleeping for %ld seconds",
+		    (long) (schedule - now));
 
 		ts.tv_sec = schedule;
 
@@ -884,17 +900,19 @@ dbt_open_database(dbt_t *dbt)
 	{
 		if(pthread_mutexattr_init(&dbt->dbt_mutexattr))
 		{
-			log_error("dbt_open_database: ptrhead_mutexattr_init failed");
+			log_error("dbt_open_database: pthread_mutexattr_init failed");
 			return -1;
 		}
 		if(pthread_mutexattr_settype(&dbt->dbt_mutexattr, PTHREAD_MUTEX_RECURSIVE))
 		{
-			log_error("dbt_open_database: ptrhead_mutexattr_settype failed");
+			pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
+			log_error("dbt_open_database: pthread_mutexattr_settype failed");
 			return -1;
 		}
 		if(pthread_mutex_init(&dbt->dbt_mutex, &dbt->dbt_mutexattr))
 		{
-			log_error("dbt_open_database: ptrhead_mutex_init failed");
+			pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
+			log_error("dbt_open_database: pthread_mutex_init failed");
 			return -1;
 		}
 	}
@@ -906,6 +924,11 @@ dbt_open_database(dbt_t *dbt)
 
 	if (dbt->dbt_driver->dd_open(dbt))
 	{
+		if ((dd->dd_flags & DBT_LOCK))
+		{
+			pthread_mutex_destroy(&dbt->dbt_mutex);
+			pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
+		}
 		log_error("dbt_open_database: can't open \"%s\"",
 			dbt->dbt_name);
 		return -1;
@@ -946,8 +969,15 @@ dbt_open_databases(void)
 	/*
 	 * Start table janitor thread
 	 */
+	pthread_mutex_lock(&dbt_janitor_mutex);
+	dbt_janitor_running = 1;
+	pthread_mutex_unlock(&dbt_janitor_mutex);
+
 	if (util_thread_create(&dbt_janitor_thread, dbt_janitor, NULL))
 	{
+		pthread_mutex_lock(&dbt_janitor_mutex);
+		dbt_janitor_running = 0;
+		pthread_mutex_unlock(&dbt_janitor_mutex);
 		log_die(EX_SOFTWARE, "dbt_init: util_thread_create failed");
 	}
 
@@ -1014,8 +1044,10 @@ dbt_init(int start_threads)
 
 
 void
-dbt_clear()
+dbt_clear(void)
 {
+	int was_running = 0;
+
 	if (dbt_threads_running)
 	{
 		dbt_threads_running = 0;
@@ -1024,36 +1056,42 @@ dbt_clear()
 		server_clear();
 	}
 
+	if (pthread_mutex_lock(&dbt_janitor_mutex))
+	{
+		log_sys_error("dbt_janitor_clear: pthread_mutex_lock");
+	}
+
 	if (dbt_janitor_running)
 	{
-		if (pthread_mutex_lock(&dbt_janitor_mutex))
-		{
-			log_sys_error("dbt_janitor_clear: pthread_mutex_lock");
-		}
-
+		was_running = 1;
 		dbt_janitor_running = 0;
 
 		if (pthread_cond_signal(&dbt_janitor_cond))
 		{
 			log_sys_error("dbt_janitor_clear: pthread_cond_signal");
 		}
+	}
 
-		if (pthread_mutex_unlock(&dbt_janitor_mutex))
-		{
-			log_sys_error("dbt_janitor_clear: pthread_mutex_unlock");
-		}
+	if (pthread_mutex_unlock(&dbt_janitor_mutex))
+	{
+		log_sys_error("dbt_janitor_clear: pthread_mutex_unlock");
+	}
 
+	if (was_running)
+	{
 		util_thread_join(dbt_janitor_thread);
 	}
 
 	if (dbt_tables)
 	{
 		sht_delete(dbt_tables);
+		dbt_tables = NULL;
 	}
 
 	if (dbt_drivers)
 	{
 		sht_delete(dbt_drivers);
+		dbt_drivers = NULL;
 	}
 
 	return;
@@ -1075,24 +1113,30 @@ int
 dbt_dump_record(dbt_t *dbt, var_t *record)
 {
 	char buffer[BUFLEN];
+	char *p;
 	int len;
+
+	(void) dbt;
 
 	len = var_dump_data(record, buffer, sizeof buffer);
 	if (len == -1)
 	{
+		dbt_dump_buffer_size = -1;
 		return -1;
 	}
 
-	*dbt_dump_buffer = realloc(*dbt_dump_buffer, dbt_dump_buffer_size + len + 2);
-	if (*dbt_dump_buffer == NULL)
+	p = realloc(*dbt_dump_buffer, (size_t) (dbt_dump_buffer_size + len + 2));
+	if (p == NULL)
 	{
 		log_sys_error("dbt_dump_record: realloc");
+		dbt_dump_buffer_size = -1;
 		return -1;
 	}
+	*dbt_dump_buffer = p;
 
-	snprintf(*dbt_dump_buffer + dbt_dump_buffer_size, len + 2, "%s\n", buffer);
+	snprintf(*dbt_dump_buffer + dbt_dump_buffer_size, (size_t) (len + 2), "%s\n", buffer);
 
-	// Add the record an a trailing newline
+	// Add the record and a trailing newline
 	dbt_dump_buffer_size += len + 1;
 
 	return 0;
@@ -1102,6 +1146,7 @@ int
 dbt_dump(char **dump, char *tablename)
 {
 	dbt_t *table;
+	int result;
 
 	table = dbt_lookup(tablename);
 	if (table == NULL)
@@ -1132,7 +1177,10 @@ dbt_dump(char **dump, char *tablename)
 	dbt_dump_buffer = dump;
 	dbt_dump_buffer_size = 0;
 
-	dbt_db_walk(table, (dbt_db_callback_t) dbt_dump_record);
+	if (dbt_db_walk(table, (dbt_db_callback_t) dbt_dump_record))
+	{
+		dbt_dump_buffer_size = -1;
+	}
 
 	if (dbt_dump_buffer_size == -1)
 	{
@@ -1148,12 +1196,14 @@ dbt_dump(char **dump, char *tablename)
 	}
 
 error:
+	result = dbt_dump_buffer_size;
+
 	if (pthread_mutex_unlock(&dbt_dump_mutex))
 	{
 		log_sys_error("dbt_dump: pthread_mutex_unlock");
 	}
 
-	return dbt_dump_buffer_size;
+	return result;
 }
 
 #ifdef DEBUG
@@ -1175,8 +1225,8 @@ typedef struct dbt_test_record {
 	VAR_INT_T       tr_int_value;
 	VAR_FLOAT_T     tr_float_value;
 	char            tr_string_value[20];
-	char            tr_blob1_raw[256];
-	char            tr_blob2_raw[256];
+	blob_t          tr_blob1_raw[32];
+	blob_t          tr_blob2_raw[32];
 	blob_t         *tr_blob1;
 	blob_t         *tr_blob2;
 	var_sockaddr_t  tr_sockaddr_value;
@@ -1200,14 +1250,14 @@ dbt_test_record(dbt_test_record_t *tr, var_t *scheme, int n, int expire)
 	snprintf(tr->tr_string_key, 19, "KEY: %d", n);
 	sin = (struct sockaddr_in *) &tr->tr_sockaddr_key;
 	sin->sin_family = AF_INET;
-	sin->sin_addr.s_addr = (n * 0x01010101);
+	sin->sin_addr.s_addr = ((uint32_t) n * 0x01010101U);
 
 	tr->tr_int_value = n;
 	tr->tr_float_value = n * 0.5;
 	snprintf(tr->tr_string_value, 19, "VALUE: %d", n);
 	sin = (struct sockaddr_in *) &tr->tr_sockaddr_value;
 	sin->sin_family = AF_INET;
-	sin->sin_addr.s_addr = (n * 0x01010101);
+	sin->sin_addr.s_addr = ((uint32_t) n * 0x01010101U);
 
 	char *text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 	blob_init(tr->tr_blob1_raw, sizeof tr->tr_blob1_raw, (void *) &n, sizeof n);
@@ -1253,12 +1303,16 @@ dbt_test_stage1(int n)
 	TEST_ASSERT(var_dump(record1, rec1_str, sizeof rec1_str) > 0);
 	TEST_ASSERT(var_dump(record2, rec2_str, sizeof rec2_str) > 0);
 
-	// Add record strings to test hash table (used in stage 2).
-	pthread_mutex_lock(&dbt_test_mutex);
-	TEST_ASSERT(sht_insert(&dbt_test_ht, rec1_str, rec1_str) == 0);
-	TEST_ASSERT(sht_insert(&dbt_test_ht, rec2_str, rec2_str) == 0);
-	//printf("1: %s\n2: %s\n\n", rec1_str, rec2_str);
-	pthread_mutex_unlock(&dbt_test_mutex);
+	// Add heap-allocated record strings to test hash table (used in stage 2).
+	{
+		char *k1 = strdup(rec1_str);
+		char *k2 = strdup(rec2_str);
+		TEST_ASSERT(k1 != NULL && k2 != NULL);
+		pthread_mutex_lock(&dbt_test_mutex);
+		TEST_ASSERT(sht_insert(&dbt_test_ht, k1, k1) == 0);
+		TEST_ASSERT(sht_insert(&dbt_test_ht, k2, k2) == 0);
+		pthread_mutex_unlock(&dbt_test_mutex);
+	}
 
 	// Lookup record
 	lookup = vlist_record(dbt_test_scheme, &tr1.tr_int_key, &tr1.tr_float_key,
@@ -1280,15 +1334,33 @@ dbt_test_stage1(int n)
 		var_delete(result);
 		result = NULL;
 
-		// Update
-		TEST_ASSERT(dbt_db_set(&dbt_test_table, record1) == 0);
-		TEST_ASSERT(dbt_db_sync(&dbt_test_table) == 0);
-		TEST_ASSERT(dbt_db_get(&dbt_test_table, lookup, &result) == 0);
-		TEST_ASSERT(result != NULL);
-		TEST_ASSERT(var_dump(result, rec_match, sizeof rec_match) > 0);
-		TEST_ASSERT(strcmp(rec1_str, rec_match) == 0);
-		var_delete(result);
-		result = NULL;
+		// Update with actually modified value & literal "null" string
+		{
+			var_t *v_int = vlist_record_lookup(record1, "test_int");
+			var_t *v_str = vlist_record_lookup(record1, "test_string");
+			VAR_INT_T orig_int = *(VAR_INT_T *) v_int->v_data;
+			char *orig_str = v_str->v_data;
+			VAR_INT_T new_int = orig_int + 777;
+			char updated_str[BUFLEN];
+
+			*(VAR_INT_T *) v_int->v_data = new_int;
+			v_str->v_data = "null";
+			TEST_ASSERT(var_dump(record1, updated_str, sizeof updated_str) > 0);
+
+			TEST_ASSERT(dbt_db_set(&dbt_test_table, record1) == 0);
+			TEST_ASSERT(dbt_db_sync(&dbt_test_table) == 0);
+			TEST_ASSERT(dbt_db_get(&dbt_test_table, lookup, &result) == 0);
+			TEST_ASSERT(result != NULL);
+			TEST_ASSERT(var_dump(result, rec_match, sizeof rec_match) > 0);
+			TEST_ASSERT(strcmp(updated_str, rec_match) == 0);
+			TEST_ASSERT(strcmp((char *) vlist_record_get(result, "test_string"), "null") == 0);
+			var_delete(result);
+			result = NULL;
+
+			// Restore original values
+			*(VAR_INT_T *) v_int->v_data = orig_int;
+			v_str->v_data = orig_str;
+		}
 
 		// Delete
 		TEST_ASSERT(dbt_db_del(&dbt_test_table, lookup) == 0);
@@ -1400,16 +1472,19 @@ dbt_test_init(char *config_key, char *driver, int run_stage2)
 		dbt_test_time = time(NULL);
 
 		// Recordlist for db_walk testing
-		sht_init(&dbt_test_ht, 1024, NULL);
+		sht_init(&dbt_test_ht, 1024, free);
 	}
 
 	++dbt_test_stage;
 
-	// Init dbt_test_table
+	// Reset and init dbt_test_table cleanly between drivers
+	memset(&dbt_test_table, 0, sizeof dbt_test_table);
 	dbt_test_table.dbt_scheme = dbt_test_scheme;
 	dbt_test_table.dbt_validate = dbt_common_validate;
 	dbt_test_table.dbt_config_key = config_key;
 	dbt_test_table.dbt_cleanup_schedule = dbt_test_time;
+	snprintf(dbt_test_table.dbt_expire_field,
+		sizeof dbt_test_table.dbt_expire_field, "test_expire");
 
 	// Init prerequisites
 	cf_init();
@@ -1419,16 +1494,37 @@ dbt_test_init(char *config_key, char *driver, int run_stage2)
 	module_init(0, driver, NULL);
 
 	// Register test table
-	dbt_register("test", &dbt_test_table);
+	TEST_ASSERT(dbt_register("test", &dbt_test_table) == 0);
 
 	// Set dbt_sync to 0 to avoid calling client_sync
 	dbt_sync = 0;
 
 	// Open database
-	dbt_open_database(&dbt_test_table);
+	TEST_ASSERT(dbt_open_database(&dbt_test_table) == 0);
 
-	// Clean table
-	dbt_janitor_cleanup(time(NULL), &dbt_test_table);
+	// Clean any stale rows & verify expiration actually deletes expired records
+	if (dbt_test_stage == 1)
+	{
+		dbt_test_record_t tr_exp;
+		var_t *rec_exp;
+		var_t *res_exp = NULL;
+
+		dbt_janitor_cleanup(time(NULL) + 86400, &dbt_test_table);
+
+		rec_exp = dbt_test_record(&tr_exp, dbt_test_scheme, 999999, -60);
+		TEST_ASSERT(rec_exp != NULL);
+		TEST_ASSERT(dbt_db_set(&dbt_test_table, rec_exp) == 0);
+		TEST_ASSERT(dbt_db_get(&dbt_test_table, rec_exp, &res_exp) == 0);
+		TEST_ASSERT(res_exp != NULL);
+		var_delete(res_exp);
+		res_exp = NULL;
+
+		dbt_test_table.dbt_cleanup_schedule = time(NULL) - 1;
+		dbt_janitor_cleanup(time(NULL), &dbt_test_table);
+		TEST_ASSERT(dbt_db_get(&dbt_test_table, rec_exp, &res_exp) == 0);
+		TEST_ASSERT(res_exp == NULL);
+		var_delete(rec_exp);
+	}
 
 	return 0;
 }

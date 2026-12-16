@@ -1,5 +1,7 @@
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
 #include <mopher.h>
@@ -77,16 +79,72 @@ static VAR_INT_T p0f_const_values[] = { P0F_STATUS_OK, P0F_STATUS_NOMATCH, P0F_S
 
 static pthread_mutex_t	p0f_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-int
+static int
+p0f_write_all(int sock, const void *buf, size_t len)
+{
+	const unsigned char *p = buf;
+	size_t left = len;
+
+	while (left > 0)
+	{
+		ssize_t n = send(sock, p, left, MSG_NOSIGNAL);
+		if (n < 0)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			return -1;
+		}
+		if (n == 0)
+		{
+			return -1;
+		}
+		p += n;
+		left -= (size_t) n;
+	}
+
+	return 0;
+}
+
+static int
+p0f_read_all(int sock, void *buf, size_t len)
+{
+	unsigned char *p = buf;
+	size_t left = len;
+
+	while (left > 0)
+	{
+		ssize_t n = read(sock, p, left);
+		if (n < 0)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			return -1;
+		}
+		if (n == 0)
+		{
+			return -1;
+		}
+		p += n;
+		left -= (size_t) n;
+	}
+
+	return 0;
+}
+
+static int
 p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 {
 	struct p0f_api_query q;
 	struct p0f_api_response r;
-	int sock = 0;
+	int sock = -1;
+	int locked = 0;
 	var_sockaddr_t *addr;
 	struct sockaddr_in *sin;
 	struct sockaddr_in6 *sin6;
-	int n;
 	int rcode = -1;
 
 	VAR_INT_T status;
@@ -138,7 +196,7 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 
 	memset(&q, 0, sizeof q);
 
-	switch (sin->sin_family)
+	switch (addr->ss_family)
 	{
 	case AF_INET:
 		memcpy(q.addr, &sin->sin_addr.s_addr, sizeof sin->sin_addr.s_addr);
@@ -163,6 +221,7 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 		log_error("p0f_query: pthread_mutex_lock failed");
 		goto exit;
 	}
+	locked = 1;
 
 	sock = sock_connect_config("p0f_socket");
 	if (sock == -1)
@@ -171,22 +230,30 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 		goto exit;
 	}
 
-	n = write(sock, &q, sizeof(struct p0f_api_query));
-	if (n != sizeof(struct p0f_api_query))
+	if (p0f_write_all(sock, &q, sizeof(struct p0f_api_query)))
 	{
 		log_sys_error("p0f_query: write failed");
 		goto exit;
 	}
 
-	n = read(sock, &r, sizeof(struct p0f_api_response));
-	if (n != sizeof(struct p0f_api_response))
+	if (p0f_read_all(sock, &r, sizeof(struct p0f_api_response)))
 	{
 		log_sys_error("p0f_query: read failed");
 		goto exit;
 	}
 	
 	close(sock);
-	sock = 0;
+	sock = -1;
+	pthread_mutex_unlock(&p0f_mutex);
+	locked = 0;
+
+	/* Guarantee NUL termination for all response strings */
+	r.os_name[P0F_STR_MAX] = '\0';
+	r.os_flavor[P0F_STR_MAX] = '\0';
+	r.http_name[P0F_STR_MAX] = '\0';
+	r.http_flavor[P0F_STR_MAX] = '\0';
+	r.link_type[P0F_STR_MAX] = '\0';
+	r.language[P0F_STR_MAX] = '\0';
 
 	if (r.magic != P0F_RESP_MAGIC)
 	{
@@ -201,9 +268,10 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 		goto exit;
 		
 	case P0F_STATUS_NOMATCH:
-		log_error("p0f_query: no matching host in p0f cache");
-		rcode = 0;
-		goto exit;
+		log_debug("p0f_query: no matching host in p0f cache");
+		status = r.status;
+		statusp = &status;
+		goto set_attrs;
 
 	default:
 		break;
@@ -224,13 +292,13 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 		os_namep = r.os_name;
 		os_flavorp = r.os_flavor;
 
-         	os_generic = r.os_match_q & P0F_MATCH_GENERIC;
+		os_generic = (r.os_match_q & P0F_MATCH_GENERIC) ? 1 : 0;
 		os_genericp = &os_generic;
 
-         	os_fuzzy = r.os_match_q & P0F_MATCH_FUZZY;
+		os_fuzzy = (r.os_match_q & P0F_MATCH_FUZZY) ? 1 : 0;
 		os_fuzzyp = &os_fuzzy;
 
-		log_message(LOG_ERR, attrs, "p0f: %s %s generic=%d fuzzy=%d",
+		log_message(LOG_ERR, attrs, "p0f: %s %s generic=%ld fuzzy=%ld",
 			os_namep, os_flavorp, os_generic, os_fuzzy);
 	}
 
@@ -295,6 +363,7 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 		distancep = &distance;
 	}
 
+set_attrs:
 	if (vtable_setv(attrs,
 		VT_INT,		P0F_S_STATUS,		statusp,		VF_KEEPNAME | VF_COPYDATA,
 		VT_INT,		P0F_S_FIRST_SEEN,	first_seenp,		VF_KEEPNAME | VF_COPYDATA,
@@ -325,12 +394,15 @@ p0f_query(milter_stage_t stage, char *name, var_t *attrs)
 	rcode = 0;
 
 exit:
-	if (sock)
+	if (sock >= 0)
 	{
 		close(sock);
 	}
 
-	pthread_mutex_unlock(&p0f_mutex);
+	if (locked)
+	{
+		pthread_mutex_unlock(&p0f_mutex);
+	}
 
 	return rcode;
 }
@@ -348,7 +420,7 @@ p0f_init(void)
 	}
 
 	// Constants
-	for (p = p0f_const_keys, i = p0f_const_values; *p && *i; ++p, ++i)
+	for (p = p0f_const_keys, i = p0f_const_values; *p; ++p, ++i)
 	{
 		acl_constant_register(VT_INT, *p, i, VF_KEEP);
 	}

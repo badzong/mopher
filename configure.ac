@@ -6,10 +6,12 @@ AC_CONFIG_SRCDIR([src])
 AC_CONFIG_HEADERS([config.h])
 
 # Checks for programs.
+AC_USE_SYSTEM_EXTENSIONS
 AC_PROG_YACC
 AC_PROG_CC
-AC_PROG_LEX
+AC_PROG_LEX([noyywrap])
 AC_PROG_MAKE_SET
+AC_PATH_PROG([PKG_CONFIG], [pkg-config])
 
 
 # check for install
@@ -171,33 +173,30 @@ fi
 
 # Check for MongoDB support
 AC_ARG_WITH([mongodb], AS_HELP_STRING([--with-mongodb], [build with MongoDB support]))
-AC_CHECK_LIB([mongoc], [mongoc_init], [have_mongoc="yes"], [have_mongoc="no"])
-AC_CHECK_LIB([bson], [bson_init], [have_bson="yes"], [have_bson="no"])
-AC_CHECK_HEADERS([mongoc.h], [have_mongoc_h=yes], [have_mongoc_h=no])
-AC_CHECK_HEADERS([bson.h], [have_bson_h=yes], [have_bson_h=no])
-
-if test "$have_mongoc" = "yes" -a   \
-	"$have_bson" = "yes" -a     \
-	"$have_mongoc_h" = "yes" -a \
-	"$have_bson_h" = "yes"
+have_mongodb=no
+MONGOC_CFLAGS=
+MONGOC_LIBS=
+if test -n "$PKG_CONFIG" && "$PKG_CONFIG" --exists libmongoc-1.0
 then
   have_mongodb=yes
-else
-  have_mongodb=no
+  MONGOC_CFLAGS=`"$PKG_CONFIG" --cflags libmongoc-1.0`
+  MONGOC_LIBS=`"$PKG_CONFIG" --libs libmongoc-1.0`
 fi
 
 AS_IF(
   [test -z "$with_mongodb"], [with_mongodb="$have_mongodb"],
   [test "$with_mongodb" = "yes" -a "$have_mongodb" = "no"],
-    AC_MSG_FAILURE([libmongoc or libbson failed (--without-mongodb to disable)])
+    AC_MSG_FAILURE([libmongoc-1.0 failed (--without-mongodb to disable)])
 )
 
 if test "$with_mongodb" = "yes"
 then
   MOD_DB_MONGODB="mongodb.so"
   AC_SUBST([MOD_DB_MONGODB])
+  AC_SUBST([MONGOC_CFLAGS])
+  AC_SUBST([MONGOC_LIBS])
   AC_DEFINE([WITH_MOD_MONGODB])
-  MOD_LIBS="$MOD_LIBS -lmongoc -lbson"
+  MOD_LIBS="$MOD_LIBS $MONGOC_LIBS"
 fi
 
 

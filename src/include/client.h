@@ -16,6 +16,6 @@ typedef struct client {
 
 int client_send(client_t *c, var_t *record);
 int client_sync(dbt_t *dbt, var_t *record);
-int client_init();
+int client_init(void);
 void client_clear(void);
 #endif /* _CLIENT_H_ */

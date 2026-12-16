@@ -29,11 +29,11 @@ typedef struct ht {
 	ht_hash_t		  ht_hash;
 	ht_match_t		  ht_match;
 	ht_delete_t		  ht_delete;
-	int			  ht_head;
+	hash_t			  ht_head;
 } ht_t;
 
 typedef struct ht_pos {
-	int			  htp_bucket;
+	hash_t			  htp_bucket;
 	ht_record_t		 *htp_record;
 } ht_pos_t;
 
@@ -53,6 +53,10 @@ void ht_dump(ht_t *ht, void (*print_data)(void *data));
 int ht_walk(ht_t *ht, int (*callback)(void *data));
 void * ht_next(ht_t *ht, ht_pos_t *pos);
 
+#ifdef DEBUG
+void ht_test(int n);
+#endif
+
 /*
  * Macros
  */
@@ -62,7 +66,7 @@ void * ht_next(ht_t *ht, ht_pos_t *pos);
 /*
  * Calculate percental load/collision factors
  */
-#define HT_LOADFACTOR(ht)	((float) 100 / (float) (ht)->ht_buckets * (float) (ht)->ht_records)
-#define HT_COLLFACTOR(ht)	((float) 100 / (float) (ht)->ht_records * (float) (ht)->ht_collisions)
+#define HT_LOADFACTOR(ht)	((ht)->ht_buckets ? ((float) 100 / (float) (ht)->ht_buckets * (float) (ht)->ht_records) : 0.0f)
+#define HT_COLLFACTOR(ht)	((ht)->ht_records ? ((float) 100 / (float) (ht)->ht_records * (float) (ht)->ht_collisions) : 0.0f)
 
 #endif /* _HT_H_ */

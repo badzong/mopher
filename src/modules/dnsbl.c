@@ -1,11 +1,10 @@
+#include <config.h>
+
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-
-#define __USE_GNU
 #include <netdb.h>
-
 #include <arpa/inet.h>
 #include <stdlib.h>
 
@@ -29,15 +28,18 @@ dnsbl_register(char *name, char *domain)
 	return 0;
 }
 
-int
+static int
 dnsbl_list(milter_stage_t stage, char *name, var_t *attrs)
 {
 	var_t *list;
 
+	(void) stage;
+	(void) name;
+
 	list = vtable_list_get(attrs, DNSBL_NAME);
 	if (list == NULL)
 	{
-		log_error("dnsbl_query: vtable_list_get failed");
+		log_error("dnsbl_list: vtable_list_get failed");
 		return -1;
 	}
 
@@ -45,111 +47,76 @@ dnsbl_list(milter_stage_t stage, char *name, var_t *attrs)
 }
 
 static int
-dnsbl_ipv6_query(char *buffer, int size, char *addr, char *domain)
+dnsbl_ipv6_query(char *buffer, int size, const struct in6_addr *in6, const char *domain)
 {
-	static const char zeroes[] = "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.";
-	int len;
-	char *p, *end;
-	int byte = 0;
-	int blocks;
+	static const char hex[] = "0123456789abcdef";
+	size_t dlen;
+	int i, pos = 0;
+	int has_dot;
 
-	len = strlen(zeroes) + strlen(domain) + 1;
-	if (size < len)
+	if (buffer == NULL || in6 == NULL || domain == NULL || size <= 0)
+	{
+		return -1;
+	}
+
+	dlen = strlen(domain);
+	has_dot = (dlen > 0 && domain[dlen - 1] == '.');
+	/* 32 nibbles * 2 ("x.") = 64 + domain + optional trailing '.' + NUL */
+	if (64 + dlen + (has_dot ? 1 : 2) > (size_t) size)
 	{
 		log_error("dnsbl_ipv6_query: buffer exhausted");
 		return -1;
 	}
 
-	end = addr + strlen(addr) - 1;
-
-	// Count colons to calculate missing blocks
-	for (blocks = 0, p = addr; (p = strchr(p, ':')); ++blocks, ++p);
-
-	if (addr[0] == ':')
+	for (i = 15; i >= 0; --i)
 	{
-		--blocks;
-	}
-	if (*end == ':')
-	{
-		--blocks;
+		unsigned char b = in6->s6_addr[i];
+		buffer[pos++] = hex[b & 0x0f];
+		buffer[pos++] = '.';
+		buffer[pos++] = hex[(b >> 4) & 0x0f];
+		buffer[pos++] = '.';
 	}
 
-	// All missing bytes are zero
-	strcpy(buffer, zeroes);
-	strcat(buffer, domain);
-
-	for (p = end; p >= addr; --p)
+	memcpy(buffer + pos, domain, dlen);
+	pos += (int) dlen;
+	if (!has_dot)
 	{
-		// Transcribe regular byte
-		if (*p != ':')
-		{
-			*(buffer + (byte * 2)) = *p;
-			++byte;
-
-			continue;
-		}
-
-		// Colon found. Calculate missing bytes
-		if (byte % 4)
-		{
-			byte += 4 - (byte % 4);
-		}
-
-		// Double colon. Calculate missing blocks
-		if (*(p - 1) == ':')
-		{
-			byte += (8 - blocks) * 4;
-			--p;
-		}
+		buffer[pos++] = '.';
 	}
-
-	util_tolower(buffer);
+	buffer[pos] = '\0';
 
 	return 0;
 }
 
 static int
-dnsbl_ipv4_query(char *buffer, int size, char *addr, char *domain)
+dnsbl_ipv4_query(char *buffer, int size, const struct in_addr *in4, const char *domain)
 {
-	char addrbytes[16];
-	char *b[4];
-	char *p;
-	int i, n;
+	const unsigned char *b;
+	size_t dlen;
+	int has_dot;
+	int n;
 
-	if (strlen(addr) + 1 > sizeof addrbytes)
+	if (buffer == NULL || in4 == NULL || domain == NULL || size <= 0)
 	{
-		log_error("dbsbl_ipv4_query: buffer exhausted");
 		return -1;
 	}
-	strcpy(addrbytes, addr);
-		
-	/*
-	 * Split the address bytes
-	 */
-	for(i = 0, p = addrbytes; i < 4 && p != NULL; p = strchr(p, '.'), ++i)
-	{
-		if(*p == '.')
-		{
-			*p++ = 0;
-		}
 
-		b[i] = p;
-	}
+	b = (const unsigned char *) &in4->s_addr;
+	dlen = strlen(domain);
+	has_dot = (dlen > 0 && domain[dlen - 1] == '.');
 
-	/*
-	 * Build query string
-	 */
-	n = snprintf(buffer, size, "%s.%s.%s.%s.%s", b[3], b[2], b[1], b[0], domain);
-	if (n >= size)
+	n = snprintf(buffer, (size_t) size, "%u.%u.%u.%u.%s%s",
+		b[3], b[2], b[1], b[0], domain, has_dot ? "" : ".");
+	if (n < 0 || n >= size)
 	{
-		log_error("dbsbl_ipv4_query: buffer exhausted");
+		log_error("dnsbl_ipv4_query: buffer exhausted");
 		return -1;
 	}
 
 	return 0;
 }
 
-int
+static int
 dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 {
 	char *domain;
@@ -163,7 +130,10 @@ dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 	int e;
 
 	// Make sure dnsbl list exists
-	dnsbl_list(stage, name, attrs);
+	if (dnsbl_list(stage, name, attrs))
+	{
+		return -1;
+	}
 
 	domain = sht_lookup(dnsbl_table, name);
 	if (domain == NULL)
@@ -180,7 +150,7 @@ dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 	}
 
 	/*
-         * Address not set. See milter_connect for details.
+	 * Address not set. See milter_connect for details.
 	 */
 	if (addr == NULL)
 	{
@@ -188,7 +158,7 @@ dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 
 		if (vtable_set_new(attrs, VT_ADDR, name, NULL, VF_COPYNAME))
 		{
-			log_error("dnsbl_query: vtable_setv failed");
+			log_error("dnsbl_query: vtable_set_new failed");
 			goto error;
 		}
 
@@ -197,22 +167,33 @@ dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 
 	if (addr->ss_family == AF_INET6)
 	{
-		if (dnsbl_ipv6_query(query, sizeof query, hostaddr_str, domain))
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) addr;
+		if (dnsbl_ipv6_query(query, sizeof query, &sin6->sin6_addr, domain))
 		{
 			log_error("dnsbl_query: dnsbl_ipv6_query failed");
 			goto error;
 		}
 	}
-	else
+	else if (addr->ss_family == AF_INET)
 	{
-		if (dnsbl_ipv4_query(query, sizeof query, hostaddr_str, domain))
+		struct sockaddr_in *sin = (struct sockaddr_in *) addr;
+		if (dnsbl_ipv4_query(query, sizeof query, &sin->sin_addr, domain))
 		{
 			log_error("dnsbl_query: dnsbl_ipv4_query failed");
 			goto error;
 		}
 	}
+	else
+	{
+		log_debug("dnsbl_query: unsupported address family %d", addr->ss_family);
+		if (vtable_set_new(attrs, VT_ADDR, name, NULL, VF_COPYNAME))
+		{
+			goto error;
+		}
+		return 0;
+	}
 
-	bzero(&hints, sizeof(hints));
+	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_DGRAM;
 
@@ -242,17 +223,26 @@ dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 
 		if (vtable_set_new(attrs, VT_ADDR, name, NULL, VF_COPYNAME))
 		{
-			log_error("dnsbl_query: vtable_setv failed");
+			log_error("dnsbl_query: vtable_set_new failed");
 			goto error;
 		}
 	}
-
 	else
 	{
+		struct sockaddr_storage hit_ss;
+
+		memset(&hit_ss, 0, sizeof hit_ss);
+		if (ai->ai_addrlen > sizeof hit_ss)
+		{
+			log_error("dnsbl_query: invalid ai_addrlen");
+			goto error;
+		}
+		memcpy(&hit_ss, ai->ai_addr, ai->ai_addrlen);
+
 		/*
 		 * Hit: Copy first address
 		 */
-		data = util_hostaddr((struct sockaddr_storage *) ai->ai_addr);
+		data = util_hostaddr(&hit_ss);
 		if (data == NULL)
 		{
 			log_error("dnsbl_query: util_hostaddr failed");
@@ -267,22 +257,24 @@ dnsbl_query(milter_stage_t stage, char *name, var_t *attrs)
 		}
 
 		log_message(LOG_ERR, attrs, "dnsbl_query: addr=%s dnsbl=%s "
-		    "result=%s", hostaddr_str, domain, resultstr);
+		    "result=%s", hostaddr_str ? hostaddr_str : "(null)", domain, resultstr);
 
 		free(resultstr);
+		resultstr = NULL;
 
-		// Set named symbol
+		// Set named symbol (transfers ownership of data on success)
 		if (vtable_set_new(attrs, VT_ADDR, name, data, VF_COPYNAME))
 		{
-			log_error("dnsbl_query: vtable_setv failed");
+			log_error("dnsbl_query: vtable_set_new failed");
 			goto error;
 		}
+		data = NULL;
 
 		// Append name to dnsbl list
 		if (vtable_list_append_new(attrs, VT_STRING, DNSBL_NAME,
-			name, VF_KEEP))
+			name, VF_COPY))
 		{
-			log_error("dnsbl_query: vtable_append_new failed");
+			log_error("dnsbl_query: vtable_list_append_new failed");
 			goto error;
 		}
 	}
@@ -303,7 +295,7 @@ error:
 
 	if (resultstr)
 	{
-		free(hostaddr_str);
+		free(resultstr);
 	}
 
 	if (ai)
@@ -335,17 +327,27 @@ dnsbl_init(void)
 	{
 		log_die(EX_SOFTWARE, "dnsbl: init: sht_create failed");
 	}
-		
+
 	config = dnsbl->v_data;
 	ht_start(config, &pos);
 	while ((v = ht_next(config, &pos)))
 	{
+		if (v->v_type != VT_STRING || v->v_data == NULL)
+		{
+			log_error("dnsbl: init: invalid domain for \"%s\"", v->v_name);
+			sht_delete(dnsbl_table);
+			dnsbl_table = NULL;
+			return -1;
+		}
+
 		if (dnsbl_register(v->v_name, v->v_data))
 		{
 			log_error("dnsbl: init: dnsbl_register failed");
+			sht_delete(dnsbl_table);
+			dnsbl_table = NULL;
 			return -1;
 		}
-		
+
 		acl_symbol_register(v->v_name, MS_OFF_CONNECT, dnsbl_query,
 		    AS_CACHE);
 	}
@@ -362,6 +364,7 @@ dnsbl_fini(void)
 	if (dnsbl_table != NULL)
 	{
 		sht_delete(dnsbl_table);
+		dnsbl_table = NULL;
 	}
 
 	return;

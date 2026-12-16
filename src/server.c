@@ -1,3 +1,5 @@
+#include <config.h>
+
 #include <stdio.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -5,6 +7,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <string.h>
 
@@ -30,9 +33,10 @@ static server_function_t server_functions[] = {
 };
 
 static sht_t server_function_table;
-static int server_socket;
-static int server_clients[MAX_CLIENTS + 1];
-static int server_running;
+static int server_socket = -1;
+static int server_clients[MAX_CLIENTS];
+static volatile sig_atomic_t server_running;
+static int server_started;
 static pthread_t server_thread;
 
 static char server_table_empty[] = "table is empty\n";
@@ -41,22 +45,50 @@ static char server_table_empty[] = "table is empty\n";
 static void
 server_usr2(int sig)
 {
-	log_debug("server_usr2: caught signal %d", sig);
+	(void) sig;
+}
 
-	return;
+static ssize_t
+server_write_all(int sock, const void *buf, size_t len)
+{
+	const unsigned char *p = (const unsigned char *) buf;
+	size_t sent = 0;
+
+	while (sent < len)
+	{
+		ssize_t n = send(sock, p + sent, len - sent,
+#ifdef MSG_NOSIGNAL
+			MSG_NOSIGNAL
+#else
+			0
+#endif
+		);
+		if (n == -1)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			return -1;
+		}
+		if (n == 0)
+		{
+			return -1;
+		}
+		sent += (size_t) n;
+	}
+
+	return (ssize_t) sent;
 }
 
 
 int server_ok(int sock)
 {
-	int n;
-
-	n = write(sock, "OK", 2);
-	if (n == -1)
+	if (server_write_all(sock, "OK", 2) == -1)
 	{
 		log_sys_error("server_ok: write");
 		return -1;
-	}	
+	}
 
 	return 0;
 }
@@ -65,19 +97,34 @@ int server_ok(int sock)
 int server_check(int sock)
 {
 	char ok[2];
-	int n;
+	size_t got = 0;
 
-	n = read(sock, ok, sizeof ok);
-	if (n == -1)
+	while (got < sizeof ok)
 	{
-		log_sys_error("server_check: read");
-		return -1;
+		ssize_t n = read(sock, ok + got, sizeof ok - got);
+		if (n == -1)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			log_sys_error("server_check: read");
+			return -1;
+		}
+		if (n == 0)
+		{
+			log_error("server_check: unexpected EOF");
+			return -1;
+		}
+		got += (size_t) n;
 	}
 
 	if (memcmp(ok, "OK", 2))
 	{
 		// Hex debug, could be binary data
-		log_error("server_check: expected 0x%1x%1x ('OK') got %1x%1x", 'O', 'K', ok[0], ok[1]);
+		log_error("server_check: expected 0x%02x%02x ('OK') got 0x%02x%02x",
+			(unsigned char) 'O', (unsigned char) 'K',
+			(unsigned char) ok[0], (unsigned char) ok[1]);
 		return 1;
 	}
 
@@ -86,17 +133,18 @@ int server_check(int sock)
 
 
 int
-server_reply(int sock, char *message, ...)
+server_reply(int sock, const char *message, ...)
 {
-	int len, n;
+	int len;
+	ssize_t n;
 	char buffer[RECV_BUFFER];
-        va_list ap;
+	va_list ap;
 
-        va_start(ap, message);
+	va_start(ap, message);
 	len = vsnprintf(buffer, sizeof buffer, message, ap);
-        va_end(ap);
+	va_end(ap);
 
-	if (len >= sizeof buffer - 1) // Need to add \n here
+	if (len < 0 || (size_t) len >= sizeof buffer - 1) // Need to add \n here
 	{
 		log_error("server_reply: buffer exhausted");
 		return -1;
@@ -105,20 +153,20 @@ server_reply(int sock, char *message, ...)
 	// No need for \0 here.
 	buffer[len] = '\n';
 
-	n = write(sock, buffer, len + 1);
+	n = server_write_all(sock, buffer, (size_t) len + 1);
 	if (n == -1)
 	{
 		log_sys_error("server_reply: write");
 		return -1;
 	}
 
-	return n;
+	return (int) n;
 }
 
 static int
 server_output(int sock, char *buffer, int size)
 {
-	int n;
+	ssize_t n;
 
 	if (server_reply(sock, "%d", size) == -1)
 	{
@@ -132,14 +180,14 @@ server_output(int sock, char *buffer, int size)
 		return -1;
 	}
 
-	n = write(sock, buffer, size);
+	n = server_write_all(sock, buffer, (size_t) size);
 	if (n == -1)
 	{
 		log_sys_error("server_output: write");
 		return -1;
 	}
 
-	return n;
+	return (int) n;
 }
 
 
@@ -147,15 +195,15 @@ int
 server_cmd(int sock, char *cmd)
 {
 	log_debug("server_cmd: command '%s'", cmd);
-	if (server_reply(sock, cmd) == -1)
+	if (server_reply(sock, "%s", cmd) == -1)
 	{
-		log_error("server_data_cmd: server_reply failed");
+		log_error("server_cmd: server_reply failed");
 		return -1;
 	}
 
 	if (server_check(sock))
 	{
-		log_sys_error("server_data_cmd: server_check failed");
+		log_error("server_cmd: server_check failed");
 		return -1;
 	}
 
@@ -166,30 +214,45 @@ int
 server_data_cmd(int sock, char *cmd, char **buffer)
 {
 	char recv[RECV_BUFFER];
-	int n, size, completed;
+	ssize_t n;
+	int size, completed;
+	char *endptr = NULL;
+	long parsed;
+
+	*buffer = NULL;
 
 	log_debug("server_data_cmd: command '%s'", cmd);
-	if (server_reply(sock, cmd) == -1)
+	if (server_reply(sock, "%s", cmd) == -1)
 	{
 		log_error("server_data_cmd: server_reply failed");
 		return -1;
 	}
 
-	n = read(sock, recv, sizeof recv);
-	if (n == -1)
+	n = read(sock, recv, sizeof recv - 1);
+	if (n <= 0)
 	{
-		log_sys_error("server_data_cmd: read");
+		if (n == -1)
+		{
+			log_sys_error("server_data_cmd: read");
+		}
+		else
+		{
+			log_error("server_data_cmd: unexpected EOF");
+		}
 		return -1;
 	}
+	recv[n] = '\0';
 
-	size = atoi(recv);
-	if (size < 0 || size > MAX_BUFFER)
+	errno = 0;
+	parsed = strtol(recv, &endptr, 10);
+	if (errno != 0 || endptr == recv || parsed < 0 || parsed > MAX_BUFFER)
 	{
 		log_error("server_data_cmd: bad buffer size");
 		return -1;
 	}
+	size = (int) parsed;
 
-	*buffer = (char *) malloc(size + 1);
+	*buffer = (char *) malloc((size_t) size + 1);
 	if (*buffer == NULL)
 	{
 		log_sys_error("server_data_cmd: malloc");
@@ -199,15 +262,31 @@ server_data_cmd(int sock, char *cmd, char **buffer)
 	if (server_ok(sock))
 	{
 		log_error("server_data_cmd: server_ok failed");
+		free(*buffer);
+		*buffer = NULL;
 		return -1;
 	}
 
-	for (completed = 0; size > completed; completed += n)
+	for (completed = 0; size > completed; completed += (int) n)
 	{
-		n = read(sock, *buffer + completed, size - completed);
+		n = read(sock, *buffer + completed, (size_t) (size - completed));
 		if (n == -1)
 		{
+			if (errno == EINTR)
+			{
+				n = 0;
+				continue;
+			}
 			log_sys_error("server_data_cmd: read");
+			free(*buffer);
+			*buffer = NULL;
+			return -1;
+		}
+		if (n == 0)
+		{
+			log_error("server_data_cmd: premature EOF");
+			free(*buffer);
+			*buffer = NULL;
 			return -1;
 		}
 	}
@@ -217,6 +296,8 @@ server_data_cmd(int sock, char *cmd, char **buffer)
 	if (server_check(sock))
 	{
 		log_error("server_data_cmd: server_check failed");
+		free(*buffer);
+		*buffer = NULL;
 		return -1;
 	}
 
@@ -230,7 +311,7 @@ server_help(int sock, int argc, char **argv)
 	server_function_t *func;
 	char buffer[RECV_BUFFER];
 
-	if (strncmp(argv[0], "help", 4))
+	if (argc > 0 && strncmp(argv[0], "help", 4))
 	{
 		server_reply(sock, "Unknown command");
 	}
@@ -239,9 +320,9 @@ server_help(int sock, int argc, char **argv)
 	for (func = server_functions; func->sf_name; ++func)
 	{
 		util_concat(buffer, sizeof buffer, func->sf_name, "\t", func->sf_help, NULL);
-		server_reply(sock, buffer);
+		server_reply(sock, "%s", buffer);
 	}
-	
+
 	return 1;
 }
 
@@ -266,7 +347,7 @@ server_table_dump(int sock, int argc, char **argv)
 	switch(len)
 	{
 	case 0:
-		server_output(sock, server_table_empty, sizeof server_table_empty);
+		server_output(sock, server_table_empty, (int) strlen(server_table_empty));
 		return 1;
 	case -1:
 		log_error("server_table_dump: dbt_dump failed");
@@ -308,7 +389,7 @@ server_greylist_dump(int sock, int argc, char **argv)
 	switch(len)
 	{
 	case 0:
-		server_output(sock, server_table_empty, sizeof server_table_empty);
+		server_output(sock, server_table_empty, (int) strlen(server_table_empty));
 		return 1;
 	case -1:
 		log_error("server_greylist_dump: greylist_dump failed");
@@ -385,9 +466,14 @@ server_exec_cmd(int sock, char *cmd)
 
 	log_debug("server_exec_cmd: %s", cmd);
 
-	for (nil = cmd; (p = strtok_r(nil, " ", &save)) && argc < MAXARGS; nil = NULL, ++argc)
+	for (nil = cmd; (p = strtok_r(nil, " \t", &save)) && argc < MAXARGS; nil = NULL, ++argc)
 	{
 		argv[argc] = p;
+	}
+
+	if (argc == 0)
+	{
+		return 1;
 	}
 
 	if (argc == MAXARGS)
@@ -429,28 +515,27 @@ static int
 server_request(int sock)
 {
 	char cmd_buffer[RECV_BUFFER];
-	int len;
+	ssize_t len;
 	int r;
 
-	len = read(sock, cmd_buffer, sizeof cmd_buffer);
+	len = read(sock, cmd_buffer, sizeof cmd_buffer - 1);
 	if (len == -1)
 	{
 		log_sys_error("server_request: read");
 		return -1;
 	}
 
-	if (len == sizeof cmd_buffer)
+	if (len == 0)
 	{
-		log_sys_error("server_request: buffer exhausted");
-		return -1;
+		return 0;
 	}
 
 	cmd_buffer[len] = 0;
 
 	/*
-	 * Strip trailing newlines
+	 * Strip trailing newlines/carriage returns
 	 */
-	while (cmd_buffer[len - 1] == '\n')
+	while (len > 0 && (cmd_buffer[len - 1] == '\n' || cmd_buffer[len - 1] == '\r'))
 	{
 		cmd_buffer[--len] = 0;
 	}
@@ -458,12 +543,12 @@ server_request(int sock)
 	/*
 	 * No command specified
 	 */
-	if (!len)
+	if (len == 0)
 	{
 		return 0;
 	}
 
-	log_error("server: %s", cmd_buffer);
+	log_info("server: %s", cmd_buffer);
 
 	r = server_exec_cmd(sock, cmd_buffer);
 	if (r == -1)
@@ -479,176 +564,123 @@ static void *
 server_main(void *arg)
 {
 	struct sockaddr_storage caddr;
-	unsigned int len;
-	int maxfd;
+	socklen_t len;
 	int i;
 	int ready;
-	fd_set master;
-	fd_set rs;
+	struct pollfd pfds[MAX_CLIENTS + 1];
 	char *client_addr;
 
-	/*
-	 * Server is running
-	 */
-	server_running = 1;
-
-	/*
-	 * Use SIGUSR2 to get out of select
-	 */
-	if (util_signal(SIGUSR2, server_usr2))
-	{
-		log_die(EX_SOFTWARE, "server_main: util_signal failed");
-	}
+	(void) arg;
 
 	/*
 	 * Initialize client sockets
 	 */
-	for (i = 0; i < MAX_CLIENTS; server_clients[i++] = -1);
-	server_clients[MAX_CLIENTS] = 0;
-
-	/*
-	 * Prepare master set and max fd
-	 */
-	FD_ZERO(&master);
-	FD_SET(server_socket, &master);
-	maxfd = server_socket;
-
-	/*
-	 * Main programm loop
-	 */
-	while(server_running)
+	for (i = 0; i < MAX_CLIENTS; ++i)
 	{
-		rs = master; /* Structure assignment */
+		server_clients[i] = -1;
+	}
 
-		if((ready = select(maxfd + 1, &rs, NULL, NULL, NULL)) == -1)
+	/*
+	 * Main program loop
+	 */
+	while (server_running)
+	{
+		int has_free_slot = 0;
+
+		for (i = 0; i < MAX_CLIENTS; ++i)
 		{
-			if(errno == EINTR)
+			if (server_clients[i] == -1)
 			{
-				continue;
+				has_free_slot = 1;
 			}
-
-			log_sys_error("server_main: select");
+			pfds[i + 1].fd = server_clients[i];
+			pfds[i + 1].events = POLLIN;
+			pfds[i + 1].revents = 0;
 		}
 
-		/*
-		 * New client connection
-		 */
-		if(FD_ISSET(server_socket, &rs))
+		pfds[0].fd = has_free_slot ? server_socket : -1;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+
+		ready = poll(pfds, MAX_CLIENTS + 1, 500);
+		if (ready == -1)
 		{
-			/*
-			 * Get a free client slot
-			 */
-			for(i = 0; server_clients[i] > 0; ++i);
-
-			if(server_clients[i] == 0)
+			if (errno == EINTR)
 			{
-				log_error("server_main: client slots depleted");
-
-				/*
-				 * Disable server_socket in master set and queue new connections
-				 */
-				FD_CLR(server_socket, &master);
-
-				goto server_slots_depleted;
-			}
-
-			len = sizeof caddr;
-
-			server_clients[i] = accept(server_socket,
-			    (struct sockaddr*) &caddr, &len);
-
-			if(server_clients[i] == -1)
-			{
-				log_sys_error("server_main: accept");
-			}
-
-			else
-			{
-				/*
-			 	 * Add client to the master set
-			 	 */
-				FD_SET(server_clients[i], &master);
-				if(server_clients[i] > maxfd) {
-					maxfd = server_clients[i];
-				}
-			}
-
-			client_addr = util_addrtostr(&caddr);
-			if (client_addr)
-			{
-				log_error("server: new client connection from %s", client_addr);
-				free(client_addr);
-			}
-			else
-			{
-				log_error("server_main: util_addrtostr failed");
-			}
-
-server_slots_depleted:
-
-			if(--ready == 0) {
 				continue;
 			}
+			log_sys_error("server_main: poll");
+			continue;
 		}
 
-		for(i = 0; server_clients[i] && ready; ++i) {
-			if(server_clients[i] == -1) {
-				continue;
-			}
-
-			if(!FD_ISSET(server_clients[i], &rs)) {
-				continue;
-			}
-
-			--ready;
-
-			/*
-			 * Handle request
-			 */
-			switch(server_request(server_clients[i]))
-			{
-			case -1:
-				log_error("server_main: server_request failed");
-			case 0:
-				break;
-			default:
-				continue;
-			}
-
-			/*
-			 * Close client socket
-			 */
-			FD_CLR(server_clients[i], &master);
-			close(server_clients[i]);
-			server_clients[i] = -1;
-
-			if(server_clients[i] == maxfd)
-			{
-				maxfd = 0; /* new max fd calculated below */
-			}
-
-			/*
-			 * Slot available. Accept new connections if disabled
-			 */
-			if(!FD_ISSET(server_socket, &master))
-			{
-				FD_SET(server_socket, &master);
-			}
-		}
-
-		if(maxfd)
+		if (ready == 0)
 		{
 			continue;
 		}
 
 		/*
-		 * Calculate new max fd
+		 * New client connection
 		 */
-		for(i = 0; server_clients[i]; ++i)
+		if (pfds[0].revents & POLLIN)
 		{
-			if(server_clients[i] > maxfd)
+			for (i = 0; i < MAX_CLIENTS && server_clients[i] >= 0; ++i);
+
+			if (i < MAX_CLIENTS)
 			{
-				maxfd = server_clients[i];
+				len = sizeof caddr;
+				server_clients[i] = accept(server_socket,
+				    (struct sockaddr*) &caddr, &len);
+
+				if (server_clients[i] == -1)
+				{
+					log_sys_error("server_main: accept");
+				}
+				else
+				{
+					client_addr = util_addrtostr(&caddr);
+					if (client_addr)
+					{
+						log_info("server: new client connection from %s", client_addr);
+						free(client_addr);
+					}
+					else
+					{
+						log_error("server_main: util_addrtostr failed");
+					}
+				}
+			}
+			else
+			{
+				log_error("server_main: client slots depleted");
+			}
+		}
+
+		for (i = 0; i < MAX_CLIENTS; ++i)
+		{
+			if (server_clients[i] < 0)
+			{
+				continue;
+			}
+
+			if ((pfds[i + 1].revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+			{
+				continue;
+			}
+
+			/*
+			 * Handle request
+			 */
+			switch (server_request(server_clients[i]))
+			{
+			case -1:
+				log_error("server_main: server_request failed");
+				/* fall through */
+			case 0:
+				close(server_clients[i]);
+				server_clients[i] = -1;
+				break;
+			default:
+				break;
 			}
 		}
 	}
@@ -658,18 +690,23 @@ server_slots_depleted:
 	/*
 	 * Close all sockets
 	 */
-	close(server_socket);
+	if (server_socket >= 0)
+	{
+		close(server_socket);
+		server_socket = -1;
+	}
 
-	if (!strncmp(cf_control_socket, "unix", 4))
+	if (cf_control_socket && strncmp(cf_control_socket, "unix:", 5) == 0)
 	{
 		sock_unix_unlink(cf_control_socket);
 	}
 
-	for(i = 0; server_clients[i] > 0; ++i)
+	for (i = 0; i < MAX_CLIENTS; ++i)
 	{
-		if (server_clients[i] > 0)
+		if (server_clients[i] >= 0)
 		{
 			close(server_clients[i]);
+			server_clients[i] = -1;
 		}
 	}
 
@@ -680,7 +717,7 @@ server_slots_depleted:
 
 
 int
-server_init()
+server_init(void)
 {
 	server_function_t *func;
 
@@ -708,7 +745,7 @@ server_init()
 			log_die(EX_SOFTWARE, "server_init: sht_insert failed");
 		}
 	}
-	
+
 	/*
 	 * Create server socket
 	 */
@@ -719,13 +756,27 @@ server_init()
 	}
 
 	/*
+	 * Install SIGUSR2 handler and set running flag before starting thread
+	 */
+	if (util_signal(SIGUSR2, server_usr2))
+	{
+		log_die(EX_SOFTWARE, "server_init: util_signal failed");
+	}
+
+	server_running = 1;
+
+	/*
 	 * Start server thread
 	 */
 	if (util_thread_create(&server_thread, server_main, NULL))
 	{
+		server_running = 0;
+		close(server_socket);
+		server_socket = -1;
 		log_error("server_init: util_thread_create failed");
 		return -1;
 	}
+	server_started = 1;
 
 	return 0;
 }
@@ -734,12 +785,13 @@ server_init()
 void
 server_clear(void)
 {
-	if (!cf_control_socket)
+	if (!server_started)
 	{
 		return;
 	}
 
 	server_running = 0;
+	server_started = 0;
 
 	if (pthread_kill(server_thread, SIGUSR2))
 	{
@@ -753,7 +805,7 @@ server_clear(void)
 	 */
 	if (util_signal(SIGUSR2, SIG_DFL))
 	{
-		log_error("server_main: util_signal failed");
+		log_error("server_clear: util_signal failed");
 	}
 
 	sht_clear(&server_function_table);

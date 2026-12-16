@@ -66,7 +66,7 @@ module_symbol_load(void *handle, char *path, char *suffix, int die)
 	/*
 	 * Append _suffix
 	 */
-	if (sizeof symbol < len + strlen(suffix) + 2)
+	if (sizeof symbol < (size_t) len + strlen(suffix) + 2)
 	{
 		log_die(EX_SOFTWARE, "module_symbol_load: buffer exhausted");
 	}
@@ -93,12 +93,12 @@ module_symbol_load(void *handle, char *path, char *suffix, int die)
 
 	if(die)
 	{
-		log_sys_die(EX_SOFTWARE, "module_symbol_load: dlsym: %s", error);
+		log_die(EX_SOFTWARE, "module_symbol_load: dlsym: %s", error);
 	}
 
 	log_debug("module_symbol_load: dlsym: %s", error);
 
-	return p;
+	return NULL;
 }
 
 
@@ -126,13 +126,21 @@ module_load(char *file)
 
 	log_debug("module_glob: load %s", file);
 
-	mod = (module_t *) malloc(sizeof (module_t));
+	mod = (module_t *) calloc(1, sizeof (module_t));
 	if (mod == NULL)
 	{
-		log_sys_die(EX_SOFTWARE, "module_load: malloc");
+		log_sys_die(EX_SOFTWARE, "module_load: calloc");
 	}
 	mod->mod_path = strdup(file);
-	mod->mod_name = strrchr(mod->mod_path, '/') + 1;
+	if (mod->mod_path == NULL)
+	{
+		free(mod);
+		log_sys_die(EX_OSERR, "module_load: strdup");
+	}
+	{
+		char *slash = strrchr(mod->mod_path, '/');
+		mod->mod_name = slash ? (slash + 1) : mod->mod_path;
+	}
 
 	/*
 	 * Open module
@@ -140,14 +148,21 @@ module_load(char *file)
 	mod->mod_handle = dlopen(file, RTLD_LAZY);
 	if (mod->mod_handle == NULL)
 	{
-		log_sys_die(EX_SOFTWARE, "module_load: dlopen: %s", dlerror());
+		const char *err = dlerror();
+		log_die(EX_SOFTWARE, "module_load: dlopen: %s",
+		    err ? err : "unknown error");
 	}
 
 	/*
 	 * Load Symbols
 	 */
-	mod->mod_init = module_symbol_load(mod->mod_handle, file, "init", 1);
-	mod->mod_fini = module_symbol_load(mod->mod_handle, file, "fini", 0);
+	*(void **)(&mod->mod_init) = module_symbol_load(mod->mod_handle, file, "init", 1);
+	*(void **)(&mod->mod_fini) = module_symbol_load(mod->mod_handle, file, "fini", 0);
+	if (mod->mod_init == NULL)
+	{
+		log_die(EX_SOFTWARE, "module_load: %s: init symbol is NULL",
+		    mod->mod_name);
+	}
 
 	/*
 	 * Initialize module
@@ -186,14 +201,16 @@ module_glob(const char *path)
 		break;
 
 	case GLOB_NOMATCH:
+		globfree(&pglob);
 		log_error("module_glob: no modules found in \"%s\"", path);
 		return;
 
 	default:
+		globfree(&pglob);
 		log_die(EX_NOPERM, "module_glob: can't glob \"%s\"", path);
 	}
 
-	log_debug("module_glob: found %d modules in \"%s\"", pglob.gl_pathc,
+	log_debug("module_glob: found %zu modules in \"%s\"", pglob.gl_pathc,
 	    path);
 
 	/*
@@ -220,7 +237,7 @@ module_exists(char *mod)
 	module_path = cf_module_path? cf_module_path: defs_module_path;
 
 	n = snprintf(buffer, sizeof buffer, "%s/%s", module_path, mod);
-	if (n >= sizeof buffer)
+	if (n < 0 || (size_t) n >= sizeof buffer)
 	{
 		log_error("module_exists: buffer exhausted");
 		return -1;
@@ -264,6 +281,7 @@ module_init(int glob, ...)
 
 		if (strlen(module_path) + strlen(module_name) + 2 > sizeof buffer)
 		{
+			va_end(ap);
 			log_die(EX_SOFTWARE, "module_init: buffer exhausted");
 		}
 
@@ -307,6 +325,7 @@ module_clear(void)
 	if (module_list)
 	{
 		ll_delete(module_list, (ll_delete_t) module_delete);
+		module_list = NULL;
 	}
 
 	return;

@@ -74,47 +74,54 @@ static int
 pgsql_open(dbt_t *dbt)
 {
 	PGconn *conn = NULL;
-	char conninfo[BUFLEN];
-	int n = 0;
-
-	// Safety first
-	memset(conninfo, 0, sizeof conninfo);
+	const char *keywords[8];
+	const char *values[8];
+	char portbuf[32];
+	int idx = 0;
 
 	if (dbt->dbt_host != NULL)
 	{
-		n += snprintf(conninfo + n, sizeof conninfo - n, "host='%s' ",
-			dbt->dbt_host);
-		if (n >= sizeof conninfo)
-		{
-			log_error("pgsql_open: buffer exhausted");
-			goto error;
-		}
+		keywords[idx] = "host";
+		values[idx] = dbt->dbt_host;
+		++idx;
 	}
 
-	if (dbt->dbt_port)
+	if (dbt->dbt_port > 0)
 	{
-		n += snprintf(conninfo + n, sizeof conninfo - n, "port='%ld' ",
-			dbt->dbt_port);
-		if (n >= sizeof conninfo)
-		{
-			log_error("pgsql_open: buffer exhausted");
-			goto error;
-		}
+		snprintf(portbuf, sizeof portbuf, "%ld", dbt->dbt_port);
+		keywords[idx] = "port";
+		values[idx] = portbuf;
+		++idx;
 	}
 
-	n += snprintf(conninfo + n, sizeof conninfo - n,
-		"user='%s' password='%s' dbname='%s'", dbt->dbt_user,
-		dbt->dbt_pass, dbt->dbt_database);
-
-	if (n >= sizeof conninfo)
+	if (dbt->dbt_user != NULL)
 	{
-		log_error("pgsql_open: buffer exhausted");
-		goto error;
+		keywords[idx] = "user";
+		values[idx] = dbt->dbt_user;
+		++idx;
 	}
 
-	log_debug("pgsql_open: %s", conninfo);
+	if (dbt->dbt_pass != NULL)
+	{
+		keywords[idx] = "password";
+		values[idx] = dbt->dbt_pass;
+		++idx;
+	}
 
-	conn = PQconnectdb(conninfo);
+	if (dbt->dbt_database != NULL)
+	{
+		keywords[idx] = "dbname";
+		values[idx] = dbt->dbt_database;
+		++idx;
+	}
+
+	keywords[idx] = NULL;
+	values[idx] = NULL;
+
+	log_debug("pgsql_open: connecting to database \"%s\"",
+		dbt->dbt_database ? dbt->dbt_database : "");
+
+	conn = PQconnectdbParams(keywords, values, 0);
 	if (PQstatus(conn) != CONNECTION_OK)
 	{
 		log_error("pgsql_open: %s: %s", dbt->dbt_name,
@@ -135,17 +142,16 @@ error:
 	}
 
 	return -1;
-	
 }
 
 static int
 pgsql_esc_identifier(PGconn *conn, char *buffer, int size, char *str)
 {
 	char *esc = NULL;
-	int len;
+	size_t len;
 	int r = -1;
 
-	if (str == NULL)
+	if (str == NULL || buffer == NULL || size <= 0)
 	{
 		return -1;
 	}
@@ -158,21 +164,21 @@ pgsql_esc_identifier(PGconn *conn, char *buffer, int size, char *str)
 	}
 
 	len = strlen(esc);
-	if (len >= size)
+	if (len >= (size_t) size)
 	{
 		log_error("pgsql_escape_identifier: PQescapeIdentifier for '%s' failed: buffer exhausted", str);
 		goto exit;
 	}
 
-	strcpy(buffer, esc);
+	memcpy(buffer, esc, len + 1);
 
 	// Success
 	r = 0;
-	
+
 exit:
 	if (esc)
 	{
-		free(esc);
+		PQfreemem(esc);
 	}
 
 	return r;
@@ -182,8 +188,9 @@ static int
 pgsql_esc_value(PGconn *conn, char *buffer, int size, char *str)
 {
 	char *literal;
+	size_t len;
 
-	if (str == NULL)
+	if (str == NULL || buffer == NULL || size <= 0)
 	{
 		return -1;
 	}
@@ -195,13 +202,15 @@ pgsql_esc_value(PGconn *conn, char *buffer, int size, char *str)
 		return -1;
 	}
 
-	if (size <= strlen(literal))
+	len = strlen(literal);
+	if ((size_t) size <= len)
 	{
+		PQfreemem(literal);
 		log_error("pgsql_escape_value: Buffer exhausted");
 		return -1;
 	}
 
-	strcpy(buffer, literal);
+	memcpy(buffer, literal, len + 1);
 	PQfreemem(literal);
 
 	return 0;
@@ -211,22 +220,26 @@ static int
 pgsql_table_exists(PGconn *conn, char *table)
 {
 	PGresult *res;
-	char query[BUFLEN];
-	int tuples, affected;
-	int n;
+	const char *params[1];
+	int tuples;
 
-	n = snprintf(query, sizeof query, "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname=\'public\' AND c.relname=\'%s\'", table);
-	if (n >= sizeof query)
+	params[0] = table;
+	res = PQexecParams(conn,
+		"SELECT c.relname FROM pg_catalog.pg_class c "
+		"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+		"WHERE n.nspname = 'public' AND c.relname = $1",
+		1, NULL, params, NULL, NULL, 0);
+	if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
-		log_die(EX_SOFTWARE, "pgsql_table_exists: buffer exhausted");
+		if (res)
+		{
+			PQclear(res);
+		}
+		log_die(EX_SOFTWARE, "pgsql_table_exists: PQexecParams failed: %s",
+			PQerrorMessage(conn));
 	}
 
-	// Execute query and clear result. If we have a tuple, the table
-	// exists.
-	if (pgsql_exec(conn, &res, query, &tuples, &affected))
-	{
-		log_die(EX_SOFTWARE, "pgsql_table_exists: pgsql_exec failed");
-	}
+	tuples = PQntuples(res);
 	PQclear(res);
 
 	return tuples;

@@ -1,4 +1,5 @@
 #include <string.h>
+#include <time.h>
 
 // Required for testing
 #include <netinet/in.h>
@@ -16,6 +17,11 @@ sql_columns(sql_t *sql, void *handle, char *buffer, int size, int types, char *j
 	char column[BUFLEN];
 	var_t *v;
 	int n = 0;
+
+	if (buffer == NULL || size <= 0) {
+		return -1;
+	}
+	buffer[0] = '\0';
 
 	if(scheme->v_type != VT_LIST) {
 		log_error("sql_columns: bad v_type");
@@ -53,12 +59,15 @@ sql_columns(sql_t *sql, void *handle, char *buffer, int size, int types, char *j
 			return -1;
 		}
 
-		n += snprintf(buffer + n, size - n, "%s%s", n? join: "",
-			column);
-		if (n >= size)
 		{
-			log_error("sql_columns: buffer exhausted");
-			return -1;
+			int w = snprintf(buffer + n, (size_t) (size - n), "%s%s",
+			    n ? join : "", column);
+			if (w < 0 || n + w >= size)
+			{
+				log_error("sql_columns: buffer exhausted");
+				return -1;
+			}
+			n += w;
 		}
 	}
 
@@ -77,6 +86,11 @@ sql_values(sql_t *sql, void *conn, char *buffer, int size, char *join,
 	char *vp;
 	int n = 0;
 	int isnull;
+
+	if (buffer == NULL || size <= 0) {
+		return -1;
+	}
+	buffer[0] = '\0';
 
 	if(record->v_type != VT_LIST) {
 		log_error("sql_values: bad v_type");
@@ -119,12 +133,15 @@ sql_values(sql_t *sql, void *conn, char *buffer, int size, char *join,
 			}
 		}
 
-		n += snprintf(buffer + n, size - n, "%s%s", n? join: "",
-			value);
-		if (n >= size)
 		{
-			log_error("sql_values: buffer exhausted");
-			return -1;
+			int w = snprintf(buffer + n, (size_t) (size - n), "%s%s",
+			    n ? join : "", value);
+			if (w < 0 || n + w >= size)
+			{
+				log_error("sql_values: buffer exhausted");
+				return -1;
+			}
+			n += w;
 		}
 	}
 
@@ -144,6 +161,11 @@ sql_key_value(sql_t *sql, void *conn, char *buffer, int size, int types, char *j
 	char value[BUFLEN];
 	char *vp = NULL;
 	int isnull;
+
+	if (buffer == NULL || size <= 0) {
+		return -1;
+	}
+	buffer[0] = '\0';
 
 	if(record->v_type != VT_LIST) {
 		log_error("sql_key_value: bad v_type");
@@ -213,21 +235,26 @@ sql_key_value(sql_t *sql, void *conn, char *buffer, int size, int types, char *j
 			}
 		}
 
-		if (v->v_flags & VF_SQL_SAFE_UPDATE)
 		{
-			n += snprintf(buffer + n, size - n, "%s%s=%s+%s",
-				n? join: "", column, column, value);
-		}
-		else
-		{
-			n += snprintf(buffer + n, size - n, "%s%s=%s",
-				n? join: "", column, value);
-		}
+			int w;
+			if (v->v_flags & VF_SQL_SAFE_UPDATE)
+			{
+				w = snprintf(buffer + n, (size_t) (size - n),
+					"%s%s=%s+%s", n ? join : "", column,
+					column, value);
+			}
+			else
+			{
+				w = snprintf(buffer + n, (size_t) (size - n),
+					"%s%s=%s", n ? join : "", column, value);
+			}
 
-		if (n >= size)
-		{
-			log_error("sql_key_value: buffer exhausted");
-			return -1;
+			if (w < 0 || n + w >= size)
+			{
+				log_error("sql_key_value: buffer exhausted");
+				return -1;
+			}
+			n += w;
 		}
 	}
 
@@ -246,6 +273,11 @@ sql_create(sql_t *sql, void *conn, char *buffer, int size, char *tablename, var_
 	var_t *v;
 	char *type;
 	int n = 0;
+
+	if (buffer == NULL || size <= 0) {
+		return -1;
+	}
+	buffer[0] = '\0';
 
 	if(scheme->v_type != VT_LIST) {
 		log_error("sql_create: bad v_type");
@@ -683,11 +715,9 @@ exit:
 
 // sql_db_duplicate_key_hack was introduced to prevent fatal database errors in
 // case of primary key race conditions.
-static pthread_mutex_t	key_hack_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int key_hack_failed = 0;
+static pthread_mutex_t key_hack_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-// FIXME: Include header
-int sql_db_set(dbt_t *dbt, var_t *record);
+static int sql_db_set_internal(dbt_t *dbt, var_t *record, int allow_retry);
 
 static int
 sql_db_duplicate_key_hack(dbt_t *dbt, var_t *record)
@@ -697,32 +727,22 @@ sql_db_duplicate_key_hack(dbt_t *dbt, var_t *record)
 	if (pthread_mutex_lock(&key_hack_mutex)) {
 		log_error("sql_db_duplicate_key_hack: pthread_mutex_lock failed");
 		return -1;
-        }
-
-	if (key_hack_failed) {
-		log_error("sql_db_duplicate_key_hack: key_hack_failed is already set");
-		goto error;
 	}
 
-	status = sql_db_set(dbt, record);
-
-	if (status) {
-		key_hack_failed = 1;
-	}
-	else {
-		log_error("sql_db_duplicate_key_hack: fatal database error prevented");
+	status = sql_db_set_internal(dbt, record, 0);
+	if (status == 0) {
+		log_warning("sql_db_duplicate_key_hack: fatal database error prevented");
 	}
 
-error:
 	if (pthread_mutex_unlock(&key_hack_mutex)) {
 		log_error("sql_db_duplicate_key_hack: pthread_mutex_unlock failed");
-        }
+	}
 
 	return status;
 }
 
-int
-sql_db_set(dbt_t *dbt, var_t *record)
+static int
+sql_db_set_internal(dbt_t *dbt, var_t *record, int allow_retry)
 {
 	char query[BUFLEN];
 	int affected;
@@ -779,8 +799,8 @@ sql_db_set(dbt_t *dbt, var_t *record)
 	{
 		log_error("sql_db_set: sql_db_exec_only for insert failed");
 
-		// Try duplicate key hack if database errors are fatal
-		if (cf_dbt_fatal_errors) {
+		// Try duplicate key hack once if database errors are fatal
+		if (allow_retry && cf_dbt_fatal_errors) {
 			sql_db_exec_only(sql, conn, "ROLLBACK");
 			return sql_db_duplicate_key_hack(dbt, record);
 		}
@@ -810,6 +830,12 @@ rollback:
 	}
 
 	return -1;
+}
+
+int
+sql_db_set(dbt_t *dbt, var_t *record)
+{
+	return sql_db_set_internal(dbt, record, 1);
 }
 
 int
@@ -845,6 +871,7 @@ sql_db_del(dbt_t *dbt, var_t *record)
 	if (sql_db_exec_only(sql, conn, query) == -1)
 	{
 		log_error("sql_db_del: sql_db_exec_only failed");
+		sql_db_exec_only(sql, conn, "ROLLBACK");
 		return -1;
 	}
 
@@ -865,7 +892,7 @@ sql_db_walk(dbt_t *dbt, dbt_db_callback_t callback)
 	void *result = NULL;
 	int tuples, affected;
 	void *row;
-	var_t *record;
+	var_t *record = NULL;
 	int i;
 
 	void *conn = dbt->dbt_handle;
@@ -897,15 +924,21 @@ sql_db_walk(dbt_t *dbt, dbt_db_callback_t callback)
 		if (callback(dbt, record))
 		{
 			log_error("sql_db_walk: callback failed");
+			var_delete(record);
+			record = NULL;
 			goto error;
 		}
 
 		var_delete(record);
+		record = NULL;
 	}
 
-	sql->sql_free_result(result);
+	if (result)
+	{
+		sql->sql_free_result(result);
+	}
 	return 0;
-	
+
 error:
 	if (result)
 	{
@@ -935,11 +968,18 @@ sql_db_expire(dbt_t *dbt)
 	// Execute query
 	if (sql->sql_exec(conn, &result, query, &tuples, &affected))
 	{
+		if (result)
+		{
+			sql->sql_free_result(result);
+		}
 		log_error("sql_db_cleanup: sql_exec failed");
 		return -1;
 	}
 
-	sql->sql_free_result(result);
+	if (result)
+	{
+		sql->sql_free_result(result);
+	}
 
 	return affected;
 }
@@ -949,7 +989,7 @@ sql_open(sql_t *sql, void *conn, var_t *scheme)
 {
 	char query[BUFLEN];
 	char *tablename = scheme->v_name;
-	void *res;
+	void *res = NULL;
 	int tuples, affected;
 
 	if (tablename == NULL)
@@ -970,10 +1010,17 @@ sql_open(sql_t *sql, void *conn, var_t *scheme)
 
 	if (sql->sql_exec(conn, &res, query, &tuples, &affected))
 	{
+		if (res)
+		{
+			sql->sql_free_result(res);
+		}
 		log_die(EX_SOFTWARE, "sql_open: sql_exec failed");
 	}
-	
-	sql->sql_free_result(res);
+
+	if (res)
+	{
+		sql->sql_free_result(res);
+	}
 
 	return;
 }
@@ -1067,6 +1114,47 @@ sql_test(int n)
 	snprintf(pattern, sizeof pattern, "DELETE FROM 'test_table' WHERE 'int_key'='%d' AND 'float_key'='%.2f' AND 'string_key'='foobar' AND 'addr_key'='%d.%d.%d.%d'", n,n*0.7,n,n,n,n);
 	//printf("%s\n%s\n\n", query, pattern);
 	TEST_ASSERT(strcmp(pattern, query) == 0);
+
+	// Insert Query
+	TEST_ASSERT(sql_insert(&sql, NULL, query, sizeof query, "test_table", record) == 0);
+	TEST_ASSERT(strncmp(query, "INSERT INTO 'test_table' (", 26) == 0);
+	TEST_ASSERT(strstr(query, "VALUES (") != NULL);
+
+	// Select All Query
+	TEST_ASSERT(sql_select_all(&sql, NULL, query, sizeof query, "test_table", scheme) == 0);
+	TEST_ASSERT(strcmp(query, "SELECT 'int_key','float_key','string_key','addr_key','int','float','string','blob1','blob2','addr' FROM 'test_table'") == 0);
+
+	// Cleanup Query
+	TEST_ASSERT(sql_cleanup(&sql, NULL, query, sizeof query, "test_table", "expire") == 0);
+	TEST_ASSERT(strncmp(query, "DELETE FROM 'test_table' WHERE 'expire' < ", 42) == 0);
+
+	// VF_SQL_SAFE_UPDATE generates column = column + delta
+	{
+		var_t *iv = vlist_record_lookup(record, "int");
+		TEST_ASSERT(iv != NULL);
+		iv->v_flags |= VF_SQL_SAFE_UPDATE;
+		TEST_ASSERT(sql_update(&sql, NULL, query, sizeof query, "test_table", record) == 0);
+		snprintf(pattern, sizeof pattern, "'int'='int'+'%d'", n);
+		TEST_ASSERT(strstr(query, pattern) != NULL);
+		iv->v_flags &= ~VF_SQL_SAFE_UPDATE;
+	}
+
+	// NULL value vs literal "null" string
+	{
+		var_t *nullrec = vlist_record(scheme, &i, &f, str, sin, NULL, NULL, "null", NULL, NULL, NULL);
+		TEST_ASSERT(nullrec != NULL);
+		TEST_ASSERT(sql_insert(&sql, NULL, query, sizeof query, "test_table", nullrec) == 0);
+		TEST_ASSERT(strstr(query, "NULL,NULL,'null',NULL,NULL,NULL") != NULL);
+		var_delete(nullrec);
+	}
+
+	// Buffer exhaustion checks
+	TEST_ASSERT(sql_create(&sql, NULL, query, 16, "test_table", scheme) == -1);
+	TEST_ASSERT(sql_select(&sql, NULL, query, 16, "test_table", record) == -1);
+	TEST_ASSERT(sql_insert(&sql, NULL, query, 16, "test_table", record) == -1);
+	TEST_ASSERT(sql_update(&sql, NULL, query, 16, "test_table", record) == -1);
+	TEST_ASSERT(sql_delete(&sql, NULL, query, 16, "test_table", record) == -1);
+	TEST_ASSERT(sql_cleanup(&sql, NULL, query, 16, "test_table", "expire") == -1);
 
 	var_delete(scheme);
 	var_delete(record);

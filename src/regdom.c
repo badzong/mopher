@@ -84,6 +84,11 @@ regdom_idna(char *buffer, int size, char *input)
 	uint32_t *ucs4 = NULL;
 	int r;
 
+	if (buffer == NULL || size <= 0 || input == NULL)
+	{
+		return -1;
+	}
+
 	buffer[0] = 0;
 
 	name = strdup(input);
@@ -112,6 +117,7 @@ regdom_idna(char *buffer, int size, char *input)
 		// Domain is all-ASCII
 		if (!regdom_has_nonascii(domain))
 		{
+			util_tolower(domain);
 			if (len + domain_len + 1 > size)
 			{
 				goto nospace;
@@ -204,15 +210,16 @@ regdom_load_rules (char *path)
 		}
 
 		// Strip trailing spaces
-		for(p = name + strlen(name); p > name && isspace((int) *p); --p);
-
-		if (p < name + strlen(name))
 		{
-			*(p + 1) = 0;
+			size_t nlen = strlen(name);
+			while (nlen > 0 && isspace((unsigned char) name[nlen - 1]))
+			{
+				name[--nlen] = 0;
+			}
 		}
 
 		// Skip empty lines
-		if (strlen(name) == 0)
+		if (name[0] == '\0')
 		{
 			name = strtok_r(NULL, "\n", &saveptr);
 			continue;
@@ -257,7 +264,10 @@ regdom_load_rules (char *path)
 		// UTF-8 rules also need punycode
 		if (regdom_has_nonascii(name))
 		{
-			regdom_idna(puny, sizeof puny, name);
+			if (regdom_idna(puny, sizeof puny, name) != 0)
+			{
+				log_die(EX_SOFTWARE, "regdom_load_rules: regdom_idna failed");
+			}
 
 			// Add punycode rule to regdom_ht
 			rule = regdom_rule_create(puny, wildcard, exception);
@@ -274,6 +284,7 @@ regdom_load_rules (char *path)
 
 	log_debug("regdom: loaded %d rules", n);
 	free(regdom_rules_buffer);
+	regdom_rules_buffer = NULL;
 }
 
 void
@@ -339,11 +350,15 @@ regdom_punycode (char *buffer, int size, char* name)
 	char *result;
 	int len = 0;
 
+	if (buffer == NULL || size <= 0)
+	{
+		return -1;
+	}
+
 	// Set buffer to zero-length string for safety
 	buffer[0] = 0;
 
-	// Why does this need to work?
-	if (name == NULL)
+	if (name == NULL || name[0] == '.')
 	{
 		return 0;
 	}
@@ -428,6 +443,35 @@ regdom_test(int n)
 		{
 			free(dup);
 		}
+	}
+
+	// Test regdom_idna and regdom_punycode
+	{
+		char buf[256];
+
+		TEST_ASSERT(regdom_idna(buf, sizeof buf, "Example.COM") == 0);
+		TEST_ASSERT(strcmp(buf, "example.com") == 0);
+
+		TEST_ASSERT(regdom_punycode(buf, sizeof buf, "sub.Example.ORG") > 0);
+		TEST_ASSERT(strcmp(buf, "example.org") == 0);
+
+		TEST_ASSERT(regdom_idna(buf, 4, "example.com") == -1);
+		TEST_ASSERT(regdom_idna(NULL, sizeof buf, "example.com") == -1);
+		TEST_ASSERT(regdom_idna(buf, sizeof buf, NULL) == -1);
+
+		TEST_ASSERT(regdom_punycode(buf, sizeof buf, "sub.example.co.uk") > 0);
+		TEST_ASSERT(strcmp(buf, "example.co.uk") == 0);
+
+		TEST_ASSERT(regdom_punycode(buf, sizeof buf, ".example.com") == 0);
+		TEST_ASSERT(regdom_punycode(buf, sizeof buf, NULL) == 0);
+		TEST_ASSERT(regdom_punycode(buf, 4, "sub.example.com") == -1);
+
+#ifdef HAVE_IDNA_TO_ASCII_8Z
+		TEST_ASSERT(regdom_idna(buf, sizeof buf, "m\xc3\xbcnchen.de") == 0);
+		TEST_ASSERT(strcmp(buf, "xn--mnchen-3ya.de") == 0);
+		TEST_ASSERT(regdom_punycode(buf, sizeof buf, "mail.m\xc3\xbcnchen.de") > 0);
+		TEST_ASSERT(strcmp(buf, "xn--mnchen-3ya.de") == 0);
+#endif
 	}
 
 	return;

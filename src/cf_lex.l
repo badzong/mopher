@@ -18,14 +18,13 @@ comment		#.*$
 
 %{
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
 
 #include "mopher.h"
 #include "cf_yacc.h"
-
-#define cf_error(...) parser_error(&cf_parser, __VA_ARGS__)
 
 %}
 %%
@@ -105,32 +104,34 @@ comment		#.*$
 
 {tt}		return yytext[0];
 {comment}	;
-[ \t]		;
+[ \t\r]		;
 \n		parser_next_line(&cf_parser);
 
-.		cf_parser_error("unknown token '%s' in %s on line %d", yytext, parser_current_file(&acl_parser), parser_current_line(&acl_parser));
+.		cf_parser_error("unknown token '%s'", yytext);
 
 <incl>[ \t]*	/* eat the whitespace */
-<incl>[^ \t\n]+	{ /* got the include file name */
-	yyin = fopen(yytext, "r");
-	if (!yyin)
+<incl>[^ \t\r\n]+	{ /* got the include file name */
+	FILE *inc = fopen(yytext, "r");
+	if (!inc)
 	{
 		cf_parser_error("Failed to open %s: %s", yytext, strerror(errno));
 	}
 
 	parser_stack(&cf_parser, YY_CURRENT_BUFFER, yytext);
-	yy_switch_to_buffer(yy_create_buffer(yyin, YY_BUF_SIZE));
+	parser_set_stream(&cf_parser, inc);
+	yy_switch_to_buffer(yy_create_buffer(inc, YY_BUF_SIZE));
 	BEGIN(INITIAL);
 }
-     
+
 <<EOF>> {
-	yy_delete_buffer(parser_current_yy_buffer(&cf_parser));
 	if (parser_pop(&cf_parser) == 0)
 	{
+		yylex_destroy();
 		yyterminate();
 	}
 	else
 	{
+		yy_delete_buffer(YY_CURRENT_BUFFER);
 		yy_switch_to_buffer(parser_current_yy_buffer(&cf_parser));
 	}
 }

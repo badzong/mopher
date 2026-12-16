@@ -27,7 +27,11 @@ dblog_dump_string(var_t *mailspec, char *key)
 		return -1;
 	}
 
-	snprintf(newkey, sizeof newkey, "%s_str", key);
+	if (snprintf(newkey, sizeof newkey, "%s_str", key) >= (int) sizeof newkey)
+	{
+		log_error("dblog_dump_string: key buffer exhausted");
+		return -1;
+	}
 
 	if (vtable_set_new(mailspec, VT_STRING, newkey, buffer,
 		VF_COPY | VF_EXP_FREE) == -1)
@@ -72,7 +76,7 @@ dblog_update(milter_stage_t stage, acl_action_type_t at, var_t *mailspec)
 
 	if (dbt_db_set(&dblog_dbt, record))
 	{
-		log_error("dblog_udpate: dbt_db_set failed");
+		log_error("dblog_update: dbt_db_set failed");
 		goto error;
 	}
 
@@ -138,14 +142,14 @@ dblog_init(void)
 
 	if (scheme == NULL)
 	{
-		log_die(EX_SOFTWARE, "counter_init: vlist_scheme failed");
+		log_die(EX_SOFTWARE, "dblog_init: vlist_scheme failed");
 	}
 
 	dblog_dbt.dbt_scheme		= scheme;
 	dblog_dbt.dbt_validate		= dbt_common_validate;
 	if (dbt_register("dblog", &dblog_dbt))
 	{
-		log_die(EX_SOFTWARE, "counter_init: dbt_register failed");
+		log_die(EX_SOFTWARE, "dblog_init: dbt_register failed");
 	}
 
 	acl_update_callback(dblog_update);

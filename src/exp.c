@@ -1,3 +1,5 @@
+#include <limits.h>
+#include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
 #include <regex.h>
@@ -14,6 +16,7 @@
 
 static sht_t *exp_defs;
 static ll_t *exp_garbage;
+static pthread_mutex_t exp_garbage_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static VAR_INT_T exp_true_int  = 1;
 static VAR_INT_T exp_false_int = 0;
@@ -26,7 +29,7 @@ var_t exp_false = { VT_INT, NULL, &exp_false_int, VF_KEEP };
 static void
 exp_function_delete(exp_t *exp)
 {
-	exp_function_t *ef = exp->ex_data;;
+	exp_function_t *ef = exp->ex_data;
 
 	free(ef->ef_name);
 	free(ef);
@@ -87,10 +90,13 @@ exp_create(exp_type_t type, void *data)
 	exp->ex_type = type;
 	exp->ex_data = data;
 
+	pthread_mutex_lock(&exp_garbage_mutex);
 	if (LL_INSERT(exp_garbage, exp) == -1)
 	{
+		pthread_mutex_unlock(&exp_garbage_mutex);
 		log_die(EX_OSERR, "exp_create: LL_INSERT failed");
 	}
+	pthread_mutex_unlock(&exp_garbage_mutex);
 
 	return exp;
 }
@@ -313,9 +319,15 @@ exp_eval_list(exp_t *exp, var_t *mailspec)
 	while ((exp_item = ll_next(exp_list, &pos)))
 	{
 		var_item = exp_eval(exp_item, mailspec);
+		if (var_item == NULL)
+		{
+			log_error("exp_eval_list: exp_eval failed");
+			goto error;
+		}
 
 		if (vlist_append(var_list, var_item))
 		{
+			exp_free(var_item);
 			log_sys_error("exp_eval_list: malloc");
 			goto error;
 		}
@@ -328,6 +340,11 @@ error:
 
 	if (var_list)
 	{
+		ll_t *ll = var_list->v_data;
+		if (ll != NULL)
+		{
+			ll_clear(ll, (ll_delete_t) exp_free);
+		}
 		var_delete(var_list);
 	}
 
@@ -623,6 +640,7 @@ exp_assign(exp_t *left, exp_t *right, var_t *mailspec)
 
 	if (acl_variable_assign(mailspec, name, value))
 	{
+		exp_free(value);
 		log_error("exp_eval_variable: acl_variable_assign failed");
 		return NULL;
 	}
@@ -666,6 +684,7 @@ exp_compare(int op, var_t *left, var_t *right)
 		case EQ:
 			return EXP_FALSE;
 		}
+		break;
 	case 0:
 		switch(op)
 		{
@@ -679,6 +698,7 @@ exp_compare(int op, var_t *left, var_t *right)
 		case NE:
 			return EXP_FALSE;
 		}
+		break;
 	case 1:
 		switch(op)
 		{
@@ -692,6 +712,7 @@ exp_compare(int op, var_t *left, var_t *right)
 		case EQ:
 			return EXP_FALSE;
 		}
+		break;
 	}
 
 	log_warning("exp_compare: var_compare returned unexpected value");
@@ -834,8 +855,34 @@ exp_math_int(int op, var_t *left, var_t *right)
 	case '+':	x = *l + *r;	break;
 	case '-':	x = *l - *r;	break;
 	case '*':	x = *l * *r;	break;
-	case '/':	x = *l / *r;	break;
-	case '%':	x = *l % *r;	break;
+	case '/':
+		if (*r == 0)
+		{
+			log_error("exp_math_int: division by zero");
+			return NULL;
+		}
+		if (*l == LONG_MIN && *r == -1)
+		{
+			log_error("exp_math_int: integer overflow in division");
+			return NULL;
+		}
+		x = *l / *r;
+		break;
+	case '%':
+		if (*r == 0)
+		{
+			log_error("exp_math_int: modulo by zero");
+			return NULL;
+		}
+		if (*l == LONG_MIN && *r == -1)
+		{
+			x = 0;
+		}
+		else
+		{
+			x = *l % *r;
+		}
+		break;
 
 	default:
 		log_error("exp_math_int: bad operation");
@@ -872,7 +919,14 @@ exp_math_float(int op, var_t *left, var_t *right)
 	case '+':	x = *l + *r;	break;
 	case '-':	x = *l - *r;	break;
 	case '*':	x = *l * *r;	break;
-	case '/':	x = *l / *r;	break;
+	case '/':
+		if (*r == 0.0)
+		{
+			log_error("exp_math_float: division by zero");
+			return NULL;
+		}
+		x = *l / *r;
+		break;
 
 	default:
 		log_error("exp_math_float: bad operation");
@@ -964,6 +1018,7 @@ exp_not(var_t *v)
 	}
 	if (v->v_data == NULL)
 	{
+		exp_free(v);
 		return EXP_EMPTY;
 	}
 
@@ -1062,12 +1117,12 @@ exp_eval_regex(int op, var_t *left, var_t *right)
 	flags = REG_EXTENDED | REG_NOSUB;
 	for (p = pattern; *p; ++p)
 	{
-		if (isupper((int) *p))
+		if (isupper((unsigned char) *p))
 		{
 			break;
 		}
 	}
-	// If pattern is all lower perform case insensitiv matching
+	// If pattern is all lower perform case insensitive matching
 	if(*p == 0)
 	{
 		flags |= REG_ICASE;
@@ -1093,6 +1148,12 @@ exp_eval_regex(int op, var_t *left, var_t *right)
 	if (pattern_copy)
 	{
 		var_delete(pattern_copy);
+	}
+
+	if (match != 0 && match != REG_NOMATCH)
+	{
+		log_error("exp_eval_regex: regexec error %d", match);
+		return NULL;
 	}
 
 	if (op == NR)
@@ -1149,9 +1210,11 @@ exp_eval_in(var_t *needle, var_t *haystack)
 	pos = LL_START(list);
 	while ((v = ll_next(list, &pos)))
 	{
+		cmp = 1;
 		if (var_compare(&cmp, needle, v))
 		{
 			log_error("exp_eval_in: var_compare failed");
+			continue;
 		}
 
 		if (cmp == 0)
@@ -1166,6 +1229,8 @@ exp_eval_in(var_t *needle, var_t *haystack)
 var_t *
 exp_addr_prefix(var_t *addr, var_t *prefix)
 {
+	var_t *copy;
+
 	if (addr == NULL || prefix == NULL)
 	{
 		log_error("exp_addr_prefix: operator is null");
@@ -1184,9 +1249,21 @@ exp_addr_prefix(var_t *addr, var_t *prefix)
 		return NULL;
 	}
 
-	util_addr_prefix(addr->v_data, * (VAR_INT_T *) prefix->v_data);
+	if (addr->v_data == NULL || prefix->v_data == NULL)
+	{
+		return EXP_EMPTY;
+	}
 
-	return addr;
+	copy = var_create(VT_ADDR, NULL, addr->v_data, VF_COPYDATA | VF_EXP_FREE);
+	if (copy == NULL)
+	{
+		log_error("exp_addr_prefix: var_create failed");
+		return NULL;
+	}
+
+	util_addr_prefix(copy->v_data, (int) *(VAR_INT_T *) prefix->v_data);
+
+	return copy;
 }
 
 var_t *
@@ -1238,12 +1315,11 @@ exp_eval_operation(exp_t *exp, var_t *mailspec)
 	}
 
 	/*
-	 * Hack: IS_NULL operator
+	 * IS_NULL operator (exp_is_null frees left)
 	 */
 	if (eo->eo_operator == IS_NULL)
 	{
-		result = exp_is_null(left);
-		goto exit;
+		return exp_is_null(left);
 	}
 
 	/*
@@ -1481,11 +1557,13 @@ exp_clear(void)
 	if (exp_defs)
 	{
 		sht_delete(exp_defs);
+		exp_defs = NULL;
 	}
 
 	if (exp_garbage)
 	{
 		ll_delete(exp_garbage, (ll_delete_t) exp_delete);
+		exp_garbage = NULL;
 	}
 
 	return;
@@ -1620,19 +1698,17 @@ exp_test(int n)
 	TEST_ASSERT(exp_eval(exp_operation(AND, exp_test_addr_3, exp_test_addr_4), NULL) == EXP_TRUE);
 	TEST_ASSERT(exp_eval(exp_operation(AND, exp_test_null, exp_test_null), NULL) == EXP_EMPTY);
 
-	// OR
-	/*
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_int_0, exp_test_float_0), NULL) == EXP_FALSE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_str_1, exp_test_float_0), NULL) == EXP_TRUE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_str_0, exp_test_int_1), NULL) == EXP_TRUE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_int_1, exp_test_float_1), NULL) == EXP_TRUE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_null, exp_test_str_0), NULL) == EXP_EMPTY);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_int_1, exp_test_null), NULL) == EXP_TRUE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_addr_0, exp_test_addr_1), NULL) == EXP_FALSE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_addr_1, exp_test_str_0), NULL) == EXP_FALSE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_addr_0, exp_test_addr_4), NULL) == EXP_TRUE);
-	TEST_ASSERT(exp_eval(exp_operation(OR, exp_test_null, exp_test_null), NULL) == EXP_EMPTY);
-	*/
+	// OR (Perl-style short-circuit returns first truthy operand, else right)
+	TEST_ASSERT(!exp_is_true(exp_operation(OR, exp_test_int_0, exp_test_float_0), NULL));
+	TEST_ASSERT(exp_is_true(exp_operation(OR, exp_test_str_1, exp_test_float_0), NULL));
+	TEST_ASSERT(exp_is_true(exp_operation(OR, exp_test_str_0, exp_test_int_1), NULL));
+	TEST_ASSERT(exp_is_true(exp_operation(OR, exp_test_int_1, exp_test_float_1), NULL));
+	TEST_ASSERT(!exp_is_true(exp_operation(OR, exp_test_null, exp_test_str_0), NULL));
+	TEST_ASSERT(exp_is_true(exp_operation(OR, exp_test_int_1, exp_test_null), NULL));
+	TEST_ASSERT(!exp_is_true(exp_operation(OR, exp_test_addr_0, exp_test_addr_1), NULL));
+	TEST_ASSERT(!exp_is_true(exp_operation(OR, exp_test_addr_1, exp_test_str_0), NULL));
+	TEST_ASSERT(exp_is_true(exp_operation(OR, exp_test_addr_0, exp_test_addr_4), NULL));
+	TEST_ASSERT(!exp_is_true(exp_operation(OR, exp_test_null, exp_test_null), NULL));
 
 	// < 
 	TEST_ASSERT(exp_eval(exp_operation('<', exp_test_int_0, exp_test_int_1), NULL) == EXP_TRUE);
@@ -1797,6 +1873,100 @@ exp_test(int n)
 	TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('/', exp_test_float_2, exp_test_int_2), exp_test_float_1), NULL) == EXP_TRUE);
 	TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('/', exp_test_float_3, exp_test_int_3), exp_test_float_1), NULL) == EXP_TRUE);
 	TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('/', exp_test_int_3, exp_test_float_3), exp_test_int_2), NULL) == EXP_TRUE);
+
+	// % modulo & division/modulo by zero + LONG_MIN/-1 safety (no SIGFPE!)
+	{
+		VAR_INT_T lmin = LONG_MIN;
+		VAR_INT_T neg1 = -1;
+		exp_t *e_lmin = exp_constant(VT_INT, &lmin, VF_COPYDATA);
+		exp_t *e_neg1 = exp_constant(VT_INT, &neg1, VF_COPYDATA);
+
+		TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('%', exp_test_int_3, exp_test_int_2), exp_test_int_1), NULL) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation('/', exp_test_int_1, exp_test_int_0), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation('%', exp_test_int_1, exp_test_int_0), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation('/', exp_test_float_1, exp_test_float_0), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation('/', e_lmin, e_neg1), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('%', e_lmin, e_neg1), exp_test_int_0), NULL) == EXP_TRUE);
+	}
+
+	// IS_NULL (including VF_EXP_FREE computed expression: regression test for double-free!)
+	TEST_ASSERT(exp_eval(exp_operation(IS_NULL, exp_test_null, NULL), NULL) == EXP_TRUE);
+	TEST_ASSERT(exp_eval(exp_operation(IS_NULL, exp_test_int_1, NULL), NULL) == EXP_FALSE);
+	TEST_ASSERT(exp_eval(exp_operation(IS_NULL, exp_operation('+', exp_test_int_1, exp_test_int_2), NULL), NULL) == EXP_FALSE);
+
+	// Regex ~ and NR (case-insensitive for lowercase, case-sensitive when uppercase)
+	{
+		exp_t *hay = exp_constant(VT_STRING, "HelloWorld123", VF_COPYDATA);
+		exp_t *pat_ci = exp_constant(VT_STRING, "^hello.*123$", VF_COPYDATA);
+		exp_t *pat_cs_ok = exp_constant(VT_STRING, "HelloWorld", VF_COPYDATA);
+		exp_t *pat_cs_no = exp_constant(VT_STRING, "HELLOWORLD", VF_COPYDATA);
+		exp_t *pat_bad = exp_constant(VT_STRING, "[unterminated", VF_COPYDATA);
+
+		TEST_ASSERT(exp_eval(exp_operation('~', hay, pat_ci), NULL) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation(NR, hay, pat_ci), NULL) == EXP_FALSE);
+		TEST_ASSERT(exp_eval(exp_operation('~', hay, pat_cs_ok), NULL) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation('~', hay, pat_cs_no), NULL) == EXP_FALSE);
+		TEST_ASSERT(exp_eval(exp_operation(NR, hay, pat_cs_no), NULL) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation('~', hay, pat_bad), NULL) == NULL);
+	}
+
+	// Address prefix operator / (must NOT mutate original constant!)
+	{
+		VAR_INT_T p24 = 24;
+		exp_t *e_p24 = exp_constant(VT_INT, &p24, VF_COPYDATA);
+		exp_t *e_net = exp_constant(VT_ADDR, util_strtoaddr("127.0.0.0"), VF_REF);
+		var_t *prefixed = exp_eval(exp_operation('/', exp_test_addr_2, e_p24), NULL);
+		var_t *orig_cmp;
+
+		TEST_ASSERT(prefixed != NULL);
+		TEST_ASSERT(prefixed->v_type == VT_ADDR);
+		TEST_ASSERT(util_addrcmp(prefixed->v_data, ((var_t *) e_net->ex_data)->v_data) == 0);
+		exp_free(prefixed);
+
+		// Verify exp_test_addr_2 is still 127.0.0.1 (not mutated to 127.0.0.0!)
+		orig_cmp = exp_eval(exp_operation(EQ, exp_test_addr_2, e_net), NULL);
+		TEST_ASSERT(orig_cmp == EXP_FALSE);
+	}
+
+	// IN operator on list
+	{
+		ll_t *lst = ll_create();
+		exp_t *elist;
+		TEST_ASSERT(lst != NULL);
+		LL_INSERT(lst, exp_test_int_1);
+		LL_INSERT(lst, exp_test_int_3);
+		elist = exp_create(EX_LIST, lst);
+		TEST_ASSERT(exp_eval(exp_operation(IN, exp_test_int_1, elist), NULL) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation(IN, exp_test_int_2, elist), NULL) == EXP_FALSE);
+		TEST_ASSERT(exp_eval(exp_operation(IN, exp_test_int_3, elist), NULL) == EXP_TRUE);
+	}
+
+	// Ternary conditional, IS_SET, and variable assignment in per-thread mailspec
+	{
+		var_t *ms = vtable_create("mailspec", VF_KEEPNAME);
+		VAR_INT_T sym_val = 42;
+		exp_t *e_sym_ok = exp_create(EX_SYMBOL, strdup("my_sym"));
+		exp_t *e_sym_no = exp_create(EX_SYMBOL, strdup("no_sym"));
+		exp_t *e_var = exp_create(EX_VARIABLE, strdup("$x"));
+		var_t *res;
+
+		TEST_ASSERT(ms != NULL);
+		TEST_ASSERT(vtable_set_new(ms, VT_INT, "my_sym", &sym_val, VF_COPY) == 0);
+		TEST_ASSERT(exp_eval(exp_operation(IS_SET, e_sym_ok, NULL), ms) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation(IS_SET, e_sym_no, NULL), ms) == EXP_FALSE);
+
+		// Ternary
+		TEST_ASSERT(exp_eval(exp_ternary_cond(exp_test_int_1, exp_test_int_2, exp_test_int_3), ms) == exp_test_int_2->ex_data);
+		TEST_ASSERT(exp_eval(exp_ternary_cond(exp_test_int_0, exp_test_int_2, exp_test_int_3), ms) == exp_test_int_3->ex_data);
+
+		// Variable assignment & read back
+		res = exp_eval(exp_operation('=', e_var, exp_operation('+', exp_test_int_1, exp_test_int_2)), ms);
+		TEST_ASSERT(res != NULL);
+		exp_free(res);
+		TEST_ASSERT(exp_eval(exp_operation(EQ, e_var, exp_test_int_3), ms) == EXP_TRUE);
+
+		var_delete(ms);
+	}
 
 	return;
 }

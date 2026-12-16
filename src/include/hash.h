@@ -10,6 +10,10 @@ hash_t hash_djb(void *key, uint32_t len);
 hash_t hash_test(void *key, uint32_t len);
 hash_t hash_chain(void *key, uint32_t len);
 
+#ifdef DEBUG
+void hash_unit_test(int n);
+#endif
+
 #define HASH hash_one_at_a_time
 //#define HASH hash_djb
 //#define HASH hash_test

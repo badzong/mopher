@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include <string.h>
 
 #include <mopher.h>
 
@@ -22,8 +23,15 @@ var_t *
 vtable_lookup(var_t *table, char *name)
 {
 	var_t lookup;
-	ht_t *ht = table->v_data;
+	ht_t *ht;
 
+	if (table == NULL || name == NULL || table->v_type != VT_TABLE)
+	{
+		return NULL;
+	}
+
+	ht = table->v_data;
+	memset(&lookup, 0, sizeof lookup);
 	lookup.v_name = name;
 
 	return ht_lookup(ht, &lookup);
@@ -48,7 +56,13 @@ var_t *
 vtable_getva(var_type_t type, var_t *table, va_list ap)
 {
 	char *key;
+	char *last_key = "(root)";
 	var_t *v = table;
+
+	if (table == NULL)
+	{
+		return NULL;
+	}
 
 	for(;;) {
 		key = va_arg(ap, char *);
@@ -70,11 +84,12 @@ vtable_getva(var_type_t type, var_t *table, va_list ap)
 			log_debug("vtable_getva: no data for \"%s\"", key);
 			return NULL;
 		}
+		last_key = key;
 	}
 
 	if (v->v_type != type)
 	{
-		log_warning("vtable_getva: type mismatch for \"%s\"", key);
+		log_warning("vtable_getva: type mismatch for \"%s\"", last_key);
 		return NULL;
 	}
 
@@ -117,8 +132,15 @@ int
 vtable_set(var_t *table, var_t *v)
 {
 	ht_t *ht = table->v_data;
+	var_t *existing;
 
-	if (ht_lookup(ht, v) != NULL)
+	existing = ht_lookup(ht, v);
+	if (existing == v)
+	{
+		return 0;
+	}
+
+	if (existing != NULL)
 	{
 		ht_remove(ht, v);
 	}
@@ -165,6 +187,8 @@ vtable_remv(var_t *table, ...)
 		vtable_remove(table, name);
 	}
 
+	va_end(ap);
+
 	return;
 }
 
@@ -181,7 +205,13 @@ vtable_set_new(var_t *table, var_type_t type, char *name, void *data, int flags)
 		return -1;
 	}
 
-	return vtable_set(table, v);
+	if (vtable_set(table, v))
+	{
+		var_delete(v);
+		return -1;
+	}
+
+	return 0;
 }
 
 
@@ -204,10 +234,13 @@ vtable_setv(var_t *table, ...)
 
 		if (vtable_set_new(table, type, name, data, flags))
 		{
+			va_end(ap);
 			log_warning("vtable_setv: vtable_set_new failed");
 			return -1;
 		}
 	}
+
+	va_end(ap);
 
 	return 0;
 }
@@ -219,11 +252,21 @@ vtable_rename(var_t *table, char *old, char *new)
 	var_t *record;
 	ht_t *ht = table->v_data;
 
+	if (table == NULL || old == NULL || new == NULL)
+	{
+		return -1;
+	}
+
 	record = vtable_lookup(table, old);
 	if (record == NULL)
 	{
 		log_debug("vtable_rename: \"%s\" not in table", old);
 		return -1;
+	}
+
+	if (strcmp(old, new) == 0)
+	{
+		return 0;
 	}
 
 	if (vtable_set_new(table, record->v_type, new, record->v_data,
@@ -260,6 +303,11 @@ vtable_list_get(var_t *table, char *listname)
 			var_delete(list);
 			return NULL;
 		}
+	}
+	else if (list->v_type != VT_LIST)
+	{
+		log_error("vtable_list_get: \"%s\" is not a list", listname);
+		return NULL;
 	}
 
 	return list;

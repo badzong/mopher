@@ -14,7 +14,7 @@ ll_init(ll_t * ll)
 }
 
 ll_t *
-ll_create()
+ll_create(void)
 {
 	ll_t *ll;
 

@@ -1,3 +1,9 @@
+/* System extensions */
+#undef _GNU_SOURCE
+#undef _POSIX_PTHREAD_SEMANTICS
+#undef _TANDEM_SOURCE
+#undef __EXTENSIONS__
+
 /* Package properties */
 #undef PACKAGE_BUGREPORT
 #undef PACKAGE_NAME
@@ -9,4 +15,8 @@
 /* Modules */
 #undef WITH_MOD_BDB
 #undef WITH_MOD_MYSQL
+#undef WITH_MOD_PGSQL
+#undef WITH_MOD_SQLITE3
+#undef WITH_MOD_MONGODB
 #undef WITH_MOD_SPF
+#undef WITH_MOD_GEOIP

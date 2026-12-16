@@ -1,13 +1,14 @@
-#ifndef _DBT_H_
-#define _DBT_H_
+#ifndef MOPHER_DBT_H
+#define MOPHER_DBT_H
 
 #include <pthread.h>
+#include <time.h>
 
 #include <var.h>
 #include <sql.h>
 
 
-#define DBT_LOCK	1<<0
+#define DBT_LOCK	(1<<0)
 #define DBT_FIELD_MAX   256
 
 typedef void (*dbt_db_init_t)(void);
@@ -50,7 +51,7 @@ typedef struct dbt {
 	char			 *dbt_database;
 	var_t			 *dbt_scheme;
 	int			  dbt_cleanup_interval;
-	int			  dbt_cleanup_schedule;
+	time_t			  dbt_cleanup_schedule;
 	int			  dbt_cleanup_deleted;
 	int			(*dbt_validate)(struct dbt *, var_t *);
 	char			  dbt_expire_field[DBT_FIELD_MAX + 1];
@@ -66,7 +67,7 @@ typedef struct dbt {
 typedef int (*dbt_validate_t)(dbt_t *dbt, var_t *record);
 
 #define DBT_DB_OPEN(dbt) (dbt)->dbt_driver->dd_open(dbt)
-#define DBT_DB_CLOSE(DBT) (dbt)->dbt_driver->dd_close(dbt)
+#define DBT_DB_CLOSE(DBT) (DBT)->dbt_driver->dd_close(DBT)
 #define DBT_VALIDATE(dbt, var) (dbt)->dbt_validate(dbt, var)
 
 /*
@@ -86,7 +87,7 @@ int dbt_common_validate(dbt_t *dbt, var_t *record);
 int dbt_open_database(dbt_t *dbt);
 void dbt_open_databases(void);
 void dbt_init(int start_threads);
-void dbt_clear();
+void dbt_clear(void);
 dbt_t * dbt_lookup(char *name);
 int dbt_dump(char **dump, char *tablename);
 
@@ -101,4 +102,4 @@ void dbt_test_stage2(int n);
 void dbt_test_clear(void);
 
 
-#endif /* _DBT_H_ */
+#endif /* MOPHER_DBT_H */
