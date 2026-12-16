@@ -256,6 +256,93 @@ that require some configuration.
 See
 .Xr mopherd.acl 5
 for additional information on usage and behaviour.
+.Ss ARC and Authentication-Results
+.Em arc
+validates incoming Authenticated Received Chains
+.Pq RFC 8617 ,
+formats RFC 8601
+.Sq Authentication-Results
+headers, and can optionally seal forwarded messages with a new ARC set.
+.Pp
+The following directives control
+.Em arc :
+.Bl -tag -width 4n
+.It Sy arc_allow_sha1 Pq 1
+Allow legacy
+.Sq rsa-sha1
+signatures during ARC verification (1 to allow, 0 to reject).
+.It Sy arc_algorithm Pq Qq rsa-sha256
+Signing algorithm for ARC sealing
+.Pq Qq rsa-sha256 or Qq ed25519-sha256 .
+.It Sy arc_domain Pq unset
+Signing domain
+.Pq d=
+for ARC sealing.
+.It Sy arc_key Pq unset
+Path to PEM-encoded RSA or Ed25519 private key for ARC sealing.
+.It Sy arc_min_rsa_bits Pq 1024
+Minimum accepted RSA key size in bits.
+.It Sy arc_seal Pq 0
+Set to 1 to prepend a new ARC header set on accepted messages at EOM.
+.It Sy arc_selector Pq unset
+Selector
+.Pq s=
+for ARC sealing.
+.It Sy arc_sign_headers Pq unset
+Optional colon-separated header list for
+.Sq ARC-Message-Signature .
+.It Sy auth_results_header Pq 0
+Set to 1 to prepend an
+.Sq Authentication-Results
+header on accepted messages at EOM.
+.It Sy authserv_id Pq hostname
+Authentication service identifier used in
+.Sq Authentication-Results
+and
+.Sq ARC-Authentication-Results .
+.El
+.Ss DKIM Verifier and Signer
+.Em dkim
+verifies
+.Sq DKIM-Signature
+headers
+.Pq RFC 6376 / RFC 8463
+and can optionally sign outbound messages.
+.Pp
+The following directives control
+.Em dkim :
+.Bl -tag -width 4n
+.It Sy dkim_algorithm Pq Qq rsa-sha256
+Signing algorithm
+.Pq Qq rsa-sha256 or Qq ed25519-sha256 .
+.It Sy dkim_allow_sha1 Pq 1
+Allow legacy
+.Sq rsa-sha1
+signatures during verification (1 to allow, 0 to reject).
+.It Sy dkim_canonicalization Pq Qq relaxed/relaxed
+Header/body canonicalization mode for signing.
+.It Sy dkim_domain Pq unset
+Signing domain
+.Pq d=
+for outbound DKIM signing.
+.It Sy dkim_key Pq unset
+Path to PEM-encoded RSA or Ed25519 private key for DKIM signing.
+.It Sy dkim_max_signatures Pq 10
+Maximum number of
+.Sq DKIM-Signature
+headers evaluated per message.
+.It Sy dkim_min_rsa_bits Pq 1024
+Minimum accepted RSA key size in bits.
+.It Sy dkim_selector Pq unset
+Selector
+.Pq s=
+for outbound DKIM signing.
+.It Sy dkim_sign Pq 0
+Set to 1 to sign accepted messages at EOM.
+.It Sy dkim_sign_headers Pq unset
+Optional colon-separated list of headers to include in
+.Sq h= .
+.El
 .Ss ClamAV Resolver
 .Em clamav
 submits messages to clamd and maps the evaluation results to

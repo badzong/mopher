@@ -153,6 +153,7 @@ test_run(int optind, int argc, char **argv)
 		{"sql.c", NULL, sql_test, NULL},
 		{"base64.c", NULL, base64_test, NULL},
 		{"blob.c", NULL, blob_test, NULL},
+		{"auth.c", regdom_test_init, auth_test, regdom_clear},
 
 		// Database drivers are tested through dbt.c
                 {"memdb.c", dbt_test_memdb_init, dbt_test_stage1, dbt_test_clear },

@@ -10,3 +10,7 @@
 #undef WITH_MOD_BDB
 #undef WITH_MOD_MYSQL
 #undef WITH_MOD_SPF
+#undef WITH_MOD_DKIM
+#undef WITH_MOD_DMARC
+#undef WITH_MOD_ARC
+#undef WITH_OPENSSL

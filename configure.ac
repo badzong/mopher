@@ -79,6 +79,42 @@ AC_CHECK_FUNCS([dlopen dlsym dlerror dlclose],
   )
 )
 
+# Check for DNS resolver library (needed for SPF, DKIM, DMARC, ARC)
+AC_SEARCH_LIBS([__res_nquery], [resolv], [],
+  [AC_SEARCH_LIBS([res_nquery], [resolv], [],
+    [AC_CHECK_LIB([resolv], [ns_initparse], [LIBS="$LIBS -lresolv"])])])
+AC_SEARCH_LIBS([ns_initparse], [resolv])
+
+# Check for OpenSSL libcrypto (needed for DKIM and ARC)
+AC_ARG_WITH([openssl], AS_HELP_STRING([--with-openssl], [build with OpenSSL for DKIM and ARC support]))
+AC_CHECK_LIB([crypto], [EVP_DigestVerifyInit], [have_crypto="yes"], [have_crypto="no"])
+AC_CHECK_HEADERS([openssl/evp.h], [have_evp_h="yes"], [have_evp_h="no"])
+
+if test "$have_crypto" = "yes" -a "$have_evp_h" = "yes"
+then
+  have_openssl="yes"
+else
+  have_openssl="no"
+fi
+
+AS_IF(
+  [test -z "$with_openssl"], [with_openssl="$have_openssl"],
+  [test "$with_openssl" = "yes" -a "$have_openssl" = "no"],
+    AC_MSG_FAILURE([OpenSSL libcrypto failed (--without-openssl to disable DKIM/ARC)])
+)
+
+if test "$with_openssl" = "yes"
+then
+  LIBS="$LIBS -lcrypto"
+  AC_DEFINE([WITH_OPENSSL])
+  MOD_DKIM="dkim.so"
+  MOD_ARC="arc.so"
+  AC_SUBST([MOD_DKIM])
+  AC_SUBST([MOD_ARC])
+  AC_DEFINE([WITH_MOD_DKIM])
+  AC_DEFINE([WITH_MOD_ARC])
+fi
+
 # Check for BerkeleyDB support
 AC_ARG_WITH([bdb], AS_HELP_STRING([--with-bdb], [build with BerkeleyDB support]))
 
@@ -201,23 +237,13 @@ then
 fi
 
 
-# Check for spf2 support
-AC_ARG_WITH([spf2], AS_HELP_STRING([--with-spf2], [build with SPF support (libspf2)]))
-AC_CHECK_LIB([spf2], [SPF_request_new], [have_spf2="yes"], [have_spf2="no"])
-
-AS_IF(
-  [test -z "$with_spf2"], [with_spf2="$have_spf2"],
-  [test "$with_spf2" = "yes" -a "$have_spf2" = "no"],
-    AC_MSG_FAILURE([libspf2 failed (--without-spf2 to disable)])
-)
-
-if test "$with_spf2" = "yes"
-then
-  MOD_SPF="spf.so"
-  AC_SUBST([MOD_SPF])
-  AC_DEFINE([WITH_MOD_SPF])
-  AS_IF([test "$enable_dynamic" = "no"], [MOD_LIBS="$MOD_LIBS -lspf2"])
-fi
+# Built-in SPF and DMARC modules (RFC 7208 / RFC 7489, no external libspf2 required)
+MOD_SPF="spf.so"
+MOD_DMARC="dmarc.so"
+AC_SUBST([MOD_SPF])
+AC_SUBST([MOD_DMARC])
+AC_DEFINE([WITH_MOD_SPF])
+AC_DEFINE([WITH_MOD_DMARC])
 
 
 # Check for GeoIP support
