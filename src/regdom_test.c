@@ -1,6 +1,6 @@
 /* Generated file, see make/mk.admin for details. */
 // Any copyright is dedicated to the Public Domain.
-// http://creativecommons.org/publicdomain/zero/1.0/
+// https://creativecommons.org/publicdomain/zero/1.0/
 
 // NULL input.
 {NULL, NULL, 0},
@@ -39,10 +39,10 @@
 {"a.b.example.uk.com", "example.uk.com", 0},
 {"test.ac", "test.ac", 0},
 // TLD with only 1 (wildcard) rule.
-{"cy", NULL, 0},
-{"c.cy", NULL, 0},
-{"b.c.cy", "b.c.cy", 0},
-{"a.b.c.cy", "b.c.cy", 0},
+{"mm", NULL, 0},
+{"c.mm", NULL, 0},
+{"b.c.mm", "b.c.mm", 0},
+{"a.b.c.mm", "b.c.mm", 0},
 // More complex TLD.
 {"jp", NULL, 0},
 {"test.jp", "test.jp", 0},

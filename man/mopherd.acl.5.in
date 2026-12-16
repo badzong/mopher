@@ -611,6 +611,36 @@ where
 .Em id
 is an unquoted \%identifier string.
 .\"
+.It Sy arc Pq string, eom
+ARC chain validation result
+.Pq RFC 8617 .
+Comparable with the pre-defined constants:
+.Sy ARC_NONE ,
+.Sy ARC_PASS ,
+.Sy ARC_FAIL .
+.\"
+.It Sy arc_chain_len Pq int, eom
+Number of ARC sets present in the message
+.Pq 0-50 .
+.\"
+.It Sy arc_oldest_pass Pq int, eom
+Oldest ARC instance number whose seal verified cleanly
+.Pq 0 if none or failed .
+.\"
+.It Sy arc_reason Pq string, eom
+Human-readable explanation for the result in
+.Em arc .
+.\"
+.It Sy arc_seal_domains Pq list, eom
+List of signing domains
+.Pq d=
+from the ARC-Seal chain.
+.\"
+.It Sy auth_results Pq string, eom
+RFC 8601
+.Sq Authentication-Results
+header value summarizing SPF, DKIM, DMARC, and ARC results.
+.\"
 .It Sy body Pq string, eom
 String containing the whole message body.
 .\"
@@ -633,6 +663,111 @@ Number of previously delivered messages by origin for penpal.
 .\"
 .It Sy counter_relay Pq int, any
 Number of previously delivered messages by origin.
+.\"
+.It Sy dkim Pq string, eom
+Overall DKIM signature verification result
+.Pq RFC 6376 / RFC 8463 .
+Comparable with the pre-defined constants:
+.Sy DKIM_NONE ,
+.Sy DKIM_PASS ,
+.Sy DKIM_FAIL ,
+.Sy DKIM_POLICY ,
+.Sy DKIM_NEUTRAL ,
+.Sy DKIM_TEMPERROR ,
+.Sy DKIM_PERMERROR .
+.\"
+.It Sy dkim_algorithm Pq string, eom
+Signing algorithm
+.Pq a=
+of the primary DKIM signature.
+.\"
+.It Sy dkim_count Pq int, eom
+Total number of
+.Sq DKIM-Signature
+headers evaluated.
+.\"
+.It Sy dkim_domain Pq string, eom
+Signing domain
+.Pq d=
+of the primary DKIM signature.
+.\"
+.It Sy dkim_domains Pq list, eom
+List of all signing domains
+.Pq d=
+with a passing DKIM signature.
+.\"
+.It Sy dkim_identity Pq string, eom
+Agent or User Identifier
+.Pq i=
+of the primary DKIM signature.
+.\"
+.It Sy dkim_reason Pq string, eom
+Human-readable reason for the result in
+.Em dkim .
+.\"
+.It Sy dkim_selector Pq string, eom
+Selector
+.Pq s=
+of the primary DKIM signature.
+.\"
+.It Sy dkim_valid Pq int, eom
+Number of passing DKIM signatures.
+.\"
+.It Sy dmarc Pq string, eom
+DMARC evaluation result
+.Pq RFC 7489 .
+Comparable with the pre-defined constants:
+.Sy DMARC_NONE ,
+.Sy DMARC_PASS ,
+.Sy DMARC_FAIL ,
+.Sy DMARC_TEMPERROR ,
+.Sy DMARC_PERMERROR .
+.\"
+.It Sy dmarc_disposition Pq string, eom
+Effective DMARC disposition after applying
+.Sq pct=
+sampling.
+Comparable with
+.Sy DMARC_POLICY_NONE ,
+.Sy DMARC_POLICY_QUARANTINE ,
+.Sy DMARC_POLICY_REJECT .
+.\"
+.It Sy dmarc_dkim_aligned Pq int, eom
+1 if a passing DKIM signature aligned with the RFC 5322 From domain, 0 otherwise.
+.\"
+.It Sy dmarc_domain Pq string, eom
+RFC 5322
+.Sq From
+header domain evaluated by DMARC.
+.\"
+.It Sy dmarc_org_domain Pq string, eom
+Organizational domain derived via the Public Suffix List.
+.\"
+.It Sy dmarc_pct Pq int, eom
+Percentage
+.Pq 0-100
+from the published DMARC policy.
+.\"
+.It Sy dmarc_policy Pq string, eom
+Published DMARC policy
+.Pq p= or sp=
+for the evaluated domain.
+.\"
+.It Sy dmarc_policy_domain Pq string, eom
+Domain from which the DMARC DNS record was retrieved.
+.\"
+.It Sy dmarc_reason Pq string, eom
+Human-readable reason for the result in
+.Em dmarc .
+.\"
+.It Sy dmarc_rua Pq string, eom
+Aggregate reporting URI(s) from the DMARC record, if any.
+.\"
+.It Sy dmarc_ruf Pq string, eom
+Forensic reporting URI(s) from the DMARC record, if any.
+.\"
+.It Sy dmarc_spf_aligned Pq int, eom
+1 if SPF passed and aligned with the RFC 5322 From domain, 0 otherwise.
 .\"
 .It Sy dnsbl Pq list, connect*
 List of non-null DNSBL query results.
@@ -761,12 +896,33 @@ SpamAssassin verdict on current message.
 List of positive SpamAssassin tests for current message.
 .\"
 .It Sy spf Pq string, envfrom*
-Sender policy evaluation result for current host.
-Compareable with the following pre-defined symbols:
+Sender Policy Framework evaluation result
+.Pq RFC 7208 .
+Comparable with the following pre-defined constants:
+.Sy SPF_NONE ,
 .Sy SPF_NEUTRAL ,
 .Sy SPF_PASS ,
 .Sy SPF_FAIL ,
-.Sy SPF_SOFTFAIL .
+.Sy SPF_SOFTFAIL ,
+.Sy SPF_TEMPERROR ,
+.Sy SPF_PERMERROR .
+.\"
+.It Sy spf_domain Pq string, envfrom*
+Domain evaluated by SPF
+.Pq MAIL FROM domain, or HELO domain when MAIL FROM is empty .
+.\"
+.It Sy spf_explanation Pq string, envfrom*
+Optional
+.Sq exp=
+explanation string returned on SPF fail.
+.\"
+.It Sy spf_header Pq string, envfrom*
+Formatted RFC 7208
+.Sq Received-SPF
+header value.
+.\"
+.It Sy spf_helo Pq string, envfrom*
+SPF evaluation result for the HELO/EHLO domain.
 .\"
 .It Sy spf_reason Pq string, envfrom*
 Reason for evaluation result in

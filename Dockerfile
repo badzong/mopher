@@ -15,8 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libmilter-dev \
     libmongoc-dev \
     libpq-dev \
-    libspf2-dev \
     libsqlite3-dev \
+    libssl-dev \
     pkg-config \
     python3 \
     && rm -rf /var/lib/apt/lists/*

@@ -7,6 +7,7 @@
 
 #include <defs.h>
 #include <acl.h>
+#include <auth.h>
 #include <cf.h>
 #include <dbt.h>
 #include <greylist.h>

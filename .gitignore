@@ -28,6 +28,9 @@ src/modules/random.so
 src/modules/spamd.so
 src/modules/string.so
 src/modules/spf.so
+src/modules/dkim.so
+src/modules/dmarc.so
+src/modules/arc.so
 src/modules/bdb.so
 src/modules/sakila.so
 src/modules/pgsql.so
@@ -41,6 +44,12 @@ src/cf_yacc.h
 src/acl.o
 src/acl_lex.o
 src/acl_yacc.o
+src/auth_arc.o
+src/auth_dkim.o
+src/auth_dmarc.o
+src/auth_dns.o
+src/auth_spf.o
+src/auth_test.o
 src/base64.o
 src/blob.o
 src/cf.o

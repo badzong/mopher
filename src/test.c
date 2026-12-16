@@ -158,6 +158,7 @@ test_run(int optind, int argc, char **argv)
 		{"blob.c", NULL, blob_test, NULL},
 		{"sock.c", NULL, sock_test, NULL},
 		{"watchdog.c", NULL, watchdog_test, watchdog_clear},
+		{"auth.c", regdom_test_init, auth_test, regdom_clear},
 
 		// Database drivers are tested through dbt.c
                 {"memdb.c", dbt_test_memdb_init, dbt_test_stage1, dbt_test_clear },

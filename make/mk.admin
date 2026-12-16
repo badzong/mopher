@@ -67,8 +67,7 @@ regdom: src/regdom_test.c
 regdom: config/effective_tld_names.dat
 
 regdom_test.dat:
-	p=http://hg.mozilla.org/mozilla-central/raw-file/tip/netwerk/test/unit/data; \
-	wget -O- $$p/test_psl.txt >$@
+	wget -O- https://raw.githubusercontent.com/publicsuffix/list/master/tests/test_psl.txt >$@
 OUT+=	regdom_test.dat
 
 src/regdom_test.c: regdom_test.dat
@@ -77,8 +76,7 @@ src/regdom_test.c: regdom_test.dat
 		s/null/NULL/g; s/'/\"/g;" $> $^ >>$@
 
 config/effective_tld_names.dat:
-	p=http://hg.mozilla.org/mozilla-central/raw-file/tip/netwerk/dns; \
-	wget -O- $$p/effective_tld_names.dat >$@
+	wget -O- https://publicsuffix.org/list/public_suffix_list.dat >$@
 .PHONY:	config/effective_tld_names.dat
 
 
