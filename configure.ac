@@ -68,10 +68,17 @@ AC_CHECK_LIB([milter], [smfi_setconn],
 	[AC_MSG_ERROR([libmilter not found. Make sure your system has libmilter])]
 )
 
-AC_CHECK_LIB([idn], [idna_to_ascii_8z],
-	[LIBS="$LIBS -lidn"],
-	[AC_MSG_ERROR([libidn not found. Make sure your system has libidn])]
-)
+# Check for libidn2 (IDNA2008 / RFC 5890-5895)
+if test -n "$PKG_CONFIG" && "$PKG_CONFIG" --exists libidn2
+then
+  CFLAGS="$CFLAGS `"$PKG_CONFIG" --cflags libidn2`"
+  LIBS="$LIBS `"$PKG_CONFIG" --libs libidn2`"
+else
+  AC_CHECK_LIB([idn2], [idn2_to_ascii_8z],
+    [LIBS="$LIBS -lidn2"],
+    [AC_MSG_ERROR([libidn2 not found. Make sure your system has libidn2])]
+  )
+fi
 
 AC_CHECK_FUNCS([dlopen dlsym dlerror dlclose],
   [],
@@ -245,22 +252,36 @@ AC_DEFINE([WITH_MOD_SPF])
 AC_DEFINE([WITH_MOD_DMARC])
 
 
-# Check for GeoIP support
-AC_ARG_WITH([geoip], AS_HELP_STRING([--with-geoip], [build with GeoIP support (libgeoip)]))
-AC_CHECK_LIB([GeoIP], [GeoIP_open], [have_geoip="yes"], [have_geoip="no"])
+# Check for GeoIP2 support (libmaxminddb)
+AC_ARG_WITH([geoip], AS_HELP_STRING([--with-geoip], [build with GeoIP2 support (libmaxminddb)]))
+have_geoip=no
+MAXMINDDB_CFLAGS=
+MAXMINDDB_LIBS=
+if test -n "$PKG_CONFIG" && "$PKG_CONFIG" --exists libmaxminddb
+then
+  have_geoip=yes
+  MAXMINDDB_CFLAGS=`"$PKG_CONFIG" --cflags libmaxminddb`
+  MAXMINDDB_LIBS=`"$PKG_CONFIG" --libs libmaxminddb`
+else
+  AC_CHECK_LIB([maxminddb], [MMDB_open],
+    [have_geoip="yes"; MAXMINDDB_LIBS="-lmaxminddb"],
+    [have_geoip="no"])
+fi
 
 AS_IF(
   [test -z "$with_geoip"], [with_geoip="$have_geoip"],
   [test "$with_geoip" = "yes" -a "$have_geoip" = "no"],
-    AC_MSG_FAILURE([libgeoip failed (--without-geoip to disable)])
+    AC_MSG_FAILURE([libmaxminddb failed (--without-geoip to disable)])
 )
 
 if test "$with_geoip" = "yes"
 then
   MOD_GEOIP="geoip.so"
   AC_SUBST([MOD_GEOIP])
+  AC_SUBST([MAXMINDDB_CFLAGS])
+  AC_SUBST([MAXMINDDB_LIBS])
   AC_DEFINE([WITH_MOD_GEOIP])
-  AS_IF([test "$enable_dynamic" = "no"], [MOD_LIBS="$MOD_LIBS -lGeoIP"])
+  AS_IF([test "$enable_dynamic" = "no"], [MOD_LIBS="$MOD_LIBS $MAXMINDDB_LIBS"])
 fi
 
 

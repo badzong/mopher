@@ -585,7 +585,7 @@ greylist_recipient(greylist_t * gl, VAR_INT_T *delayed, var_t *mailspec,
 	/*
 	 * Greylisting passed (delay and attempts).
 	 */
-	if (passed_delay > *delay && *connections > *attempts)
+	if (passed_delay >= *delay && *connections > *attempts)
 	{
 		*expire = received + *visa;
 		defer = 0;

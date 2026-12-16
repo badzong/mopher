@@ -1,0 +1,10 @@
+# Known glibc ld.so internal leak in _dl_map_object_deps during dlopen/dlclose
+{
+   glibc_dlopen_map_object_deps
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   ...
+   fun:_dl_map_object_deps
+   fun:dl_open_worker_begin
+}

@@ -133,7 +133,7 @@ main(int argc, char **argv)
 	/*
 	 * Open log (syslog == 1)
 	 */
-	log_init(BINNAME, loglevel, 1, foreground);
+	log_init(BINNAME, loglevel, 1, foreground || check_config);
 
 	/*
 	 * Write PID file (skip during -C config check).

@@ -40,13 +40,14 @@ CFLAGS+=		-I@top_srcdir@/src/include
 CFLAGS+=		-fPIC
 CFLAGS.bdb.so+=		@BDB_DB185_H@
 CFLAGS.mongodb.so+=	@MONGOC_CFLAGS@
+CFLAGS.geoip.so+=	@MAXMINDDB_CFLAGS@
 LDFLAGS+=		-shared
 LDFLAGS.bdb.so+=	@BDB_LIBS@
 LDFLAGS.sakila.so+=	-lmysqlclient
 LDFLAGS.pgsql.so+=	-lpq
 LDFLAGS.mongodb.so+=	@MONGOC_LIBS@
 LDFLAGS.lite.so+=	-lsqlite3
-LDFLAGS.geoip.so+=	-lGeoIP
+LDFLAGS.geoip.so+=	@MAXMINDDB_LIBS@
 
 
 include @top_srcdir@/make/mk.common

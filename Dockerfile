@@ -8,10 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     flex \
     libdb-dev \
-    libgeoip-dev \
-    libidn-dev \
+    libidn2-dev \
     libmariadb-dev \
     libmariadb-dev-compat \
+    libmaxminddb-dev \
     libmilter-dev \
     libmongoc-dev \
     libpq-dev \
@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     pkg-config \
     python3 \
+    valgrind \
     && rm -rf /var/lib/apt/lists/*
 
 FROM deps AS build
@@ -37,4 +38,6 @@ RUN make distclean >/dev/null 2>&1 || true \
 
 FROM build AS test
 
-CMD ["/bin/sh", "-c", "/usr/sbin/mopherd -T"]
+RUN cp /etc/mopher/mopherd.conf.example /etc/mopher/mopherd.conf
+
+CMD ["/bin/sh", "-c", "set -e && /usr/sbin/mopherd -T hash.c ht.c ll.c sht.c var.c util.c vp.c msgmod.c regdom.c auth.c exp.c sql.c base64.c blob.c sock.c watchdog.c memdb.c bdb.c lite.c && python3 /src/tests/integration_test.py --valgrind"]

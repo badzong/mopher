@@ -410,18 +410,16 @@ where the name of the index is the name of the symbol exported to
 .Xr mopherd.acl 5 .
 .Ss GeoIP Location Resolver
 .Em geoip
-queries Maxmind's GeoLite databases and maps the resulting country names
-and codes to
+queries MaxMind GeoIP2 / GeoLite2 (.mmdb) databases via libmaxminddb and maps
+the resulting country names and ISO codes for both IPv4 and IPv6 addresses to
 .Xr mopherd.acl 5
 symbols.
 .Pp
 The following directives control the general behaviour of
 .Em geoip :
 .Bl -tag -width 4n
-.It Sy geoip_database Pq Qq /var/local/lib/geoip/GeoIP.dat
-Path to GeoLite IPv4 database file.
-.It Sy geoipv6_database Pq Qq /var/local/lib/geoip/GeoIPv6.dat
-Path to GeoLite IPv6 database file.
+.It Sy geoip_database Pq Qq /usr/share/GeoIP/GeoLite2-Country.mmdb
+Path to MaxMind GeoLite2/GeoIP2 Country (.mmdb) database file.
 .El
 .\".Pp
 .\".Em geoip

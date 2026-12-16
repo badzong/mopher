@@ -2,8 +2,7 @@
 #include <ctype.h>
 #include <string.h>
 #include <stdlib.h>
-#include <stringprep.h>
-#include <punycode.h>
+#include <idn2.h>
 
 #include <mopher.h>
 
@@ -74,14 +73,8 @@ regdom_has_nonascii(char *name)
 int
 regdom_idna(char *buffer, int size, char *input)
 {
-	size_t items;
-	int domain_len;
-	char *saveptr;
-	char *domain;
-	size_t olen;
-	int len = 0;
-	char *name = NULL;
-	uint32_t *ucs4 = NULL;
+	char *ascii = NULL;
+	size_t len;
 	int r;
 
 	if (buffer == NULL || size <= 0 || input == NULL)
@@ -91,92 +84,45 @@ regdom_idna(char *buffer, int size, char *input)
 
 	buffer[0] = 0;
 
-	name = strdup(input);
-	if (name == NULL)
+	// Fast path for pure ASCII domains
+	if (!regdom_has_nonascii(input))
 	{
-		log_error("regdom_idna: malloc failed");
+		len = strlen(input);
+		if (len >= (size_t) size)
+		{
+			log_error("regdom_idna: buffer exhausted");
+			return -1;
+		}
+		memcpy(buffer, input, len + 1);
+		util_tolower(buffer);
+		return 0;
+	}
+
+	// IDNA2008 / UTS #46 non-transitional conversion via libidn2
+	r = idn2_to_ascii_8z(input, &ascii, IDN2_NONTRANSITIONAL | IDN2_NFC_INPUT);
+	if (r != IDN2_OK)
+	{
+		// Fallback without TR46 STD3 rules for non-standard PSL labels
+		r = idn2_to_ascii_8z(input, &ascii, IDN2_NO_TR46 | IDN2_NFC_INPUT);
+	}
+	if (r != IDN2_OK || ascii == NULL)
+	{
+		log_error("regdom_idna: idn2_to_ascii_8z: %s", idn2_strerror(r));
 		return -1;
 	}
 
-	domain = strtok_r(name, ".", &saveptr);
-	for (; domain != NULL; domain = strtok_r(NULL, ".", &saveptr))
+	len = strlen(ascii);
+	if (len >= (size_t) size)
 	{
-		// Append a dot for the next domain
-		if (len)
-		{
-			if (len + 2 > size)
-			{
-				goto nospace;
-			}
-			strcat(buffer, ".");
-			++len;
-		}
-
-		domain_len = strlen(domain);
-
-		// Domain is all-ASCII
-		if (!regdom_has_nonascii(domain))
-		{
-			util_tolower(domain);
-			if (len + domain_len + 1 > size)
-			{
-				goto nospace;
-			}
-			strcat(buffer, domain);
-			len += domain_len;
-			continue;
-		}
-
-		// Unicode Domain
-		if (len + 5 > size)
-		{
-			goto nospace;
-		}
-		strcat(buffer, "xn--");
-		len += 4;
-
-		// Convert domain to UCS-4
-		ucs4 = stringprep_utf8_to_ucs4(domain, domain_len, &items);
-		if (ucs4 == NULL)
-		{
-			log_error("regdom_idna: stringprep_utf8_to_ucs4 failed");
-			goto error;
-		}
-
-		// Convert domain to punycode
-		olen = size - len - 1;
-		r = punycode_encode(items, ucs4, NULL, &olen, buffer + len);
-		if (r != PUNYCODE_SUCCESS)
-		{
-			log_error("regdom_idna: punycode_encode: %s", punycode_strerror(r));
-			goto error;
-		}
-		buffer[len + olen] = 0;
-
-		free(ucs4);
-		ucs4 = NULL;
-
-		len += olen;
+		idn2_free(ascii);
+		log_error("regdom_idna: buffer exhausted");
+		return -1;
 	}
 
-	free(name);
+	memcpy(buffer, ascii, len + 1);
+	idn2_free(ascii);
 
 	return 0;
-
-nospace:
-	log_error("regdom_idna: buffer exhausted");
-
-error:
-	if (name)
-	{
-		free(name);
-	}
-	if (ucs4)
-	{
-		free(ucs4);
-	}
-
-	return -1;
 }
 
 
@@ -466,12 +412,13 @@ regdom_test(int n)
 		TEST_ASSERT(regdom_punycode(buf, sizeof buf, NULL) == 0);
 		TEST_ASSERT(regdom_punycode(buf, 4, "sub.example.com") == -1);
 
-#ifdef HAVE_IDNA_TO_ASCII_8Z
+		// IDNA2008 tests via libidn2 (including ß which differs from IDNA2003!)
 		TEST_ASSERT(regdom_idna(buf, sizeof buf, "m\xc3\xbcnchen.de") == 0);
 		TEST_ASSERT(strcmp(buf, "xn--mnchen-3ya.de") == 0);
 		TEST_ASSERT(regdom_punycode(buf, sizeof buf, "mail.m\xc3\xbcnchen.de") > 0);
 		TEST_ASSERT(strcmp(buf, "xn--mnchen-3ya.de") == 0);
-#endif
+		TEST_ASSERT(regdom_idna(buf, sizeof buf, "stra\xc3\x9f" "e.de") == 0);
+		TEST_ASSERT(strcmp(buf, "xn--strae-oqa.de") == 0);
 	}
 
 	return;
