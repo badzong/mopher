@@ -33,6 +33,8 @@ typedef struct smtp_client_cfg {
 	int                  scc_xforward;
 	int                  scc_proxy_proto;
 	int                  scc_timeout;
+	int                  scc_handshake_timeout;
+	int                  scc_max_reply_lines;
 } smtp_client_cfg_t;
 
 typedef struct smtp_peer_meta {

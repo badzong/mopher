@@ -50,6 +50,8 @@ typedef struct smtp_data_parser {
 	int             dp_strict_crlf;
 	size_t          dp_max_header_size;
 	size_t          dp_header_bytes;
+	size_t          dp_max_headers;
+	size_t          dp_header_count;
 
 	/* Currently accumulating (possibly folded) header */
 	char           *dp_hdr_buf;
@@ -70,10 +72,14 @@ typedef struct smtp_data_parser {
 int smtp_check_bare_crlf(const char *buf, size_t len);
 int smtp_parse_command(const char *line, size_t len, int strict_crlf,
     smtp_cmd_t *out);
+int smtp_parse_command_ex(const char *line, size_t len, int strict_crlf,
+    int strict_envelope, smtp_cmd_t *out);
 
 /* DATA streaming parser */
 int smtp_data_parser_init(smtp_data_parser_t *dp, size_t max_header_size,
     int strict_crlf, smtp_header_cb on_header, smtp_body_cb on_body, void *ctx);
+void smtp_data_parser_set_max_headers(smtp_data_parser_t *dp,
+    size_t max_headers);
 void smtp_data_parser_clear(smtp_data_parser_t *dp);
 smtp_data_status_t smtp_data_parser_line(smtp_data_parser_t *dp,
     const char *line, size_t len);

@@ -1,97 +1,130 @@
-
 NAME
-     mopher -- versatile mail filter
+     mopher -- standalone before-queue SMTP/SMTPS proxy and mail filter
 
 DESCRIPTION
-     The mail gopher (mopher) is an extension to all mail transfer agents
-     (MTAs) that implement the Sendmail Milter API.  It reads a list of rules
-     and acts on each incoming mail delivery attempt based on various criteria
-     and existing states.  Since the general idea behind mopher is to replace
-     the chain of milters that is often consulted by the MTA, mopher's design
-     is modular and its language can be extended through a variety of loadable
-     mopher modules.
+     The mail gopher (mopher) is a standalone, multi-threaded before-queue
+     SMTP/SMTPS proxy with TLS termination.  It evaluates a flexible rule
+     language across every SMTP stage, validates recipients live against the
+     receiving MTA at RCPT TO (supporting per-domain backend routing), buffers
+     messages in RAM with automatic spilling to unlinked temporary files when
+     a configurable threshold is exceeded, and forwards accepted messages to the
+     receiving MTA before returning the backend's final SMTP verdict to the
+     sending MTA.  Mopher keeps no persistent mail queue and is designed to be
+     modular and extensible through loadable modules.
 
      The following list describes mopher's core features:
+
+     Before-Queue SMTP/SMTPS Proxy
+             Mopher listens on one or more SMTP/STARTTLS sockets
+             (listen_socket) and optional implicit-TLS SMTPS sockets
+             (smtps_socket, e.g. port 465).  Connections to the receiving MTA
+             are opened lazily at the first allowed RCPT TO for live recipient
+             validation and held open until end-of-message evaluation.  Only
+             accepted messages are transmitted during DATA; rejected or
+             discarded messages never reach the backend DATA stage.
+
+     TLS Termination and Backend TLS
+             OpenSSL TLS termination with configurable minimum protocol
+             version (TLSv1.2+), cipher suites, optional mandatory STARTTLS
+             (tls_required), and optional client certificate verification
+             (mTLS).  Backend connections support none, opportunistic,
+             required STARTTLS, and implicit TLS with SNI and certificate
+             verification.
+
+     Per-Domain Backend Routing and IP Handoff
+             Messages can be routed to different receiving MTAs per recipient
+             domain (exact match or ".wildcard.tld" suffix via
+             backend_route["domain"]), with per-route failover lists, TLS
+             policy, Postfix XFORWARD, and HAProxy PROXY v1 support.
+
+     Protocol Hardening and Resource Controls
+             Strict CRLF validation (SMTP smuggling protection), CVE-2011-0411
+             STARTTLS pipelining guard, CVE-2014-3556 post-TLS state reset,
+             NUL-byte rejection, configurable concurrency limits (global and
+             per-IP), granular command/DATA/session/handshake timeouts, and
+             per-session message, recipient, header, line, and error limits.
+
+     RAM-to-Disk Message Spooling
+             Incoming messages below message_memory_limit stay entirely in
+             RAM; larger messages spill automatically to unlinked temporary
+             files in spool_dir so aborted or rejected messages leave no
+             files on disk.
 
      Greylisting
              Mopher supports indiscriminate and selective greylisting.  It
              lists either individual addresses or whole domains (based on
-             reverse lookups and rules provided by Mozilla's Public Suffix
-             List) and keeps track of all retries by a particular origin.
-             Listing domains avoids cases where several load balancing MTAs
-             are trying to deliver the same message, while counting retries
-             (and acting upon the result) can speed up the inevitable.
+             forward-confirmed reverse DNS and Mozilla's Public Suffix List)
+             and keeps track of all retries by a particular origin.
 
-     Whitelisting
-             Mopher supports whitelisting origins (address or domain) based on
-             their amount of successfully delivered messages.  It also tracks
-             penpals, which are triplets containing the origin, the sender-
-             and the recipient-address.  Whitelisting based on penpals is the
-             prefered strategy when dealing with Email providers that host
-             large numbers of legitimate users but also significant amounts of
-             spammers.
+     Counters and Whitelisting
+             Mopher tracks successfully delivered message counts per relay IP,
+             origin domain, sender domain, and penpal triplet (origin, sender,
+             and recipient), incremented only once the receiving MTA accepts
+             delivery.
 
      Tarpitting
-             Mopher supports delaying incoming mail delivery attempts.
-             Tarpitting, like any other action, can be applied selectively.
+             Mopher supports selective delaying of incoming SMTP sessions
+             while monitoring peer liveness so disconnected senders abort
+             promptly.
 
      Generic Storage
-             All tables kept by mopher are accessed through a generic inter-
-             face.  The selection of backends is therefore only limited by the
-             amount of available database modules.  Currently, several backend
-             modules are provided.
+             All tables kept by mopher are accessed through a generic
+             interface backed by loadable storage modules (in-memory, Berkeley
+             DB, SQLite3, MySQL/MariaDB, PostgreSQL, and MongoDB).
 
-     Custom Logging
-             Mopher uses a well structured default log format and allows for
-             additional custom logging at any stage, which also includes the
-             access to all symbols available at that particular stage.
-
-     Custom Headers
-             The injection of custom headers is possible.  Like with custom
-             logging, all symbols available at a particular stage are also
-             available when defining a custom header and its content.
+     Custom Logging and Message Modification
+             Structured logging and custom headers, header insertion/editing/
+             deletion, envelope rewriting (change from, add/delete rcpt), and
+             body replacement are available directly from ACL rules.
 
      Control Socket
-             Communication with a running mopher daemon is possible through
-             its control socket.  Available actions are currently limited to
-             the printing of tables and modifying of greylist items.
+             Communication with a running mopher daemon is available through
+             mopherctl(8) over its control socket for inspecting tables and
+             managing greylist entries.
 
-     Successfully configuring and running mopher requires a basic understand-
-     ing of SMTP and its various stages.  Users are also encouraged to consult
-     mopherd.acl(5), in order to get an overview of the basic language and its
-     expressions.
+     Users are encouraged to consult mopherd.conf(5) for all proxy and module
+     configuration options, and mopherd.acl(5) for the rule language, stages,
+     symbols, and actions.
 
      The following list describes mopher's module features:
 
-     Local: Clam AntiVirus
-             Support for clamd queries.
+     Authentication: SPF (RFC 7208)
+             Built-in Sender Policy Framework evaluation (MAIL FROM and HELO).
 
-     Local: MaxMind GeoIP
-             Support for MaxMind GeoLite queries.
+     Authentication: DKIM (RFC 6376 / RFC 8463)
+             Built-in RSA and Ed25519 DKIM signature verification and outbound
+             DKIM signing.
+
+     Authentication: DMARC (RFC 7489)
+             Built-in DMARC alignment, organizational-domain policy lookup,
+             and pct sampling.
+
+     Authentication: ARC (RFC 8617) and Authentication-Results (RFC 8601)
+             Built-in ARC chain verification, ARC sealing, and
+             Authentication-Results header generation.
+
+     Local: Clam AntiVirus
+             Support for clamd virus scanning.
+
+     Local: MaxMind GeoIP2
+             Support for MaxMind GeoLite2/GeoIP2 (.mmdb) lookups.
 
      Local: Passive OS Fingerprinting
-             Support for p0f queries.
+             Support for p0f v3 queries.
 
      Local: SpamAssassin
              Support for spamd queries.
 
-     Network: Black- and Whitelists
-             Support for DNSBL queries.
+     Network: DNSBL
+             Support for IPv4 and IPv6 DNS block- and allowlists.
 
-     Network: Sender Policy Framework
-             Support for SPF queries.
+     Tracking: Hitlists and Counters
+             Configurable multi-key rate-limiting hitlists and post-delivery
+             reputation counters.
 
-     Backend: Berkeley DB
-             Support for legacy BDB storage.
-
-     Backend: MySQL
-             Support for MySQL storage.
-
-     Backend: PostgreSQL
-             Support for PostgreSQL storage.
-
-     Backend: SQLite3
-             Support for SQLite3 storage.
+     Storage Backends
+             Support for memdb, Berkeley DB, SQLite3, MySQL/MariaDB,
+             PostgreSQL, and MongoDB.
 
      Note: Third party distributors of binary packages may split a full mopher
      build into several complementary packages in order to make some dependen-
@@ -109,7 +142,3 @@ BUGS
      Any issues related to building, running or configuring mopher can be
      reported at the following location:
            https://github.com/badzong/mopher/issues
-
-     There is also a general discussion mailing-list:
-           https://groups.google.com/d/forum/mopher
-

@@ -55,7 +55,8 @@ smtp_check_bare_crlf(const char *buf, size_t len)
 }
 
 static int
-parse_path_and_params(const char *p, int allow_empty, smtp_cmd_t *out)
+parse_path_and_params(const char *p, int allow_empty, int strict_envelope,
+    smtp_cmd_t *out)
 {
 	const char *start, *end, *after;
 	size_t addr_len;
@@ -90,12 +91,15 @@ parse_path_and_params(const char *p, int allow_empty, smtp_cmd_t *out)
 		after = end + 1;
 	} else {
 		/*
-		 * Tolerate bare address without <> (non-strict senders), but reject
-		 * header-style display names like "Alice <alice@example.com>".
+		 * Tolerate bare address without <> (non-strict senders), unless
+		 * strict_envelope is enabled; always reject header-style display
+		 * names like "Alice <alice@example.com>".
 		 */
 		int has_at = 0;
 		const char *q;
 
+		if (strict_envelope)
+			return -1;
 		if (*p == '\0')
 			return -1;
 		start = p;
@@ -219,8 +223,8 @@ parse_path_and_params(const char *p, int allow_empty, smtp_cmd_t *out)
 }
 
 int
-smtp_parse_command(const char *line, size_t len, int strict_crlf,
-    smtp_cmd_t *out)
+smtp_parse_command_ex(const char *line, size_t len, int strict_crlf,
+    int strict_envelope, smtp_cmd_t *out)
 {
 	const char *p, *vstart, *vend;
 	size_t vlen;
@@ -328,7 +332,7 @@ smtp_parse_command(const char *line, size_t len, int strict_crlf,
 		memcpy(tmp, p, rem);
 		tmp[rem] = '\0';
 
-		if (parse_path_and_params(tmp, 1, out) != 0)
+		if (parse_path_and_params(tmp, 1, strict_envelope, out) != 0)
 			return -1;
 		out->sc_type = SMTP_CMD_MAIL;
 		return 0;
@@ -347,7 +351,7 @@ smtp_parse_command(const char *line, size_t len, int strict_crlf,
 		memcpy(tmp, p, rem);
 		tmp[rem] = '\0';
 
-		if (parse_path_and_params(tmp, 0, out) != 0)
+		if (parse_path_and_params(tmp, 0, strict_envelope, out) != 0)
 			return -1;
 		out->sc_type = SMTP_CMD_RCPT;
 		return 0;
@@ -355,6 +359,13 @@ smtp_parse_command(const char *line, size_t len, int strict_crlf,
 
 	out->sc_type = SMTP_CMD_UNKNOWN;
 	return 0;
+}
+
+int
+smtp_parse_command(const char *line, size_t len, int strict_crlf,
+    smtp_cmd_t *out)
+{
+	return smtp_parse_command_ex(line, len, strict_crlf, 0, out);
 }
 
 /* =========================================================================
@@ -375,6 +386,13 @@ smtp_data_parser_init(smtp_data_parser_t *dp, size_t max_header_size,
 	dp->dp_on_body = on_body;
 	dp->dp_ctx = ctx;
 	return 0;
+}
+
+void
+smtp_data_parser_set_max_headers(smtp_data_parser_t *dp, size_t max_headers)
+{
+	if (dp != NULL)
+		dp->dp_max_headers = max_headers;
 }
 
 void
@@ -436,6 +454,14 @@ dp_commit_header(smtp_data_parser_t *dp)
 
 	if (dp->dp_hdr_len == 0)
 		return 0;
+
+	if (dp->dp_max_headers > 0 && dp->dp_header_count >= dp->dp_max_headers) {
+		log_error("smtp_data_parser: maximum header count (%zu) exceeded",
+		    dp->dp_max_headers);
+		dp->dp_hdr_len = 0;
+		return -1;
+	}
+	dp->dp_header_count++;
 
 	colon = (char *)memchr(dp->dp_hdr_buf, ':', dp->dp_hdr_len);
 	if (colon == NULL || colon == dp->dp_hdr_buf) {

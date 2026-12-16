@@ -50,6 +50,22 @@ key		: key '[' ID ']'
 				log_die(EX_CONFIG, "cf_yacc.y: LL_INSERT failed");
 			}
 		  }
+		| key '[' SCALAR ']'
+		  {
+			char *s;
+			if ($3 == NULL || $3->v_type != VT_STRING || $3->v_data == NULL) {
+				if ($3 != NULL)
+					var_delete($3);
+				cf_parser_error("table index must be an identifier or string");
+				YYABORT;
+			}
+			s = strdup((char *)$3->v_data);
+			var_delete($3);
+			if (s == NULL || LL_ENQUEUE($$, s) == -1) {
+				free(s);
+				log_die(EX_CONFIG, "cf_yacc.y: LL_INSERT failed");
+			}
+		  }
       		| ID
      		  {
 			if (($$ = ll_create()) == NULL) {

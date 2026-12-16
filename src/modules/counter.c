@@ -29,7 +29,7 @@ counter_lookup(proxy_stage_t stage, char *name, var_t *mailspec)
 	log_message(LOG_DEBUG, mailspec, "counter_lookup: %s", name);
 
 	/*
-	 * hostaddr_str is not set. See milter_connect for details.
+	 * hostaddr_str is not set.
 	 */
 	if (vtable_is_null(mailspec, "hostaddr_str"))
 	{
@@ -303,7 +303,7 @@ counter_update_record(dbt_t *dbt, char *prefix, var_t *mailspec, counter_add_t a
 	received = vtable_get(mailspec, "received");
 	if (received == NULL)
 	{
-		log_error("counter_update_record: milter_received not set");
+		log_error("counter_update_record: received timestamp not set");
 		goto error;
 	}
 
@@ -373,7 +373,7 @@ counter_update(proxy_stage_t stage, acl_action_type_t action, var_t *mailspec)
 	}
 
 	/*
-	 * hostaddr_str is not set. See milter_connect for details.
+	 * hostaddr_str is not set.
 	 */
 	if (vtable_is_null(mailspec, "hostaddr_str"))
 	{

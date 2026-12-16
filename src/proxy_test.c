@@ -210,6 +210,9 @@ smtp_proto_test(int n)
 	TEST_ASSERT(smtp_parse_command("RCPT TO: \"Bob\" <bob@example.org>", 32, 1, &cmd) == -1);
 	TEST_ASSERT(smtp_parse_command("MAIL FROM: user@example.com", 27, 1, &cmd) == 0);
 	TEST_ASSERT(strcmp(cmd.sc_addr, "user@example.com") == 0);
+	/* Strict envelope rejects bare addresses without <> */
+	TEST_ASSERT(smtp_parse_command_ex("MAIL FROM: user@example.com", 27, 1, 1, &cmd) == -1);
+	TEST_ASSERT(smtp_parse_command_ex("MAIL FROM:<user@example.com>", 28, 1, 1, &cmd) == 0);
 	TEST_ASSERT(smtp_parse_command("MAIL FROM:<\"first last\"@example.org>", 36, 1, &cmd) == 0);
 	TEST_ASSERT(strcmp(cmd.sc_addr, "\"first last\"@example.org") == 0);
 	TEST_ASSERT(strcmp(cmd.sc_domain, "example.org") == 0);
@@ -359,7 +362,7 @@ tls_test_init(void)
 	tls_test_srv_ctx = tls_server_ctx_create(tls_test_cert_path,
 	    tls_test_key_path, NULL, NULL, "TLSv1.2", 0);
 	tls_test_cli_ctx = tls_client_ctx_create(tls_test_cert_path,
-	    "TLSv1.2", 1);
+	    NULL, "TLSv1.2", 1);
 
 	if (tls_test_srv_ctx == NULL || tls_test_cli_ctx == NULL)
 		return -1;

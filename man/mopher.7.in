@@ -1,23 +1,41 @@
-.Dd January  6, 2015
+.Dd December 16, 2026
 .Dt MOPHER 7
 .Os @PACKAGE_STRING@
 .Sh NAME
 .Nm mopher
-.Nd versatile mail filter
+.Nd standalone before-queue SMTP/SMTPS proxy and mail filter
 .Sh DESCRIPTION
-The mail gopher (mopher) is a standalone before-queue SMTP proxy with TLS
-termination.
+The mail gopher (mopher) is a standalone, multi-threaded before-queue SMTP/SMTPS
+proxy with TLS termination.
 It reads a list of rules and acts on each incoming mail delivery attempt
 based on various criteria and existing states, validates recipients live
-against the receiving MTA at RCPT TO, and forwards accepted messages before
-returning the final SMTP verdict.
-Since the general idea behind mopher is to replace the chain of milters
-that is often consulted by the MTA, mopher's design is modular and its
-language can be extended through a variety of loadable mopher
-modules.
+against the receiving MTA at RCPT TO (with optional per-domain backend routing),
+and forwards accepted messages before returning the receiving MTA's final SMTP
+verdict.
+Mopher keeps no persistent mail queue; its design is modular and its rule
+language can be extended through a variety of loadable mopher modules.
 .Pp
 The following list describes mopher's core features:
 .Bl -tag -width Ds
+.It Sy Before-Queue SMTP/SMTPS Proxy & TLS
+Mopher listens on one or more SMTP/STARTTLS sockets and optional implicit-TLS
+(SMTPS) sockets with OpenSSL TLS termination, optional mandatory STARTTLS, and
+client certificate (mTLS) inspection.
+Backend connections support none, opportunistic, required STARTTLS, and
+implicit TLS with SNI and certificate verification, Postfix XFORWARD, HAProxy
+PROXY v1, round-robin failover, and per-domain routing via
+.Em backend_route .
+.It Sy RAM-to-Disk Message Spooling
+Incoming message bodies below
+.Em message_memory_limit
+are buffered in RAM and automatically spill to unlinked temporary files in
+.Em spool_dir
+when larger, ensuring aborted or rejected messages leave no files on disk.
+.It Sy Protocol Hardening & Limits
+Strict CRLF enforcement (SMTP smuggling protection), STARTTLS pipelining and
+state-reset guards, NUL-byte rejection, global and per-IP connection limits,
+granular command/DATA/session/handshake timeouts, and per-session message,
+recipient, header, line, and error limits.
 .It Sy Greylisting
 Mopher supports indiscriminate and selective greylisting.
 It lists either individual addresses or whole domains (based on reverse
@@ -68,24 +86,32 @@ The following list describes mopher's module features:
 .Bl -tag -width Ds
 .It Sy Local: Clam AntiVirus
 Support for clamd queries.
-.It Sy Local: MaxMind GeoIP
-Support for MaxMind GeoLite queries.
+.It Sy Local: MaxMind GeoIP2
+Support for MaxMind GeoLite2/GeoIP2 (.mmdb) lookups.
 .It Sy Local: Passive OS Fingerprinting
-Support for p0f queries.
+Support for p0f v3 queries.
 .It Sy Local: SpamAssassin
 Support for spamd queries.
 .It Sy Network: Black- and Whitelists
-Support for DNSBL queries.
-.It Sy Network: Sender Policy Framework
-Support for SPF queries.
+Support for IPv4 and IPv6 DNSBL queries.
+.It Sy Authentication: SPF, DKIM, DMARC, and ARC
+Built-in SPF (RFC 7208), DKIM verify/sign (RFC 6376 / RFC 8463), DMARC
+(RFC 7489), ARC verify/seal (RFC 8617), and Authentication-Results (RFC 8601).
+.It Sy Tracking: Hitlists and Counters
+Configurable multi-key rate-limiting hitlists and post-delivery relay, origin,
+domain, and penpal counters.
+.It Sy Backend: Memory DB
+In-memory hash table storage (default).
 .It Sy Backend: Berkeley DB
 Support for legacy BDB storage.
-.It Sy Backend: MySQL
-Support for MySQL storage.
+.It Sy Backend: MySQL / MariaDB
+Support for MySQL/MariaDB storage.
 .It Sy Backend: PostgreSQL
 Support for PostgreSQL storage.
 .It Sy Backend: SQLite3
 Support for SQLite3 storage.
+.It Sy Backend: MongoDB
+Support for MongoDB storage.
 .El
 .Pp
 .Em Note :

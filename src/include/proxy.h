@@ -78,10 +78,14 @@ typedef struct proxy_session {
 	int                     ps_backend_mail_sent;
 	int                     ps_backend_mail_failed;
 	smtp_reply_t            ps_backend_mail_err;
+	void                   *ps_route;
 	int                     ps_accept_conn;
 	int                     ps_accept_helo;
 	int                     ps_accept_msg;
 	int                     ps_data_verdict;
+	time_t                  ps_start_time;
+	VAR_INT_T               ps_msg_count;
+	VAR_INT_T               ps_error_count;
 	VAR_INT_T               ps_recipients;
 	VAR_INT_T               ps_eom_complete;
 } proxy_session_t;

@@ -99,14 +99,35 @@ static const char proxy_alpha62[] =
     "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 static SSL_CTX *proxy_server_tls_ctx;
-static SSL_CTX *proxy_client_tls_ctx;
-static backend_tls_mode_t proxy_backend_tls_mode;
-static char proxy_backend_sni[256];
-static sock_rr_t proxy_backend_srr;
-static int proxy_backend_srr_init;
 
-static int proxy_listen_fd = -1;
-static int proxy_smtps_fd = -1;
+/* Backend route descriptor (global default or per-domain override) */
+typedef struct proxy_route {
+	char                 pr_domain[256]; /* "" for default, lowercased domain or ".suffix" */
+	sock_rr_t            pr_rr;
+	int                  pr_rr_init;
+	SSL_CTX             *pr_tls_ctx;
+	int                  pr_owns_tls_ctx;
+	backend_tls_mode_t   pr_tls_mode;
+	char                 pr_sni[256];
+	int                  pr_tls_verify;
+	int                  pr_xforward;
+	int                  pr_proxy_proto;
+	int                  pr_timeout;
+	char                 pr_helo_name[256];
+	struct proxy_route  *pr_next;
+} proxy_route_t;
+
+static proxy_route_t  proxy_default_route;
+static proxy_route_t *proxy_domain_routes;
+
+typedef struct proxy_listener {
+	int   pl_fd;
+	int   pl_smtps;
+	char *pl_uri;
+} proxy_listener_t;
+
+static proxy_listener_t *proxy_listeners;
+static size_t            proxy_listener_count;
 static int proxy_wake_pipe[2] = { -1, -1 };
 
 /* Connection tracking and clean thread joining */
@@ -675,6 +696,7 @@ proxy_session_clear_msg(proxy_session_t *ps)
 	ps->ps_in_tx = 0;
 	ps->ps_backend_mail_sent = 0;
 	ps->ps_backend_mail_failed = 0;
+	ps->ps_route = NULL;
 	ps->ps_accept_msg = 0;
 	ps->ps_data_verdict = ACL_NONE;
 	ps->ps_recipients = 0;
@@ -736,6 +758,7 @@ proxy_session_create(int client_fd, int smtps,
 	ps->ps_dst_addr = *dst;
 	ps->ps_smtps = smtps;
 	ps->ps_data_verdict = ACL_NONE;
+	ps->ps_start_time = time(NULL);
 
 	return ps;
 }
@@ -826,8 +849,62 @@ proxy_on_body(const char *data, size_t len, void *ctx)
 	return 0;
 }
 
+static size_t
+proxy_effective_max_line(void)
+{
+	if (cf_smtp_max_line_length > 0 &&
+	    (size_t)cf_smtp_max_line_length < SMTP_MAX_LINE)
+	{
+		return (cf_smtp_max_line_length < 64) ? 64 :
+		    (size_t)cf_smtp_max_line_length;
+	}
+	return SMTP_MAX_LINE;
+}
+
+static int
+proxy_session_expired(const proxy_session_t *ps)
+{
+	if (cf_smtp_session_timeout <= 0)
+		return 0;
+	return (time(NULL) - ps->ps_start_time) >= cf_smtp_session_timeout;
+}
+
+static proxy_route_t *
+proxy_lookup_route(const char *domain)
+{
+	proxy_route_t *r;
+	proxy_route_t *best_wild = NULL;
+	size_t best_wild_len = 0;
+	size_t dlen;
+
+	if (domain != NULL && *domain != '\0' && proxy_domain_routes != NULL) {
+		dlen = strlen(domain);
+		for (r = proxy_domain_routes; r != NULL; r = r->pr_next) {
+			if (r->pr_domain[0] == '.') {
+				/* Wildcard suffix ".example.org" matches "sub.example.org" and "example.org" */
+				size_t slen = strlen(r->pr_domain);
+				if ((dlen >= slen &&
+				     strcasecmp(domain + (dlen - slen), r->pr_domain) == 0) ||
+				    strcasecmp(domain, r->pr_domain + 1) == 0)
+				{
+					if (slen > best_wild_len) {
+						best_wild = r;
+						best_wild_len = slen;
+					}
+				}
+			} else if (strcasecmp(domain, r->pr_domain) == 0) {
+				return r;
+			}
+		}
+		if (best_wild != NULL)
+			return best_wild;
+	}
+
+	return &proxy_default_route;
+}
+
 static void
-proxy_setup_backend_client(proxy_session_t *ps)
+proxy_setup_backend_client(proxy_session_t *ps, proxy_route_t *route)
 {
 	smtp_client_cfg_t cfg;
 	smtp_peer_meta_t peer;
@@ -837,17 +914,23 @@ proxy_setup_backend_client(proxy_session_t *ps)
 	char *protocol = vtable_get(ps->ps_table, "protocol");
 	char *helo = vtable_get(ps->ps_table, "helo");
 
+	if (route == NULL)
+		route = &proxy_default_route;
+
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.scc_rr = proxy_backend_srr_init ? &proxy_backend_srr : NULL;
-	cfg.scc_helo_name = cf_hostname;
-	cfg.scc_sni_host = (cf_backend_tls_sni && *cf_backend_tls_sni) ?
-	    cf_backend_tls_sni : proxy_backend_sni;
-	cfg.scc_tls_ctx = proxy_client_tls_ctx;
-	cfg.scc_tls_mode = proxy_backend_tls_mode;
-	cfg.scc_tls_verify = (int)cf_backend_tls_verify;
-	cfg.scc_xforward = (int)cf_backend_xforward;
-	cfg.scc_proxy_proto = (int)cf_backend_proxy_protocol;
-	cfg.scc_timeout = (int)cf_backend_timeout;
+	cfg.scc_rr = route->pr_rr_init ? &route->pr_rr : NULL;
+	cfg.scc_helo_name = route->pr_helo_name[0] ? route->pr_helo_name :
+	    ((cf_backend_helo_name && *cf_backend_helo_name) ?
+	     cf_backend_helo_name : cf_hostname);
+	cfg.scc_sni_host = route->pr_sni;
+	cfg.scc_tls_ctx = route->pr_tls_ctx;
+	cfg.scc_tls_mode = route->pr_tls_mode;
+	cfg.scc_tls_verify = route->pr_tls_verify;
+	cfg.scc_xforward = route->pr_xforward;
+	cfg.scc_proxy_proto = route->pr_proxy_proto;
+	cfg.scc_timeout = route->pr_timeout;
+	cfg.scc_handshake_timeout = (int)cf_tls_handshake_timeout;
+	cfg.scc_max_reply_lines = (int)cf_backend_max_reply_lines;
 
 	memset(&peer, 0, sizeof(peer));
 	peer.spm_src_addr = &ps->ps_src_addr;
@@ -908,13 +991,32 @@ proxy_handle_data(proxy_session_t *ps)
 	smtp_data_parser_init(&dp,
 	    (size_t)(cf_header_max_size > 0 ? cf_header_max_size : 0),
 	    (int)cf_strict_crlf, proxy_on_header, proxy_on_body, ps);
+	if (cf_smtp_max_headers > 0)
+		smtp_data_parser_set_max_headers(&dp, (size_t)cf_smtp_max_headers);
+
+	if (cf_smtp_data_timeout > 0)
+		tls_conn_set_timeout(&ps->ps_client, (int)cf_smtp_data_timeout);
 
 	ps->ps_data_verdict = ACL_NONE;
 
 	for (;;) {
-		int r = tls_conn_readline(&ps->ps_client, line, sizeof(line),
-		    &len, (int)cf_strict_crlf);
+		int r;
 		smtp_data_status_t st;
+
+		if (proxy_session_expired(ps)) {
+			log_message(LOG_ERR, ps->ps_table,
+			    "session timeout exceeded during DATA");
+			smtp_data_parser_clear(&dp);
+			smtp_client_close(&ps->ps_backend, 0);
+			proxy_send_reply_raw(ps, "421", "4.4.2",
+			    "Session time limit exceeded");
+			proxy_eval_acl(ps, MS_ABORT, MSN_ABORT);
+			proxy_session_clear_msg(ps);
+			return -1;
+		}
+
+		r = tls_conn_readline(&ps->ps_client, line,
+		    proxy_effective_max_line(), &len, (int)cf_strict_crlf);
 
 		if (r == TLS_LINE_BADCRLF) {
 			log_message(LOG_ERR, ps->ps_table,
@@ -948,6 +1050,9 @@ proxy_handle_data(proxy_session_t *ps)
 		st = smtp_data_parser_line(&dp, line, len);
 		if (st == SMTP_DATA_ERR) {
 			smtp_data_parser_clear(&dp);
+			if (cf_smtp_timeout > 0)
+				tls_conn_set_timeout(&ps->ps_client,
+				    (int)cf_smtp_timeout);
 			smtp_client_close(&ps->ps_backend, 1);
 			proxy_send_reply_raw(ps, "552", "5.3.4",
 			    "Message rejected during DATA");
@@ -1001,6 +1106,9 @@ proxy_handle_data(proxy_session_t *ps)
 	}
 
 	smtp_data_parser_clear(&dp);
+
+	if (cf_smtp_timeout > 0)
+		tls_conn_set_timeout(&ps->ps_client, (int)cf_smtp_timeout);
 
 	/* If an earlier DATA stage (header/eoh/body) decided to reject/discard */
 	if (ps->ps_data_verdict != ACL_NONE) {
@@ -1129,17 +1237,40 @@ static void
 proxy_send_ehlo_response(proxy_session_t *ps)
 {
 	const char *srv = (cf_hostname && *cf_hostname) ? cf_hostname : "localhost";
+	char caps[8][128];
+	int n = 0;
+	int i;
 
-	tls_conn_printf(&ps->ps_client, "250-%s\r\n", srv);
-	tls_conn_printf(&ps->ps_client, "250-PIPELINING\r\n");
+	snprintf(caps[n++], sizeof(caps[0]), "%s", srv);
+	if (cf_smtp_pipelining)
+		snprintf(caps[n++], sizeof(caps[0]), "PIPELINING");
 	if (cf_message_max_size > 0)
-		tls_conn_printf(&ps->ps_client, "250-SIZE %ld\r\n",
+		snprintf(caps[n++], sizeof(caps[0]), "SIZE %ld",
 		    (long)cf_message_max_size);
 	if (proxy_server_tls_ctx != NULL && ps->ps_client.tc_ssl == NULL)
-		tls_conn_printf(&ps->ps_client, "250-STARTTLS\r\n");
-	tls_conn_printf(&ps->ps_client, "250-ENHANCEDSTATUSCODES\r\n");
-	tls_conn_printf(&ps->ps_client, "250-SMTPUTF8\r\n");
-	tls_conn_printf(&ps->ps_client, "250 8BITMIME\r\n");
+		snprintf(caps[n++], sizeof(caps[0]), "STARTTLS");
+	snprintf(caps[n++], sizeof(caps[0]), "ENHANCEDSTATUSCODES");
+	if (cf_smtp_smtputf8)
+		snprintf(caps[n++], sizeof(caps[0]), "SMTPUTF8");
+	if (cf_smtp_8bitmime)
+		snprintf(caps[n++], sizeof(caps[0]), "8BITMIME");
+
+	for (i = 0; i < n; i++) {
+		tls_conn_printf(&ps->ps_client, "250%c%s\r\n",
+		    (i + 1 < n) ? '-' : ' ', caps[i]);
+	}
+}
+
+static int
+proxy_bump_error(proxy_session_t *ps)
+{
+	ps->ps_error_count++;
+	if (cf_smtp_max_errors > 0 && ps->ps_error_count >= cf_smtp_max_errors) {
+		proxy_send_reply_raw(ps, "421", "4.7.0",
+		    "Too many errors, closing connection");
+		return -1;
+	}
+	return 0;
 }
 
 static void
@@ -1180,12 +1311,17 @@ proxy_run_session(proxy_session_t *ps)
 
 	/* Implicit TLS (SMTPS / port 465) handshake before MS_CONNECT/banner */
 	if (ps->ps_smtps) {
+		if (cf_tls_handshake_timeout > 0)
+			tls_conn_set_timeout(&ps->ps_client,
+			    (int)cf_tls_handshake_timeout);
 		if (proxy_server_tls_ctx == NULL ||
 		    tls_conn_accept(&ps->ps_client, proxy_server_tls_ctx) != 0)
 		{
 			log_error("%s: implicit TLS handshake failed", ps->ps_id);
 			return;
 		}
+		if (cf_smtp_timeout > 0)
+			tls_conn_set_timeout(&ps->ps_client, (int)cf_smtp_timeout);
 	}
 
 	/* --- MS_CONNECT --- */
@@ -1244,15 +1380,29 @@ proxy_run_session(proxy_session_t *ps)
 	}
 
 	/* Send SMTP 220 greeting */
-	if (tls_conn_printf(&ps->ps_client, "220 %s ESMTP %s\r\n",
-	    cf_hostname ? cf_hostname : "localhost", BINNAME) != 0)
-		goto close_stage;
+	if (cf_smtp_banner && *cf_smtp_banner) {
+		if (tls_conn_printf(&ps->ps_client, "220 %s\r\n",
+		    cf_smtp_banner) != 0)
+			goto close_stage;
+	} else {
+		if (tls_conn_printf(&ps->ps_client, "220 %s ESMTP\r\n",
+		    cf_hostname ? cf_hostname : "localhost") != 0)
+			goto close_stage;
+	}
 
 	/* --- SMTP Command Loop --- */
 	while (proxy_running) {
 		smtp_cmd_t cmd;
-		int r = tls_conn_readline(&ps->ps_client, line, sizeof(line),
-		    &len, (int)cf_strict_crlf);
+		int r;
+
+		if (proxy_session_expired(ps)) {
+			proxy_send_reply_raw(ps, "421", "4.4.2",
+			    "Session time limit exceeded");
+			break;
+		}
+
+		r = tls_conn_readline(&ps->ps_client, line,
+		    proxy_effective_max_line(), &len, (int)cf_strict_crlf);
 
 		if (r == TLS_LINE_EOF)
 			break;
@@ -1263,16 +1413,20 @@ proxy_run_session(proxy_session_t *ps)
 		}
 		if (r == TLS_LINE_TOOLONG) {
 			if (proxy_send_reply_raw(ps, "500", "5.5.2",
-			    "Line too long") != 0)
+			    "Line too long") != 0 ||
+			    proxy_bump_error(ps) != 0)
 				break;
 			continue;
 		}
 		if (r != TLS_LINE_OK)
 			break;
 
-		if (smtp_parse_command(line, len, (int)cf_strict_crlf, &cmd) != 0) {
+		if (smtp_parse_command_ex(line, len, (int)cf_strict_crlf,
+		    (int)cf_smtp_strict_envelope, &cmd) != 0)
+		{
 			if (proxy_send_reply_raw(ps, "501", "5.5.4",
-			    "Syntax error in parameters or arguments") != 0)
+			    "Syntax error in parameters or arguments") != 0 ||
+			    proxy_bump_error(ps) != 0)
 				break;
 			continue;
 		}
@@ -1336,8 +1490,14 @@ proxy_run_session(proxy_session_t *ps)
 			    "Ready to start TLS") != 0)
 				goto close_stage;
 
+			if (cf_tls_handshake_timeout > 0)
+				tls_conn_set_timeout(&ps->ps_client,
+				    (int)cf_tls_handshake_timeout);
 			if (tls_conn_accept(&ps->ps_client, proxy_server_tls_ctx) != 0)
 				goto close_stage;
+			if (cf_smtp_timeout > 0)
+				tls_conn_set_timeout(&ps->ps_client,
+				    (int)cf_smtp_timeout);
 
 			/* RFC 3207 §4.2: discard pre-TLS state completely */
 			if (ps->ps_in_tx) {
@@ -1358,9 +1518,31 @@ proxy_run_session(proxy_session_t *ps)
 			break;
 
 		case SMTP_CMD_MAIL:
+			if (cf_smtp_require_helo && !ps->ps_helo_seen) {
+				if (proxy_send_reply_raw(ps, "503", "5.5.1",
+				    "Send HELO/EHLO first") != 0 ||
+				    proxy_bump_error(ps) != 0)
+					goto close_stage;
+				break;
+			}
+			if (cf_tls_required && ps->ps_client.tc_ssl == NULL) {
+				if (proxy_send_reply_raw(ps, "530", "5.7.0",
+				    "Must issue a STARTTLS command first") != 0 ||
+				    proxy_bump_error(ps) != 0)
+					goto close_stage;
+				break;
+			}
+			if (cf_smtp_max_messages > 0 &&
+			    ps->ps_msg_count >= cf_smtp_max_messages)
+			{
+				proxy_send_reply_raw(ps, "421", "4.7.0",
+				    "Too many messages in this session");
+				goto close_stage;
+			}
 			if (ps->ps_in_tx) {
 				if (proxy_send_reply_raw(ps, "503", "5.5.1",
-				    "Nested MAIL command") != 0)
+				    "Nested MAIL command") != 0 ||
+				    proxy_bump_error(ps) != 0)
 					goto close_stage;
 				break;
 			}
@@ -1401,6 +1583,7 @@ proxy_run_session(proxy_session_t *ps)
 			}
 
 			ps->ps_in_tx = 1;
+			ps->ps_msg_count++;
 			if (proxy_send_reply_raw(ps, "250", "2.1.0", "Ok") != 0)
 				goto close_stage;
 			break;
@@ -1408,10 +1591,21 @@ proxy_run_session(proxy_session_t *ps)
 		case SMTP_CMD_RCPT: {
 			smtp_reply_t be_reply;
 			int be_code;
+			proxy_route_t *route;
 
 			if (!ps->ps_in_tx) {
 				if (proxy_send_reply_raw(ps, "503", "5.5.1",
-				    "Need MAIL before RCPT") != 0)
+				    "Need MAIL before RCPT") != 0 ||
+				    proxy_bump_error(ps) != 0)
+					goto close_stage;
+				break;
+			}
+
+			if (cf_smtp_max_recipients > 0 &&
+			    ps->ps_recipients >= cf_smtp_max_recipients)
+			{
+				if (proxy_send_reply_raw(ps, "452", "4.5.3",
+				    "Too many recipients") != 0)
 					goto close_stage;
 				break;
 			}
@@ -1444,12 +1638,29 @@ proxy_run_session(proxy_session_t *ps)
 				break;
 			}
 
+			/* Select backend route for recipient domain */
+			route = proxy_lookup_route(cmd.sc_domain);
+			if (ps->ps_route != NULL && ps->ps_route != route) {
+				/*
+				 * Multi-recipient transaction spans two different backend routes:
+				 * defer this recipient with 451 so the sending MTA retries it
+				 * in its own transaction against its dedicated backend.
+				 */
+				ps->ps_recipients--;
+				if (proxy_send_reply_raw(ps, "451", "4.3.0",
+				    "Recipient domain requires separate transaction") != 0)
+					goto close_stage;
+				break;
+			}
+
 			/* Lazy-connect to receiving MTA at first allowed RCPT TO */
 			memset(&be_reply, 0, sizeof(be_reply));
 			if (!ps->ps_backend.sc_connected) {
-				proxy_setup_backend_client(ps);
+				ps->ps_route = route;
+				proxy_setup_backend_client(ps, route);
 				if (smtp_client_connect(&ps->ps_backend, &be_reply) != 0) {
 					ps->ps_recipients--;
+					ps->ps_route = NULL;
 					if (proxy_send_smtp_reply(ps, &be_reply) != 0)
 						goto close_stage;
 					break;
@@ -1561,7 +1772,8 @@ proxy_run_session(proxy_session_t *ps)
 				break;
 			}
 			if (proxy_send_reply_raw(ps, "502", "5.5.1",
-			    "Command not implemented") != 0)
+			    "Command not implemented") != 0 ||
+			    proxy_bump_error(ps) != 0)
 				goto close_stage;
 			break;
 		}
@@ -1824,6 +2036,271 @@ proxy_load_symbols(void)
 	acl_symbol_register("body", MS_OFF_EOM, proxy_body_symbol_cb, AS_CACHE);
 }
 
+static void
+proxy_route_clear(proxy_route_t *r)
+{
+	if (r == NULL)
+		return;
+	if (r->pr_rr_init) {
+		sock_rr_clear(&r->pr_rr);
+		r->pr_rr_init = 0;
+	}
+	if (r->pr_owns_tls_ctx && r->pr_tls_ctx != NULL) {
+		tls_ctx_free(r->pr_tls_ctx);
+		r->pr_tls_ctx = NULL;
+		r->pr_owns_tls_ctx = 0;
+	}
+}
+
+static void
+proxy_route_set_default_sni(proxy_route_t *r)
+{
+	ll_entry_t *pos;
+	char *first_uri;
+
+	if (r->pr_sni[0] != '\0' || !r->pr_rr_init)
+		return;
+
+	pos = LL_START(&r->pr_rr.sr_list);
+	first_uri = ll_next(&r->pr_rr.sr_list, &pos);
+	if (first_uri != NULL)
+		extract_uri_host(first_uri, r->pr_sni, sizeof(r->pr_sni));
+}
+
+static void
+proxy_init_routes(void)
+{
+	const char *be_min_ver;
+	const char *be_ciphers;
+	var_t *routes_tbl;
+
+	memset(&proxy_default_route, 0, sizeof(proxy_default_route));
+
+	be_min_ver = (cf_backend_tls_min_version && *cf_backend_tls_min_version) ?
+	    cf_backend_tls_min_version : cf_tls_min_version;
+	be_ciphers = (cf_backend_tls_ciphers && *cf_backend_tls_ciphers) ?
+	    cf_backend_tls_ciphers : cf_tls_ciphers;
+
+	proxy_default_route.pr_tls_mode = smtp_parse_backend_tls_mode(cf_backend_tls);
+	proxy_default_route.pr_tls_verify = (int)cf_backend_tls_verify;
+	proxy_default_route.pr_xforward = (int)cf_backend_xforward;
+	proxy_default_route.pr_proxy_proto = (int)cf_backend_proxy_protocol;
+	proxy_default_route.pr_timeout = (int)cf_backend_timeout;
+	if (cf_backend_tls_sni && *cf_backend_tls_sni)
+		snprintf(proxy_default_route.pr_sni, sizeof(proxy_default_route.pr_sni),
+		    "%s", cf_backend_tls_sni);
+	if (cf_backend_helo_name && *cf_backend_helo_name)
+		snprintf(proxy_default_route.pr_helo_name,
+		    sizeof(proxy_default_route.pr_helo_name), "%s",
+		    cf_backend_helo_name);
+
+	if (proxy_default_route.pr_tls_mode != BACKEND_TLS_NONE) {
+		proxy_default_route.pr_tls_ctx = tls_client_ctx_create(
+		    cf_backend_tls_ca, be_ciphers, be_min_ver,
+		    proxy_default_route.pr_tls_verify);
+		if (proxy_default_route.pr_tls_ctx == NULL)
+			log_die(EX_CONFIG,
+			    "proxy_init: failed to initialize default backend TLS");
+		proxy_default_route.pr_owns_tls_ctx = 1;
+	}
+
+	if (cf_get(VT_STRING, "backend_socket", NULL) ||
+	    cf_get(VT_LIST, "backend_socket", NULL))
+	{
+		if (sock_rr_init(&proxy_default_route.pr_rr, "backend_socket"))
+			log_die(EX_CONFIG, "proxy_init: backend_socket config error");
+		proxy_default_route.pr_rr_init = 1;
+		proxy_route_set_default_sni(&proxy_default_route);
+	}
+
+	/* Optional per-domain routing table: backend_route["example.org"] = ... */
+	routes_tbl = cf_get(VT_TABLE, "backend_route", NULL);
+	if (routes_tbl != NULL && routes_tbl->v_data != NULL) {
+		ht_t *ht = (ht_t *)routes_tbl->v_data;
+		ht_pos_t pos;
+		var_t *entry;
+
+		ht_start(ht, &pos);
+		while ((entry = ht_next(ht, &pos)) != NULL) {
+			proxy_route_t *r;
+			const char *tls_str = cf_backend_tls;
+			const char *tls_ca = cf_backend_tls_ca;
+			const char *tls_min = be_min_ver;
+			const char *tls_ciph = be_ciphers;
+			int custom_tls = 0;
+
+			if (entry->v_name == NULL || *entry->v_name == '\0')
+				continue;
+
+			r = (proxy_route_t *)calloc(1, sizeof(*r));
+			if (r == NULL)
+				log_sys_die(EX_OSERR, "proxy_init_routes: calloc");
+
+			snprintf(r->pr_domain, sizeof(r->pr_domain), "%s",
+			    entry->v_name);
+			util_tolower(r->pr_domain);
+
+			/* Inherit global defaults unless overridden in route table */
+			r->pr_tls_mode = proxy_default_route.pr_tls_mode;
+			r->pr_tls_verify = proxy_default_route.pr_tls_verify;
+			r->pr_xforward = proxy_default_route.pr_xforward;
+			r->pr_proxy_proto = proxy_default_route.pr_proxy_proto;
+			r->pr_timeout = proxy_default_route.pr_timeout;
+			snprintf(r->pr_helo_name, sizeof(r->pr_helo_name), "%s",
+			    proxy_default_route.pr_helo_name);
+
+			if (entry->v_type == VT_STRING || entry->v_type == VT_LIST) {
+				if (sock_rr_init_var(&r->pr_rr, entry) != 0)
+					log_die(EX_CONFIG,
+					    "proxy_init: bad backend_route[\"%s\"] socket",
+					    entry->v_name);
+				r->pr_rr_init = 1;
+			} else if (entry->v_type == VT_TABLE) {
+				var_t *sock_v = vtable_lookup(entry, "socket");
+				char *s;
+				VAR_INT_T *iv;
+
+				if (sock_v == NULL ||
+				    sock_rr_init_var(&r->pr_rr, sock_v) != 0)
+					log_die(EX_CONFIG,
+					    "proxy_init: backend_route[\"%s\"] requires valid socket",
+					    entry->v_name);
+				r->pr_rr_init = 1;
+
+				if ((s = vtable_get(entry, "tls")) != NULL) {
+					tls_str = s;
+					r->pr_tls_mode = smtp_parse_backend_tls_mode(tls_str);
+					custom_tls = 1;
+				}
+				if ((s = vtable_get(entry, "tls_ca")) != NULL) {
+					tls_ca = s;
+					custom_tls = 1;
+				}
+				if ((s = vtable_get(entry, "tls_min_version")) != NULL) {
+					tls_min = s;
+					custom_tls = 1;
+				}
+				if ((s = vtable_get(entry, "tls_ciphers")) != NULL) {
+					tls_ciph = s;
+					custom_tls = 1;
+				}
+				if ((iv = vtable_get(entry, "tls_verify")) != NULL) {
+					r->pr_tls_verify = (int)*iv;
+					custom_tls = 1;
+				}
+				if ((s = vtable_get(entry, "tls_sni")) != NULL && *s) {
+					snprintf(r->pr_sni, sizeof(r->pr_sni), "%s", s);
+				}
+				if ((iv = vtable_get(entry, "xforward")) != NULL)
+					r->pr_xforward = (int)*iv;
+				if ((iv = vtable_get(entry, "proxy_protocol")) != NULL)
+					r->pr_proxy_proto = (int)*iv;
+				if ((iv = vtable_get(entry, "timeout")) != NULL)
+					r->pr_timeout = (int)*iv;
+				if ((s = vtable_get(entry, "helo_name")) != NULL && *s)
+					snprintf(r->pr_helo_name,
+					    sizeof(r->pr_helo_name), "%s", s);
+			} else {
+				log_die(EX_CONFIG,
+				    "proxy_init: invalid value for backend_route[\"%s\"]",
+				    entry->v_name);
+			}
+
+			proxy_route_set_default_sni(r);
+
+			if (r->pr_tls_mode != BACKEND_TLS_NONE) {
+				if (!custom_tls && proxy_default_route.pr_tls_ctx != NULL) {
+					r->pr_tls_ctx = proxy_default_route.pr_tls_ctx;
+					r->pr_owns_tls_ctx = 0;
+				} else {
+					r->pr_tls_ctx = tls_client_ctx_create(
+					    tls_ca, tls_ciph, tls_min, r->pr_tls_verify);
+					if (r->pr_tls_ctx == NULL)
+						log_die(EX_CONFIG,
+						    "proxy_init: TLS init failed for backend_route[\"%s\"]",
+						    entry->v_name);
+					r->pr_owns_tls_ctx = 1;
+				}
+			}
+
+			r->pr_next = proxy_domain_routes;
+			proxy_domain_routes = r;
+			log_info("proxy: registered backend_route[\"%s\"] (tls=%s)",
+			    r->pr_domain, tls_str ? tls_str : "none");
+		}
+	}
+}
+
+static void
+proxy_add_listeners_from_key(char *confkey, int smtps, int backlog)
+{
+	ll_t uris;
+	ll_entry_t *pos;
+	char *uri;
+
+	if (!cf_get(VT_STRING, confkey, NULL) && !cf_get(VT_LIST, confkey, NULL))
+		return;
+
+	ll_init(&uris);
+	if (cf_load_list(&uris, confkey, VT_STRING) != 0)
+		log_die(EX_CONFIG, "proxy_run: bad %s configuration", confkey);
+
+	pos = LL_START(&uris);
+	while ((uri = ll_next(&uris, &pos)) != NULL) {
+		proxy_listener_t *tmp;
+		int fd;
+
+		if (*uri == '\0')
+			continue;
+
+		if (smtps && proxy_server_tls_ctx == NULL)
+			log_die(EX_CONFIG,
+			    "proxy_run: smtps_socket configured without tls_cert/tls_key");
+
+		log_info("proxy: listening on %s (%s)", uri,
+		    smtps ? "SMTPS" : "SMTP/STARTTLS");
+		fd = sock_listen(uri, backlog);
+		if (fd < 0)
+			log_die(EX_OSERR, "proxy_run: sock_listen(%s) failed", uri);
+
+		tmp = (proxy_listener_t *)realloc(proxy_listeners,
+		    (proxy_listener_count + 1) * sizeof(*tmp));
+		if (tmp == NULL) {
+			close(fd);
+			log_sys_die(EX_OSERR, "proxy_run: realloc");
+		}
+		proxy_listeners = tmp;
+		proxy_listeners[proxy_listener_count].pl_fd = fd;
+		proxy_listeners[proxy_listener_count].pl_smtps = smtps;
+		proxy_listeners[proxy_listener_count].pl_uri = strdup(uri);
+		proxy_listener_count++;
+	}
+
+	ll_clear(&uris, NULL);
+}
+
+static void
+proxy_close_listeners(void)
+{
+	size_t i;
+
+	for (i = 0; i < proxy_listener_count; i++) {
+		if (proxy_listeners[i].pl_fd >= 0) {
+			close(proxy_listeners[i].pl_fd);
+			proxy_listeners[i].pl_fd = -1;
+		}
+		if (proxy_listeners[i].pl_uri != NULL) {
+			if (strncmp(proxy_listeners[i].pl_uri, "unix:", 5) == 0)
+				sock_unix_unlink(proxy_listeners[i].pl_uri);
+			free(proxy_listeners[i].pl_uri);
+			proxy_listeners[i].pl_uri = NULL;
+		}
+	}
+	free(proxy_listeners);
+	proxy_listeners = NULL;
+	proxy_listener_count = 0;
+}
+
 void
 proxy_init(void)
 {
@@ -1838,7 +2315,7 @@ proxy_init(void)
 
 	util_signal(SIGPIPE, SIG_IGN);
 
-	/* Load TLS certificates before dropping privileges so root-owned keys work */
+	/* Load TLS certificates & backend routes before dropping privileges */
 	if (cf_tls_cert && *cf_tls_cert && cf_tls_key && *cf_tls_key) {
 		proxy_server_tls_ctx = tls_server_ctx_create(cf_tls_cert,
 		    cf_tls_key, cf_tls_ca, cf_tls_ciphers, cf_tls_min_version,
@@ -1847,13 +2324,7 @@ proxy_init(void)
 			log_die(EX_CONFIG, "proxy_init: failed to initialize server TLS");
 	}
 
-	proxy_backend_tls_mode = smtp_parse_backend_tls_mode(cf_backend_tls);
-	if (proxy_backend_tls_mode != BACKEND_TLS_NONE) {
-		proxy_client_tls_ctx = tls_client_ctx_create(cf_backend_tls_ca,
-		    cf_tls_min_version, (int)cf_backend_tls_verify);
-		if (proxy_client_tls_ctx == NULL)
-			log_die(EX_CONFIG, "proxy_init: failed to initialize backend TLS");
-	}
+	proxy_init_routes();
 
 	/* Drop privileges */
 	if (geteuid() == 0) {
@@ -1880,23 +2351,6 @@ proxy_init(void)
 		log_die(EX_SOFTWARE, "proxy_init: sht_init failed");
 	proxy_ip_conns_init = 1;
 
-	/* Initialize backend round-robin socket list */
-	if (cf_get(VT_STRING, "backend_socket", NULL) ||
-	    cf_get(VT_LIST, "backend_socket", NULL))
-	{
-		ll_entry_t *pos;
-		char *first_uri;
-
-		if (sock_rr_init(&proxy_backend_srr, "backend_socket"))
-			log_die(EX_CONFIG, "proxy_init: backend_socket config error");
-		proxy_backend_srr_init = 1;
-		pos = LL_START(&proxy_backend_srr.sr_list);
-		first_uri = ll_next(&proxy_backend_srr.sr_list, &pos);
-		if (first_uri != NULL)
-			extract_uri_host(first_uri, proxy_backend_sni,
-			    sizeof(proxy_backend_sni));
-	}
-
 	dbt_init(1);
 	acl_init();
 	greylist_init();
@@ -1913,18 +2367,14 @@ proxy_init(void)
 void
 proxy_clear(void)
 {
+	proxy_route_t *r, *next;
+
 	if (!proxy_initialized)
 		return;
 	proxy_initialized = 0;
 
-	if (proxy_listen_fd >= 0) {
-		close(proxy_listen_fd);
-		proxy_listen_fd = -1;
-	}
-	if (proxy_smtps_fd >= 0) {
-		close(proxy_smtps_fd);
-		proxy_smtps_fd = -1;
-	}
+	proxy_close_listeners();
+
 	if (proxy_wake_pipe[0] >= 0) {
 		close(proxy_wake_pipe[0]);
 		proxy_wake_pipe[0] = -1;
@@ -1934,15 +2384,16 @@ proxy_clear(void)
 		proxy_wake_pipe[1] = -1;
 	}
 
-	if (proxy_backend_srr_init) {
-		sock_rr_clear(&proxy_backend_srr);
-		proxy_backend_srr_init = 0;
+	for (r = proxy_domain_routes; r != NULL; r = next) {
+		next = r->pr_next;
+		proxy_route_clear(r);
+		free(r);
 	}
+	proxy_domain_routes = NULL;
+	proxy_route_clear(&proxy_default_route);
 
 	tls_ctx_free(proxy_server_tls_ctx);
 	proxy_server_tls_ctx = NULL;
-	tls_ctx_free(proxy_client_tls_ctx);
-	proxy_client_tls_ctx = NULL;
 
 	if (proxy_ip_conns_init) {
 		sht_clear(&proxy_ip_conns);
@@ -1960,39 +2411,27 @@ proxy_clear(void)
 int
 proxy_run(void)
 {
-	struct pollfd pfds[3];
-	int nfds;
+	struct pollfd *pfds = NULL;
+	size_t nfds;
+	int backlog = (cf_listen_backlog > 0) ? (int)cf_listen_backlog : PROXY_BACKLOG;
 
 	if (pipe(proxy_wake_pipe) != 0)
 		log_sys_die(EX_OSERR, "proxy_run: pipe");
 	fcntl(proxy_wake_pipe[0], F_SETFL, O_NONBLOCK);
 	fcntl(proxy_wake_pipe[1], F_SETFL, O_NONBLOCK);
 
-	if ((cf_listen_socket == NULL || *cf_listen_socket == '\0') &&
-	    (cf_smtps_socket == NULL || *cf_smtps_socket == '\0'))
-	{
+	proxy_add_listeners_from_key("listen_socket", 0, backlog);
+	proxy_add_listeners_from_key("smtps_socket", 1, backlog);
+
+	if (proxy_listener_count == 0) {
 		log_die(EX_CONFIG,
 		    "proxy_run: at least one of listen_socket or smtps_socket must be configured");
 	}
 
-	if (cf_listen_socket && *cf_listen_socket) {
-		log_info("proxy: listening on %s (SMTP/STARTTLS)", cf_listen_socket);
-		proxy_listen_fd = sock_listen(cf_listen_socket, PROXY_BACKLOG);
-		if (proxy_listen_fd < 0)
-			log_die(EX_OSERR, "proxy_run: sock_listen(%s) failed",
-			    cf_listen_socket);
-	}
-
-	if (cf_smtps_socket && *cf_smtps_socket) {
-		if (proxy_server_tls_ctx == NULL)
-			log_die(EX_CONFIG,
-			    "proxy_run: smtps_socket configured without tls_cert/tls_key");
-		log_info("proxy: listening on %s (SMTPS)", cf_smtps_socket);
-		proxy_smtps_fd = sock_listen(cf_smtps_socket, PROXY_BACKLOG);
-		if (proxy_smtps_fd < 0)
-			log_die(EX_OSERR, "proxy_run: sock_listen(%s) failed",
-			    cf_smtps_socket);
-	}
+	nfds = proxy_listener_count + 1;
+	pfds = (struct pollfd *)calloc(nfds, sizeof(*pfds));
+	if (pfds == NULL)
+		log_sys_die(EX_OSERR, "proxy_run: calloc");
 
 	proxy_running = 1;
 	util_signal(SIGINT, proxy_sig_handler);
@@ -2000,27 +2439,18 @@ proxy_run(void)
 
 	while (proxy_running) {
 		int ready;
+		size_t i;
 
 		proxy_reap_workers(0);
 
-		nfds = 0;
-		pfds[nfds].fd = proxy_wake_pipe[0];
-		pfds[nfds].events = POLLIN;
-		pfds[nfds].revents = 0;
-		nfds++;
+		pfds[0].fd = proxy_wake_pipe[0];
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
 
-		if (proxy_listen_fd >= 0) {
-			pfds[nfds].fd = proxy_listen_fd;
-			pfds[nfds].events = POLLIN;
-			pfds[nfds].revents = 0;
-			nfds++;
-		}
-
-		if (proxy_smtps_fd >= 0) {
-			pfds[nfds].fd = proxy_smtps_fd;
-			pfds[nfds].events = POLLIN;
-			pfds[nfds].revents = 0;
-			nfds++;
+		for (i = 0; i < proxy_listener_count; i++) {
+			pfds[i + 1].fd = proxy_listeners[i].pl_fd;
+			pfds[i + 1].events = POLLIN;
+			pfds[i + 1].revents = 0;
 		}
 
 		ready = poll(pfds, (nfds_t)nfds, 1000);
@@ -2039,32 +2469,18 @@ proxy_run(void)
 				;
 		}
 
-		for (int i = 1; i < nfds; i++) {
-			if ((pfds[i].revents & POLLIN) == 0)
+		for (i = 0; i < proxy_listener_count; i++) {
+			if ((pfds[i + 1].revents & POLLIN) == 0)
 				continue;
-			if (pfds[i].fd == proxy_listen_fd)
-				proxy_accept_one(proxy_listen_fd, 0);
-			else if (pfds[i].fd == proxy_smtps_fd)
-				proxy_accept_one(proxy_smtps_fd, 1);
+			proxy_accept_one(proxy_listeners[i].pl_fd,
+			    proxy_listeners[i].pl_smtps);
 		}
 	}
 
+	free(pfds);
+
 	log_info("proxy: shutting down, waiting for active connections");
-
-	if (proxy_listen_fd >= 0) {
-		close(proxy_listen_fd);
-		proxy_listen_fd = -1;
-	}
-	if (proxy_smtps_fd >= 0) {
-		close(proxy_smtps_fd);
-		proxy_smtps_fd = -1;
-	}
-
-	if (cf_listen_socket && strncmp(cf_listen_socket, "unix:", 5) == 0)
-		sock_unix_unlink(cf_listen_socket);
-	if (cf_smtps_socket && strncmp(cf_smtps_socket, "unix:", 5) == 0)
-		sock_unix_unlink(cf_smtps_socket);
-
+	proxy_close_listeners();
 	proxy_reap_workers(1);
 	return 0;
 }

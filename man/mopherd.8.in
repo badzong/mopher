@@ -1,9 +1,9 @@
-.Dd January  6, 2015
+.Dd December 16, 2026
 .Dt MOPHERD 8
 .Os @PACKAGE_STRING@
 .Sh NAME
 .Nm mopherd
-.Nd the mopher daemon
+.Nd the mopher before-queue SMTP/SMTPS proxy daemon
 .Sh SYNOPSIS
 .Nm
 .Op Fl hfC
@@ -12,8 +12,12 @@
 .Op Fl p Ar pidfile
 .Sh DESCRIPTION
 .Nm
-reads a list of rules and acts on each incoming mail delivery attempt
-based on various criteria and existing states.
+is a standalone, multi-threaded before-queue SMTP/SMTPS proxy daemon with TLS
+termination.
+It evaluates ACL rules from
+.Xr mopherd.acl 5
+across every SMTP stage, validates recipients live against configured backend
+MTAs, and relays accepted messages before returning the final SMTP verdict.
 .Pp
 Available options are:
 .Bl -tag -width Ds

@@ -36,8 +36,8 @@ typedef struct tls_conn {
 SSL_CTX *tls_server_ctx_create(const char *cert_file, const char *key_file,
     const char *ca_file, const char *ciphers, const char *min_version,
     int verify_client);
-SSL_CTX *tls_client_ctx_create(const char *ca_file, const char *min_version,
-    int verify_peer);
+SSL_CTX *tls_client_ctx_create(const char *ca_file, const char *ciphers,
+    const char *min_version, int verify_peer);
 void tls_ctx_free(SSL_CTX *ctx);
 
 /* Connection wrapper */

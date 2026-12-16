@@ -53,23 +53,41 @@ char		*cf_module_path;
 VAR_INT_T	 cf_greylist_deadline;
 VAR_INT_T	 cf_greylist_visa;
 char		*cf_acl_path;
-char		*cf_listen_socket;
-char		*cf_smtps_socket;
+VAR_INT_T	 cf_listen_backlog;
 char		*cf_daemon_name;
+char		*cf_smtp_banner;
 char		*cf_tls_cert;
 char		*cf_tls_key;
 char		*cf_tls_ca;
 char		*cf_tls_ciphers;
 char		*cf_tls_min_version;
 VAR_INT_T	 cf_tls_verify_client;
+VAR_INT_T	 cf_tls_required;
+VAR_INT_T	 cf_tls_handshake_timeout;
 char		*cf_backend_tls;
 char		*cf_backend_tls_ca;
 char		*cf_backend_tls_sni;
 VAR_INT_T	 cf_backend_tls_verify;
+char		*cf_backend_tls_min_version;
+char		*cf_backend_tls_ciphers;
 VAR_INT_T	 cf_backend_xforward;
 VAR_INT_T	 cf_backend_proxy_protocol;
+char		*cf_backend_helo_name;
 VAR_INT_T	 cf_backend_timeout;
+VAR_INT_T	 cf_backend_max_reply_lines;
 VAR_INT_T	 cf_smtp_timeout;
+VAR_INT_T	 cf_smtp_data_timeout;
+VAR_INT_T	 cf_smtp_session_timeout;
+VAR_INT_T	 cf_smtp_max_recipients;
+VAR_INT_T	 cf_smtp_max_messages;
+VAR_INT_T	 cf_smtp_max_errors;
+VAR_INT_T	 cf_smtp_max_headers;
+VAR_INT_T	 cf_smtp_max_line_length;
+VAR_INT_T	 cf_smtp_require_helo;
+VAR_INT_T	 cf_smtp_strict_envelope;
+VAR_INT_T	 cf_smtp_pipelining;
+VAR_INT_T	 cf_smtp_smtputf8;
+VAR_INT_T	 cf_smtp_8bitmime;
 VAR_INT_T	 cf_max_connections;
 VAR_INT_T	 cf_max_connections_per_ip;
 VAR_INT_T	 cf_thread_stack_size;
@@ -112,23 +130,41 @@ static cf_symbol_t cf_symbols[] = {
 	{ "greylist_visa", VT_INT, &cf_greylist_visa },
 	{ "acl_path", VT_STRING, &cf_acl_path },
 	{ "acl_log_level", VT_INT, &cf_acl_log_level },
-	{ "listen_socket", VT_STRING, &cf_listen_socket },
-	{ "smtps_socket", VT_STRING, &cf_smtps_socket },
+	{ "listen_backlog", VT_INT, &cf_listen_backlog },
 	{ "daemon_name", VT_STRING, &cf_daemon_name },
+	{ "smtp_banner", VT_STRING, &cf_smtp_banner },
 	{ "tls_cert", VT_STRING, &cf_tls_cert },
 	{ "tls_key", VT_STRING, &cf_tls_key },
 	{ "tls_ca", VT_STRING, &cf_tls_ca },
 	{ "tls_ciphers", VT_STRING, &cf_tls_ciphers },
 	{ "tls_min_version", VT_STRING, &cf_tls_min_version },
 	{ "tls_verify_client", VT_INT, &cf_tls_verify_client },
+	{ "tls_required", VT_INT, &cf_tls_required },
+	{ "tls_handshake_timeout", VT_INT, &cf_tls_handshake_timeout },
 	{ "backend_tls", VT_STRING, &cf_backend_tls },
 	{ "backend_tls_ca", VT_STRING, &cf_backend_tls_ca },
 	{ "backend_tls_sni", VT_STRING, &cf_backend_tls_sni },
 	{ "backend_tls_verify", VT_INT, &cf_backend_tls_verify },
+	{ "backend_tls_min_version", VT_STRING, &cf_backend_tls_min_version },
+	{ "backend_tls_ciphers", VT_STRING, &cf_backend_tls_ciphers },
 	{ "backend_xforward", VT_INT, &cf_backend_xforward },
 	{ "backend_proxy_protocol", VT_INT, &cf_backend_proxy_protocol },
+	{ "backend_helo_name", VT_STRING, &cf_backend_helo_name },
 	{ "backend_timeout", VT_INT, &cf_backend_timeout },
+	{ "backend_max_reply_lines", VT_INT, &cf_backend_max_reply_lines },
 	{ "smtp_timeout", VT_INT, &cf_smtp_timeout },
+	{ "smtp_data_timeout", VT_INT, &cf_smtp_data_timeout },
+	{ "smtp_session_timeout", VT_INT, &cf_smtp_session_timeout },
+	{ "smtp_max_recipients", VT_INT, &cf_smtp_max_recipients },
+	{ "smtp_max_messages", VT_INT, &cf_smtp_max_messages },
+	{ "smtp_max_errors", VT_INT, &cf_smtp_max_errors },
+	{ "smtp_max_headers", VT_INT, &cf_smtp_max_headers },
+	{ "smtp_max_line_length", VT_INT, &cf_smtp_max_line_length },
+	{ "smtp_require_helo", VT_INT, &cf_smtp_require_helo },
+	{ "smtp_strict_envelope", VT_INT, &cf_smtp_strict_envelope },
+	{ "smtp_pipelining", VT_INT, &cf_smtp_pipelining },
+	{ "smtp_smtputf8", VT_INT, &cf_smtp_smtputf8 },
+	{ "smtp_8bitmime", VT_INT, &cf_smtp_8bitmime },
 	{ "max_connections", VT_INT, &cf_max_connections },
 	{ "max_connections_per_ip", VT_INT, &cf_max_connections_per_ip },
 	{ "thread_stack_size", VT_INT, &cf_thread_stack_size },

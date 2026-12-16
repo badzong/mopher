@@ -89,6 +89,8 @@ smtp_client_read_reply(smtp_client_t *sc, smtp_reply_t *reply, int parse_ehlo)
 	int first = 1;
 	int code = 0;
 	int lines = 0;
+	int max_lines = (sc->sc_cfg.scc_max_reply_lines > 0) ?
+	    sc->sc_cfg.scc_max_reply_lines : SMTP_MAX_REPLY_LINES;
 
 	if (reply != NULL)
 		memset(reply, 0, sizeof(*reply));
@@ -96,7 +98,7 @@ smtp_client_read_reply(smtp_client_t *sc, smtp_reply_t *reply, int parse_ehlo)
 	for (;;) {
 		int r;
 
-		if (++lines > SMTP_MAX_REPLY_LINES) {
+		if (++lines > max_lines) {
 			log_error("smtp_client_read_reply: too many multiline reply lines");
 			return -1;
 		}
@@ -254,6 +256,9 @@ smtp_client_connect_inner(smtp_client_t *sc, int allow_starttls,
 
 	/* Implicit TLS (SMTPS) to backend */
 	if (sc->sc_cfg.scc_tls_mode == BACKEND_TLS_IMPLICIT) {
+		if (sc->sc_cfg.scc_handshake_timeout > 0)
+			tls_conn_set_timeout(&sc->sc_conn,
+			    sc->sc_cfg.scc_handshake_timeout);
 		if (sc->sc_cfg.scc_tls_ctx == NULL ||
 		    tls_conn_connect(&sc->sc_conn, sc->sc_cfg.scc_tls_ctx,
 		    sc->sc_cfg.scc_sni_host, sc->sc_cfg.scc_tls_verify) != 0)
@@ -263,6 +268,8 @@ smtp_client_connect_inner(smtp_client_t *sc, int allow_starttls,
 			    "Backend TLS handshake failed");
 			goto error;
 		}
+		if (sc->sc_cfg.scc_timeout > 0)
+			tls_conn_set_timeout(&sc->sc_conn, sc->sc_cfg.scc_timeout);
 	}
 
 	/* Read 220 greeting */
@@ -333,6 +340,9 @@ smtp_client_connect_inner(smtp_client_t *sc, int allow_starttls,
 			goto error;
 		}
 
+		if (sc->sc_cfg.scc_handshake_timeout > 0)
+			tls_conn_set_timeout(&sc->sc_conn,
+			    sc->sc_cfg.scc_handshake_timeout);
 		if (sc->sc_cfg.scc_tls_ctx == NULL ||
 		    tls_conn_connect(&sc->sc_conn, sc->sc_cfg.scc_tls_ctx,
 		    sc->sc_cfg.scc_sni_host, sc->sc_cfg.scc_tls_verify) != 0)
@@ -344,6 +354,8 @@ smtp_client_connect_inner(smtp_client_t *sc, int allow_starttls,
 			    "Backend STARTTLS handshake failed");
 			goto error;
 		}
+		if (sc->sc_cfg.scc_timeout > 0)
+			tls_conn_set_timeout(&sc->sc_conn, sc->sc_cfg.scc_timeout);
 
 		/* Re-issue EHLO over TLS per RFC 3207 */
 		code = smtp_client_ehlo(sc, &reply);

@@ -449,6 +449,65 @@ sock_connect_config(char *confkey)
 }
 
 int
+sock_rr_init_var(sock_rr_t *sr, var_t *v)
+{
+	ll_entry_t *pos;
+	var_t *item;
+
+	if (sr == NULL || v == NULL)
+	{
+		return -1;
+	}
+
+	memset(sr, 0, sizeof (sock_rr_t));
+	ll_init(&sr->sr_list);
+
+	if (pthread_mutex_init(&sr->sr_mutex, NULL))
+	{
+		log_error("sock_rr_init_var: pthread_mutex_init failed");
+		return -1;
+	}
+
+	if (v->v_type == VT_STRING && v->v_data != NULL)
+	{
+		if (LL_INSERT(&sr->sr_list, v->v_data) == -1)
+		{
+			pthread_mutex_destroy(&sr->sr_mutex);
+			ll_clear(&sr->sr_list, NULL);
+			return -1;
+		}
+	}
+	else if (v->v_type == VT_LIST && v->v_data != NULL)
+	{
+		pos = LL_START((ll_t *) v->v_data);
+		while ((item = ll_next((ll_t *) v->v_data, &pos)))
+		{
+			if (item->v_type != VT_STRING || item->v_data == NULL ||
+			    LL_INSERT(&sr->sr_list, item->v_data) == -1)
+			{
+				pthread_mutex_destroy(&sr->sr_mutex);
+				ll_clear(&sr->sr_list, NULL);
+				return -1;
+			}
+		}
+	}
+	else
+	{
+		pthread_mutex_destroy(&sr->sr_mutex);
+		return -1;
+	}
+
+	if (sr->sr_list.ll_size == 0)
+	{
+		pthread_mutex_destroy(&sr->sr_mutex);
+		return -1;
+	}
+
+	sr->sr_pos = LL_START(&sr->sr_list);
+	return 0;
+}
+
+int
 sock_rr_init(sock_rr_t *sr, char *confkey)
 {
 	memset(sr, 0, sizeof (sock_rr_t));

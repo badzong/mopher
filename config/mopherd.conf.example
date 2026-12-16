@@ -3,29 +3,83 @@
 #mopherd_user    = "mopherd"
 #mopherd_group   = "mopherd"
 
-# SMTP proxy listeners and backend receiving MTA
+# SMTP proxy listeners (single URI or list of URIs) and greeting
 #
-#listen_socket           = "inet:25@0.0.0.0"
+#listen_socket           = ( "inet:25@0.0.0.0", "inet:25@::" )
 #smtps_socket            = "inet:465@0.0.0.0"
+#listen_backlog          = 128
+#smtp_banner             = ""
+#daemon_name             = "mopherd"
+#add_received_header     = 1
+#
+# Default backend receiving MTA (single URI or list for round-robin failover)
 #backend_socket          = "inet:10026@127.0.0.1"
+#backend_tls             = "opportunistic"
+#backend_tls_verify      = 1
+#backend_tls_min_version = "TLSv1.2"
+#backend_tls_ciphers     = "HIGH:!aNULL:!eNULL:!MD5:!RC4:!3DES:!EXPORT"
+#backend_tls_ca          = ""
+#backend_tls_sni         = ""
+#backend_xforward        = 0
+#backend_proxy_protocol  = 0
+#backend_helo_name       = ""
+#backend_max_reply_lines = 128
+#
+# Per-domain backend MTA routing (exact domain or ".wildcard.tld" suffix)
+#backend_route["example.org"] = "inet:10026@10.0.0.2"
+#backend_route[".corp.example"] = {
+#    socket          = ( "inet:10026@10.0.0.10", "inet:10026@10.0.0.11" ),
+#    tls             = "starttls",
+#    tls_ca          = "/etc/ssl/certs/corp-ca.pem",
+#    tls_sni         = "mx.corp.example",
+#    tls_verify      = 1,
+#    tls_min_version = "TLSv1.3",
+#    xforward        = 1,
+#    proxy_protocol  = 0,
+#    timeout         = 60,
+#    helo_name       = "proxy.corp.example"
+#}
 #
 # Client-facing TLS (required for STARTTLS and smtps_socket)
 #tls_cert                = "/etc/mopher/server.crt"
 #tls_key                 = "/etc/mopher/server.key"
+#tls_ca                  = ""
 #tls_min_version         = "TLSv1.2"
+#tls_ciphers             = "HIGH:!aNULL:!eNULL:!MD5:!RC4:!3DES:!EXPORT"
+#tls_verify_client       = 0
+#tls_required            = 0
+#tls_handshake_timeout   = 30
 #
-# Backend TLS ("none", "opportunistic", "starttls", "implicit") and IP handoff
-#backend_tls             = "opportunistic"
-#backend_tls_verify      = 1
-#backend_xforward        = 1
-#backend_proxy_protocol  = 0
+# Timeouts (seconds)
+#connect_timeout         = 10
+#connect_retries         = 2
+#smtp_timeout            = 60
+#smtp_data_timeout       = 120
+#smtp_session_timeout    = 600
+#backend_timeout         = 60
 #
-# Message RAM-to-disk spill threshold (bytes) and limits
-#message_memory_limit    = 1M
-#message_max_size        = 64M
-#spool_dir               = "/tmp"
+# Session, protocol, and RAM-to-disk message spooling limits
 #max_connections         = 512
 #max_connections_per_ip  = 20
+#thread_stack_size       = 524288
+#smtp_max_recipients     = 100
+#smtp_max_messages       = 100
+#smtp_max_errors         = 20
+#smtp_max_headers        = 500
+#smtp_max_line_length    = 8192
+#message_memory_limit    = 1048576
+#message_max_size        = 52428800
+#header_max_size         = 1048576
+#spool_dir               = "/tmp"
+#
+# Protocol strictness & ESMTP capabilities
+#strict_crlf             = 1
+#rdns_lookup             = 1
+#smtp_require_helo       = 1
+#smtp_strict_envelope    = 0
+#smtp_pipelining         = 1
+#smtp_smtputf8           = 1
+#smtp_8bitmime           = 1
 
 
 # Berkeley DB example

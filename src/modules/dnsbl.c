@@ -150,7 +150,7 @@ dnsbl_query(proxy_stage_t stage, char *name, var_t *attrs)
 	}
 
 	/*
-	 * Address not set. See milter_connect for details.
+	 * Address not set.
 	 */
 	if (addr == NULL)
 	{

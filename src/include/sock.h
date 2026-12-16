@@ -5,6 +5,10 @@
  * Prototypes
  */
 
+#include <pthread.h>
+#include <ll.h>
+#include <var.h>
+
 typedef struct sock_rr {
 	pthread_mutex_t  sr_mutex;
 	ll_t		 sr_list;
@@ -17,6 +21,7 @@ int sock_connect(char *uri);
 int sock_connect_config(char *confkey);
 int sock_connect_rr(sock_rr_t *sr);
 void sock_rr_clear(sock_rr_t *sr);
+int sock_rr_init_var(sock_rr_t *sr, var_t *v);
 int sock_rr_init(sock_rr_t *sr, char *confkey);
 
 #ifdef DEBUG

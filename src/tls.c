@@ -139,8 +139,8 @@ tls_server_ctx_create(const char *cert_file, const char *key_file,
 }
 
 SSL_CTX *
-tls_client_ctx_create(const char *ca_file, const char *min_version,
-    int verify_peer)
+tls_client_ctx_create(const char *ca_file, const char *ciphers,
+    const char *min_version, int verify_peer)
 {
 	SSL_CTX *ctx;
 	int min_ver;
@@ -159,6 +159,14 @@ tls_client_ctx_create(const char *ca_file, const char *min_version,
 	}
 
 	SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+
+	if (ciphers != NULL && *ciphers != '\0') {
+		if (SSL_CTX_set_cipher_list(ctx, ciphers) != 1) {
+			tls_log_errors("tls_client_ctx_create: set_cipher_list");
+			SSL_CTX_free(ctx);
+			return NULL;
+		}
+	}
 
 	if (ca_file != NULL && *ca_file != '\0') {
 		if (SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {

@@ -379,7 +379,7 @@ msgbuf_del_rcpt(msgbuf_t *mb, const char *rcpt)
 		}
 	}
 
-	/* libmilter smfi_delrcpt succeeds even if recipient isn't matched */
+	/* Succeed even if recipient isn't matched */
 	return 0;
 }
 
@@ -615,8 +615,8 @@ msgbuf_change_header(msgbuf_t *mb, const char *name, long index,
 	}
 
 	/*
-	 * Match libmilter smfi_chgheader semantics: if not found and value != NULL,
-	 * append a new header; if value == NULL (delete), succeed as no-op.
+	 * If not found and value != NULL, append a new header;
+	 * if value == NULL (delete), succeed as a no-op.
 	 */
 	if (value != NULL)
 		return msgbuf_add_header(mb, name, value);

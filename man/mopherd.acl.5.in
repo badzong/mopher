@@ -1,4 +1,4 @@
-.Dd April 10, 2015
+.Dd December 16, 2026
 .Dt MOPHERD.ACL 5
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -9,7 +9,7 @@ The
 .Nm
 file contains a list of rules enforced by
 .Xr mopherd 8
-at one or more milter stages.
+at one or more SMTP proxy stages.
 .Pp
 Comment lines in
 .Nm
@@ -25,31 +25,33 @@ A statement is a rule if it has the following structure:
 .Pp
 A
 .Em stage
-is generally named after a milter stage and it is therefore necessary to
-know how the available milter stages correspond to the various stages of
-a SMTP transaction:
-.Bl -column -offset indent ".Sy milter stage" ".Sy SMTP stage"
-.It Sy milter stage Ta Sy SMTP stage
-.It connect Ta (connection established)
-.It helo Ta HELO (hostname)
+is generally named after an SMTP proxy stage and it is therefore necessary to
+know how the available proxy stages correspond to the various stages of
+an SMTP transaction:
+.Bl -column -offset indent ".Sy proxy stage" ".Sy SMTP stage"
+.It Sy proxy stage Ta Sy SMTP stage
+.It init Ta (session initialized, before connect)
+.It connect Ta (connection established, after implicit TLS if SMTPS)
+.It helo Ta HELO / EHLO (hostname)
 .It envfrom Ta MAIL FROM: (sender)
-.It envrcpt Ta RCPT TO: (one recipient)
+.It envrcpt Ta RCPT TO: (one recipient, before backend validation)
 .It data Ta DATA
-.It header Ta (one header)
-.It eoh Ta (empty line)
-.It body Ta (one line of body)
-.It eom Ta .
-.It close Ta QUIT
+.It header Ta (one RFC 5322 header)
+.It eoh Ta (end of headers / blank line)
+.It body Ta (one body chunk)
+.It eom Ta . (end of DATA, before backend DATA transmission)
+.It close Ta QUIT / connection closed
 .El
 .Pp
-The milter stages
+The proxy stages
 .Em envrcpt ,
 .Em header
 and
 .Em body
-can be entered one or more times during a SMTP transaction.
-If the remote host or the MTA closes the connection prematurely while
-being in any stage between
+can be entered one or more times during an SMTP transaction.
+If the remote host closes the connection prematurely or issues
+.Sy RSET
+while being in any stage between
 .Em envfrom
 and
 .Em eom ,
@@ -57,12 +59,12 @@ the additional stage
 .Em abort
 will be entered before entering
 .Em close .
-If the remote host issues unknown commands during a SMTP transaction,
+If the remote host issues unknown commands during an SMTP session,
 the additional stage
 .Em unknown
 will be entered.
 .Pp
-After entering a milter stage,
+After entering a proxy stage,
 .Em condition
 is evaluated.
 If the evaluation returns true,
@@ -122,13 +124,13 @@ A
 .Em variable
 begins with a
 .Ql $
-and is a resolvable entity that may be set at any milter stage
+and is a resolvable entity that may be set at any proxy stage
 .Pq see Sx ACTIONS Ns : Em set No action .
 .Pp
 A
 .Em symbol
 is a resolvable entity that may or may not be available at a particular
-milter stage
+proxy stage
 .Pq see Sx SYMBOLS .
 .Pp
 A
@@ -302,8 +304,8 @@ reasons of brevity.
 .Bl -tag -width 4n
 .It Sy continue
 The continue action will stop the evaluation of any remaining rules tied
-to the current milter stage.
-Evaluation will continue at the next milter stage.
+to the current proxy stage.
+Evaluation will continue at the next proxy stage.
 .It Sy reject
 The reject action will reject the current SMTP transaction with a
 permanent error code and stop any further processing.
@@ -410,6 +412,13 @@ The set action will set a variable:
 #
 set $flag = 1
 .Ed
+.It Sy call Em stage
+Invoke a named rule list as a subroutine and resume evaluation at the next
+rule once the subroutine finishes or executes
+.Sy return .
+.It Sy return
+Return early from a subroutine invoked via
+.Sy call .
 .It Sy jump Em exp
 The jump action will stop the evaluation of any remaining rules tied to
 the current stage and jump to a different stage:
@@ -429,9 +438,9 @@ From the perspective of
 .Xr mopherd 8 ,
 there are no special stages.
 Every stage is just a named list of rules, but only stages that are
-named after one of the known milter stages will be entered during SMTP
+named after one of the known proxy stages will be entered during SMTP
 transactions.
-Therefore, jumping stages is a way of conditionally extending milter
+Therefore, jumping or calling stages is a way of conditionally extending proxy
 stages.
 .Pp
 .Em Warning :
@@ -520,20 +529,21 @@ reject reply 550 xcode "5.7.1" message "No thanks, bye!"
 .Ed
 .El
 .Pp
-The effect of
-.Em accept ,
-.Em greylist ,
-.Em tempfail ,
-.Em reject
-and
-.Em discard ,
-the timing of a reply and the visibility of its message depend all on
-the way a particular MTA implementation handles SMTP transactions.
-In other words,
+As a standalone before-queue SMTP proxy,
 .Xr mopherd 8
-just passes its verdict
-.Pq and a reply
-but has no influence on whatever the MTA will do next.
+enforces
+.Em reject ,
+.Em tempfail ,
+.Em greylist ,
+and
+.Em discard
+directly on the client SMTP session without sending DATA to the receiving MTA.
+When a message is accepted at
+.Em eom ,
+.Xr mopherd 8
+applies any queued envelope, header, or body modifications, streams the
+message to the receiving MTA, and relays the receiving MTA's final SMTP
+verdict back to the sending client.
 .Sh DEFINITIONS
 A definition is a placeholder for any
 .Em expression :
@@ -590,9 +600,9 @@ The following list describes symbols known to
 Type and stage availability are enclosed in parentheses.
 A symbol is either always available
 .Pq Em any ,
-exclusively bound to a milter stage
+exclusively bound to a proxy stage
 .Pq Em name
-or bound to a milter stage and all stages following that stage
+or bound to a proxy stage and all stages following that stage
 .Pq Em name* .
 .Pp
 .Em Note :
@@ -695,11 +705,17 @@ otherwise.
 .It Sy clamav_virus Pq string, any
 Name of detected malware.
 .\"
-.It Sy counter_penpal Pq int, envrcpt
+.It Sy counter_domain Pq int, envfrom*
+Number of previously delivered messages for the origin and envelope sender domain.
+.\"
+.It Sy counter_origin Pq int, any
+Number of previously delivered messages for the origin domain or IP.
+.\"
+.It Sy counter_penpal Pq int, envrcpt*
 Number of previously delivered messages by origin for penpal.
 .\"
 .It Sy counter_relay Pq int, any
-Number of previously delivered messages by origin.
+Number of previously delivered messages by client IP address.
 .\"
 .It Sy dkim Pq string, eom
 Overall DKIM signature verification result
@@ -813,13 +829,19 @@ List of non-null DNSBL query results.
 Raw envelope from address.
 .\"
 .It Sy envfrom_addr Pq string, envfrom*
-Envelope from address.
+Envelope from address without angle brackets.
+.\"
+.It Sy envfrom_domain Pq string, envfrom*
+Lowercased domain part of the envelope sender address.
 .\"
 .It Sy envrcpt Pq string, envrcpt*
 Raw envelope recipient address.
 .\"
 .It Sy envrcpt_addr Pq string, envrcpt*
-Envelope recipient address.
+Envelope recipient address without angle brackets.
+.\"
+.It Sy envrcpt_domain Pq string, envrcpt*
+Lowercased domain part of the envelope recipient address.
 .\"
 .It Sy geoip_country_code Pq string, any
 Country code of origin.
@@ -898,11 +920,23 @@ Address string of connecting host.
 .It Sy hostname Pq istring, any
 Name of origin, usually a forward-confirmed reverse DNS lookup.
 .\"
-.It Sy id Pq int, any
-Unique integer identifying current connection.
+.It Sy id Pq string, any
+Unique identifier for the current session.
+.\"
+.It Sy ipv6 Pq int, connect*
+1 if the connecting peer uses IPv6, 0 for IPv4.
+.\"
+.It Sy message_id Pq string, eoh*
+Value of the
+.Sq Message-ID
+header without angle brackets.
 .\"
 .It Sy message_size Pq int, eom
 Size of entire message in bytes.
+.\"
+.It Sy queue_id Pq string, data*
+Internal session ID before delivery; updated to the receiving MTA's queue ID
+once delivery succeeds.
 .\"
 .It Sy origin Pq string, any
 Origin identifier used for greylisting
@@ -966,7 +1000,7 @@ Reason for evaluation result in
 .Em spf .
 .\"
 .It Sy stagename Pq string, any
-Name of current milter stage.
+Name of current proxy stage.
 .\"
 .It Sy subject Pq string, eoh*
 Content of
@@ -1001,6 +1035,10 @@ Returns storage size
 .Pq int
 of
 .Em exp .
+.\"
+.It Fn lower str
+Returns a lowercased copy of
+.Em str .
 .\"
 .It Fn mailaddr str
 Returns

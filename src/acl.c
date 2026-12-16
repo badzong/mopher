@@ -642,7 +642,7 @@ acl_symbol_get(var_t *mailspec, char *name)
 	stage = vtable_get(mailspec, "stage");
 	if (stage == NULL)
 	{
-		log_debug("acl_symbol_get: milter stage not set");
+		log_debug("acl_symbol_get: proxy stage not set");
 		return NULL;
 	}
 

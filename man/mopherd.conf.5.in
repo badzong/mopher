@@ -1,4 +1,4 @@
-.Dd April 10, 2015
+.Dd December 16, 2026
 .Dt MOPHERD.CONF 5
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -24,14 +24,14 @@ character, empty lines are treated as comments.
 Configuration directives are key-value pairs and can span multiple
 lines.
 Both key and value allow for some structure in that a key may contain
-indices and a value can be a table containing other (comma-separated)
-key-value pairs:
+identifier or quoted-string indices and a value can be a list or a table
+containing other (comma-separated) key-value pairs:
 .Bd -literal -offset indent
 key_a		 = "string"
 key_b		 = -1.0
 
 key_c[id_x]	 = 1000
-key_c[id_y]	 = 127.0.0.1
+key_c["example.org"] = "inet:10026@10.0.0.2"
 
 key_d = {
 	key_e	 = "/path/to/file",
@@ -119,24 +119,58 @@ Default hostname used in self-references.
 Syslog severity level (0-7) for messages logged by
 .Xr mopherd 8 .
 .It Sy listen_socket Pq Qq inet:2525@127.0.0.1
-Primary SMTP/STARTTLS listener socket for incoming mail connections.
+Primary SMTP/STARTTLS listener socket (or list of sockets) for incoming mail connections.
 Supported socket types are tcp (inet:port@address) and unix domain
 sockets (unix:/path/to/socket).
 .It Sy smtps_socket Pq Qq ""
-Optional implicit-TLS (SMTPS, e.g. port 465) listener socket.
+Optional implicit-TLS (SMTPS, e.g. port 465) listener socket (or list of sockets).
 Requires
 .Em tls_cert
 and
 .Em tls_key .
+.It Sy listen_backlog Pq 128
+TCP listen backlog passed to
+.Xr listen 2 .
+.It Sy smtp_banner Pq Qq ""
+Custom SMTP 220 greeting text (defaults to
+.Dq <hostname> ESMTP
+when empty).
 .It Sy backend_socket Pq Qq inet:10026@127.0.0.1
-Receiving MTA socket (or list of sockets for round-robin failover) contacted
+Default receiving MTA socket (or list of sockets for round-robin failover) contacted
 lazily starting at the first allowed RCPT TO command.
-.It Sy tls_cert , tls_key , tls_ca , tls_ciphers , tls_min_version , tls_verify_client
+.It Sy backend_route[ Qq domain ]
+Per-domain backend routing table overriding the default
+.Em backend_socket
+and backend TLS/handoff settings.
+Keys match exact domains
+.Pq Qq example.org
+or wildcard parent suffixes
+.Pq Qq .example.org .
+Values may be a socket URI, list of URIs, or a table containing
+.Em socket ,
+.Em tls ,
+.Em tls_ca ,
+.Em tls_sni ,
+.Em tls_verify ,
+.Em tls_min_version ,
+.Em tls_ciphers ,
+.Em xforward ,
+.Em proxy_protocol ,
+.Em timeout ,
+and
+.Em helo_name .
+.It Sy tls_cert , tls_key , tls_ca , tls_ciphers , tls_min_version , tls_verify_client , tls_required , tls_handshake_timeout
 OpenSSL TLS termination parameters for STARTTLS on
 .Em listen_socket
 and implicit TLS on
 .Em smtps_socket .
-.It Sy backend_tls Pq Qq none
+Defaults enforce
+.Qq TLSv1.2
+minimum with strong ciphers and a 30s handshake timeout; setting
+.Em tls_required = 1
+rejects plaintext MAIL FROM with
+.Dq 530 5.7.0 Must issue a STARTTLS command first .
+.It Sy backend_tls Pq Qq opportunistic
 Backend TLS mode:
 .Qq none ,
 .Qq opportunistic ,
@@ -144,26 +178,55 @@ Backend TLS mode:
 or
 .Qq implicit .
 Complemented by
-.Em backend_tls_verify ,
+.Em backend_tls_verify
+(1),
+.Em backend_tls_min_version
+(TLSv1.2),
+.Em backend_tls_ciphers ,
 .Em backend_tls_ca ,
+.Em backend_tls_sni ,
+.Em backend_helo_name ,
 and
-.Em backend_tls_sni .
+.Em backend_max_reply_lines
+(128).
 .It Sy backend_xforward Pq 0
 Send Postfix XFORWARD metadata to the receiving MTA when advertised.
 .It Sy backend_proxy_protocol Pq 0
 Send a HAProxy PROXY v1 header upon connecting to the receiving MTA.
-.It Sy message_memory_limit Pq 1M
+.It Sy message_memory_limit Pq 1048576
 Threshold in bytes above which an incoming message body spills from RAM to
 an unlinked temporary file in
 .Em spool_dir .
-.It Sy message_max_size Pq 64M
-Maximum accepted message size (also advertised via ESMTP SIZE).
+.It Sy message_max_size Pq 52428800
+Maximum accepted message size in bytes (50 MiB; also advertised via ESMTP SIZE).
+.It Sy header_max_size Pq 1048576
+Maximum total message header bytes (1 MiB).
 .It Sy max_connections Pq 512
 Maximum concurrent incoming SMTP worker threads.
 .It Sy max_connections_per_ip Pq 20
 Maximum concurrent connections permitted from a single remote IP address.
-.It Sy smtp_timeout , backend_timeout Pq 60s
-Socket read/write timeouts for client and backend SMTP connections.
+.It Sy smtp_max_recipients Pq 100
+Maximum recipients per mail transaction (excess deferred with 452 4.5.3).
+.It Sy smtp_max_messages Pq 100
+Maximum mail transactions per client TCP connection (excess closed with 421).
+.It Sy smtp_max_errors Pq 20
+Maximum syntax/protocol errors per session before closing with 421.
+.It Sy smtp_max_headers Pq 500
+Maximum number of RFC 5322 headers permitted per message.
+.It Sy smtp_max_line_length Pq 8192
+Maximum accepted line length in commands and DATA.
+.It Sy smtp_require_helo Pq 1
+Require HELO or EHLO before MAIL FROM (503 5.5.1).
+.It Sy smtp_strict_envelope Pq 0
+When set to 1, require RFC 5321 angle brackets around MAIL FROM and RCPT TO paths.
+.It Sy smtp_pipelining , smtp_smtputf8 , smtp_8bitmime Pq 1
+Toggle advertisement of the respective ESMTP extensions in EHLO.
+.It Sy strict_crlf Pq 1
+Reject bare CR and bare LF line endings to prevent SMTP smuggling.
+.It Sy rdns_lookup Pq 1
+Perform forward-confirmed reverse DNS (FCrDNS) lookups on connecting peers.
+.It Sy smtp_timeout Pq 60 , smtp_data_timeout Pq 120 , smtp_session_timeout Pq 600 , backend_timeout Pq 60
+Client command, client DATA, total session wall-clock, and backend SMTP timeouts in seconds.
 .It Sy module_path Pq Qq @MODULE_PATH@
 Path to loadable mopher modules.
 .Xr mopherd 8
@@ -183,12 +246,26 @@ Group ID of
 set during startup.
 All files and sockets will be created as
 .Em mopher_group .
-.It Sy tarpit_progress_interval Pq 10s
-Interval between two progress notifications issued during tarpitting.
-When
-.Xr mopherd 8
-is tarpitting a host, it needs to issue periodic notifications to the
-MTA in order to reset its timeouts.
+.It Sy connect_timeout Pq 10s , connect_retries Pq 2
+TCP connection timeout and retry count for outbound backend and scanner connections.
+.It Sy daemon_name Pq Qq mopherd
+Daemon name exposed via the
+.Em daemon_name
+ACL symbol.
+.It Sy add_received_header Pq 1
+Prepend an RFC 5321
+.Sq Received
+header to accepted messages forwarded to the receiving MTA.
+.It Sy spool_dir Pq Qq /tmp
+Directory for unlinked temporary files when incoming message bodies exceed
+.Em message_memory_limit .
+.It Sy thread_stack_size Pq 524288
+Per-connection worker thread stack size in bytes.
+.It Sy watchdog_stage_timeout Pq 0
+Optional per-stage watchdog timeout in seconds (0 disables the watchdog).
+.It Sy tarpit_progress_interval Pq 1s
+Polling interval in seconds used while tarpitting to check whether the sending
+peer has disconnected so the delay can abort promptly.
 .It Sy workdir_path Pq Qq /
 Working directory of
 .Xr mopherd 8
@@ -260,6 +337,8 @@ MySQL database management system.
 PostgreSQL database management system.
 .It Sy sqlite3 Pq SQLite3
 SQLite version 3 database management system.
+.It Sy mongodb Pq MongoDB
+MongoDB document database backend.
 .El
 .Pp
 .Em Note :
@@ -439,6 +518,39 @@ dnsbl[list_bar] = whitelist.bar.net
 .Pp
 where the name of the index is the name of the symbol exported to
 .Xr mopherd.acl 5 .
+.Ss Hitlists
+.Em hitlist
+defines configurable multi-key rate-limiting and tracking tables exported as
+ACL symbols:
+.Bd -literal -offset indent
+hitlist[rcpt_burst] = {
+	keys    = ( "envrcpt_addr" ),
+	timeout = 60,
+	extend  = 0
+}
+.Ed
+.Pp
+Supported fields are
+.Em keys
+(list of ACL symbol/variable names),
+.Em create
+(1),
+.Em update
+(1),
+.Em count
+(1),
+.Em sum
+(optional integer symbol to accumulate instead of counting),
+.Em timeout
+(0 = no expiration),
+.Em extend
+(1),
+.Em cleanup
+(1),
+.Em table ,
+.Em value_field ,
+and
+.Em expire_field .
 .Ss GeoIP Location Resolver
 .Em geoip
 queries MaxMind GeoIP2 / GeoLite2 (.mmdb) databases via libmaxminddb and maps

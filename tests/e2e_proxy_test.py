@@ -1680,19 +1680,44 @@ eom accept
         finally:
             cli.close()
 
-        # Case #11: MAIL FROM without prior HELO/EHLO -> handled consistently with protocol=SMTP
+        # Case #11: MAIL FROM without prior HELO/EHLO -> rejected 503 by secure default (smtp_require_helo=1)
         cli = RawSMTPClient(self.listen_port)
         try:
             self.assertEqual(cli.read_reply()[0], 220)
-            self.assertEqual(cli.cmd("MAIL FROM:<nohelo@example.com>")[0], 250)
-            self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
-            self.assertEqual(cli.cmd("DATA")[0], 354)
-            cli.send_raw("Subject: NoHelo\r\n\r\nOk\r\n.\r\n")
-            self.assertEqual(cli.read_reply()[0], 250)
+            c, l = cli.cmd("MAIL FROM:<nohelo@example.com>")
+            self.assertEqual(c, 503, f"Expected 503 when smtp_require_helo=1, got {c} {l}")
             cli.cmd("QUIT")
         finally:
             cli.close()
-        self.assertIn(b"X-Interop-Proto: SMTP\r\n", self.backend.messages[-1]["headers_raw"])
+
+        # Case #11 (permissive mode): smtp_require_helo = 0 accepts MAIL FROM without HELO (protocol=SMTP)
+        be_perm = RecordingBackendMTA(allow_xforward=False)
+        p_perm = get_free_port()
+        h_perm = MopherProxyHarness(
+            self.tmp.name, "nohelo_perm",
+            f'listen_socket = "inet:{p_perm}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_perm.port}@127.0.0.1"\n'
+            f'smtp_require_helo = 0\n',
+            'eom add header "X-Interop-Proto" value protocol\neom accept\n',
+            listen_port=p_perm,
+        )
+        h_perm.start()
+        try:
+            cli = RawSMTPClient(p_perm)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                self.assertEqual(cli.cmd("MAIL FROM:<nohelo@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: NoHelo\r\n\r\nOk\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertIn(b"X-Interop-Proto: SMTP\r\n", be_perm.messages[-1]["headers_raw"])
+        finally:
+            h_perm.stop()
+            be_perm.close()
 
         # Case #12: HELO/EHLO hostnames with underscore, unqualified name, IPv4 & IPv6 literals
         for helo_cmd in (
@@ -3193,12 +3218,15 @@ eom accept
             # Pre-TLS EHLO triggers `helo helo == "pre-tls-allow.test" accept`
             self.assertEqual(cli.cmd("EHLO pre-tls-allow.test")[0], 250)
             cli.starttls(ctx)
-            # Post-TLS: do NOT send EHLO; pre-TLS accept MUST be cleared so blocked sender is rejected!
+            # Post-TLS: skipping EHLO is rejected 503 (RFC 3207 + smtp_require_helo=1)!
+            self.assertEqual(cli.cmd("MAIL FROM:<blocked-after-tls@bad.test>")[0], 503)
+            # After fresh post-TLS EHLO, pre-TLS accept MUST STILL be cleared so blocked sender is rejected!
+            self.assertEqual(cli.cmd("EHLO post-tls.test")[0], 250)
             c, l = cli.cmd("MAIL FROM:<blocked-after-tls@bad.test>")
             self.assertEqual(c, 550, f"Pre-TLS HELO accept leaked across STARTTLS! got {c} {l}")
             self.assertIn("Blocked post-TLS sender", l[0])
 
-            # Also verify stale pre-TLS helo value was removed (no X-Atk-Helo: pre-tls-allow.test)
+            # Also verify stale pre-TLS helo value was replaced with post-TLS helo
             self.assertEqual(cli.cmd("MAIL FROM:<u@spf-pass.test>")[0], 250)
             self.assertEqual(cli.cmd("RCPT TO:<ok@example.org>")[0], 250)
             self.assertEqual(cli.cmd("DATA")[0], 354)
@@ -3207,7 +3235,9 @@ eom accept
             cli.cmd("QUIT")
         finally:
             cli.close()
-        self.assertNotIn(b"X-Atk-Helo: pre-tls-allow.test", self.backend.messages[-1]["headers_raw"])
+        hdrs_raw = self.backend.messages[-1]["headers_raw"]
+        self.assertNotIn(b"X-Atk-Helo: pre-tls-allow.test", hdrs_raw)
+        self.assertIn(b"X-Atk-Helo: post-tls.test\r\n", hdrs_raw)
 
     def test_07_global_connection_flood_slowloris_and_storage_limits(self):
         """Attacks #21, #22, #23, #25: Global max_connections, Slowloris smtp_timeout, header/spool limits."""
@@ -3603,6 +3633,248 @@ stamp_and_accept accept
             cli.close()
         be_rcpts = [ln for v, ln in self.backend.connections[0]["commands"] if v == "RCPT"]
         self.assertEqual(len(be_rcpts), 4, "5th probe must NOT amplify to backend!")
+
+
+# =============================================================================
+# Suite 7: Per-Domain Backend Routing, Multi-Listeners, and Proxy Limits/Knobs
+# =============================================================================
+
+class TestProxyConfigAndRouting(unittest.TestCase):
+    """
+    Tests all newly added proxy configuration variables:
+    - Per-domain backend_route["domain"] (exact, wildcard ".suffix", per-route TLS/SNI/helo/xforward,
+      and 451 4.3.0 split-transaction deferral across differing backend routes)
+    - Multiple listen_socket URIs, listen_backlog, custom smtp_banner, tls_required
+    - smtp_max_recipients, smtp_max_messages, smtp_max_errors, smtp_max_headers,
+      smtp_max_line_length, smtp_strict_envelope, smtp_require_helo,
+      smtp_pipelining/smtp_smtputf8/smtp_8bitmime toggles, and smtp_session_timeout
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_cfg_")
+        cls.pki = generate_pki(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_01_per_domain_backend_routing_wildcard_and_split_tx(self):
+        """backend_route routes alpha.test & .beta.test to dedicated backends; mixed-route rcpts defer 451."""
+        be_default = RecordingBackendMTA(allow_xforward=False)
+        be_alpha = RecordingBackendMTA(allow_xforward=False)
+        be_beta = RecordingBackendMTA(
+            cert_path=self.pki["srv_crt"], key_path=self.pki["srv_key"],
+            allow_starttls=True, allow_xforward=True,
+        )
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "routes",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_default.port}@127.0.0.1"\n'
+            f'backend_tls = "none"\n'
+            f'backend_route["alpha.test"] = "inet:{be_alpha.port}@127.0.0.1"\n'
+            f'backend_route[".beta.test"] = {{\n'
+            f'    socket = "inet:{be_beta.port}@127.0.0.1",\n'
+            f'    tls = "starttls",\n'
+            f'    tls_ca = "{self.pki["ca_crt"]}",\n'
+            f'    tls_sni = "localhost",\n'
+            f'    tls_verify = 1,\n'
+            f'    xforward = 1,\n'
+            f'    helo_name = "beta-proxy.test"\n'
+            f'}}\n',
+            "eom accept\n", listen_port=p,
+        )
+        h.start()
+        try:
+            # 1. Exact route alpha.test -> be_alpha only
+            with smtplib.SMTP("127.0.0.1", p, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("s@example.com", ["u@alpha.test"], "Subject: Alpha\r\n\r\nA\r\n")
+            self.assertEqual(len(be_alpha.messages), 1)
+            self.assertEqual(len(be_beta.messages), 0)
+            self.assertEqual(len(be_default.messages), 0)
+
+            # 2. Wildcard route .beta.test matches BOTH sub.beta.test AND beta.test over STARTTLS + custom HELO
+            with smtplib.SMTP("127.0.0.1", p, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("s@example.com", ["u@sub.beta.test", "v@beta.test"], "Subject: Beta\r\n\r\nB\r\n")
+            self.assertEqual(len(be_beta.messages), 1)
+            mb = be_beta.messages[0]
+            self.assertEqual(mb["rcpts"], ["u@sub.beta.test", "v@beta.test"])
+            self.assertTrue(mb["tls"])
+            self.assertEqual(mb["sni"], "localhost")
+            self.assertIn("ADDR=127.0.0.1", mb["xforward"])
+            self.assertIn("beta-proxy.test", be_beta.connections[0]["ehlo_hosts"])
+
+            # 3. Unmatched domain -> be_default
+            with smtplib.SMTP("127.0.0.1", p, timeout=10) as s:
+                s.ehlo("c.test")
+                s.sendmail("s@example.com", ["u@other.example"], "Subject: Default\r\n\r\nD\r\n")
+            self.assertEqual(len(be_default.messages), 1)
+
+            # 4. Mixed-route transaction: alpha.test accepted 250, sub.beta.test deferred 451 4.3.0!
+            be_alpha.reset_records()
+            be_beta.reset_records()
+            cli = RawSMTPClient(p)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO mixed-route.test")
+                self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<a@alpha.test>")[0], 250)
+                c, l = cli.cmd("RCPT TO:<b@sub.beta.test>")
+                self.assertEqual(c, 451, f"Expected 451 on cross-route RCPT, got {c} {l}")
+                self.assertIn("4.3.0", l[0])
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: Split\r\n\r\nOnly alpha\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(len(be_alpha.messages), 1)
+            self.assertEqual(be_alpha.messages[0]["rcpts"], ["a@alpha.test"])
+            self.assertEqual(len(be_beta.messages), 0)
+        finally:
+            h.stop()
+            be_default.close()
+            be_alpha.close()
+            be_beta.close()
+
+    def test_02_multiple_listen_sockets_banner_and_tls_required(self):
+        """Dual listen_socket list, custom smtp_banner, listen_backlog, and tls_required=1."""
+        be = RecordingBackendMTA(allow_xforward=False)
+        p1 = get_free_port()
+        p2 = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "multi_listen",
+            f'listen_socket = ( "inet:{p1}@127.0.0.1", "inet:{p2}@127.0.0.1" )\n'
+            f'listen_backlog = 64\n'
+            f'smtp_banner = "custom.banner.test ESMTP Ready"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'tls_cert = "{self.pki["srv_crt"]}"\n'
+            f'tls_key = "{self.pki["srv_key"]}"\n'
+            f'tls_required = 1\n',
+            "eom accept\n", listen_port=p1,
+        )
+        h.start()
+        try:
+            ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+            for port in (p1, p2):
+                cli = RawSMTPClient(port)
+                try:
+                    c, l = cli.read_reply()
+                    self.assertEqual(c, 220)
+                    self.assertIn("custom.banner.test ESMTP Ready", l[0])
+                    self.assertEqual(cli.cmd("EHLO c.test")[0], 250)
+                    # Plaintext MAIL FROM rejected with 530 5.7.0 because tls_required=1
+                    c, l = cli.cmd("MAIL FROM:<s@example.com>")
+                    self.assertEqual(c, 530)
+                    self.assertIn("5.7.0", l[0])
+                    # Upgrade via STARTTLS -> succeeds!
+                    cli.starttls(ctx)
+                    self.assertEqual(cli.cmd("EHLO c.test")[0], 250)
+                    self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                    self.assertEqual(cli.cmd("RCPT TO:<r@example.org>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    cli.send_raw(f"Subject: Port {port}\r\n\r\nOk\r\n.\r\n")
+                    self.assertEqual(cli.read_reply()[0], 250)
+                    cli.cmd("QUIT")
+                finally:
+                    cli.close()
+            self.assertEqual(len(be.messages), 2)
+        finally:
+            h.stop()
+            be.close()
+
+    def test_03_session_limits_strict_envelope_and_extension_toggles(self):
+        """Enforce max_recipients, max_messages, max_errors, max_headers, max_line_length, strict_envelope, EHLO toggles."""
+        be = RecordingBackendMTA(allow_xforward=False)
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "limits",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'smtp_max_recipients = 2\n'
+            f'smtp_max_messages = 2\n'
+            f'smtp_max_errors = 3\n'
+            f'smtp_max_headers = 4\n'
+            f'smtp_max_line_length = 256\n'
+            f'smtp_strict_envelope = 1\n'
+            f'smtp_require_helo = 1\n'
+            f'smtp_pipelining = 0\n'
+            f'smtp_smtputf8 = 0\n'
+            f'smtp_8bitmime = 0\n'
+            f'smtp_session_timeout = 3\n',
+            "eom accept\n", listen_port=p,
+        )
+        h.start()
+        try:
+            # 1. EHLO omits disabled extensions; strict_envelope rejects bare addr; max_recipients=2 defers 3rd with 452
+            cli = RawSMTPClient(p)
+            try:
+                cli.read_reply()
+                c, lines = cli.cmd("EHLO lim.test")
+                self.assertEqual(c, 250)
+                ehlo_str = "\n".join(lines).upper()
+                for disabled in ("PIPELINING", "SMTPUTF8", "8BITMIME"):
+                    self.assertNotIn(disabled, ehlo_str)
+
+                self.assertEqual(cli.cmd("MAIL FROM: bare@example.com")[0], 501)
+                self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<r1@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<r2@example.org>")[0], 250)
+                c3, l3 = cli.cmd("RCPT TO:<r3@example.org>")
+                self.assertEqual(c3, 452)
+                self.assertIn("4.5.3", l3[0])
+
+                # Message #1 succeeds
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: M1\r\n\r\nOk\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+
+                # Message #2 succeeds
+                self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<r1@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: M2\r\n\r\nOk\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+
+                # Message #3 exceeds smtp_max_messages=2 -> 421 + close
+                cm3, lm3 = cli.cmd("MAIL FROM:<s@example.com>")
+                self.assertEqual(cm3, 421)
+                self.assertIn("Too many messages", lm3[0])
+            finally:
+                cli.close()
+
+            # 2. smtp_max_headers=4 rejects 5-header message with 552
+            cli = RawSMTPClient(p)
+            try:
+                cli.read_reply()
+                cli.cmd("EHLO hdrs.test")
+                cli.cmd("MAIL FROM:<s@example.com>")
+                cli.cmd("RCPT TO:<r1@example.org>")
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("H1: 1\r\nH2: 2\r\nH3: 3\r\nH4: 4\r\nH5: 5\r\n\r\nBody\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 552)
+            finally:
+                cli.close()
+
+            # 3. smtp_max_line_length=256 rejects 300-byte command line with 500
+            #    and smtp_max_errors=3 closes with 421 on 3rd error
+            cli = RawSMTPClient(p)
+            try:
+                cli.read_reply()
+                self.assertEqual(cli.cmd("EHLO " + ("a" * 300))[0], 500)  # err 1
+                self.assertEqual(cli.cmd("BOGUS1")[0], 502)               # err 2
+                self.assertEqual(cli.cmd("BOGUS2")[0], 502)               # err 3 -> followed by 421
+                c421, l421 = cli.read_reply()
+                self.assertEqual(c421, 421)
+                self.assertIn("Too many errors", l421[0])
+            finally:
+                cli.close()
+        finally:
+            h.stop()
+            be.close()
 
 
 def main():
