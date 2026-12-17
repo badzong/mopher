@@ -179,12 +179,18 @@ clamav_query(proxy_stage_t stage, char *name, var_t *attrs)
 		buffer[--resp_len] = 0;
 	}
 
+	/* Reject embedded CR/LF in response to prevent response smuggling */
+	if (strpbrk(buffer, "\r\n") != NULL)
+	{
+		log_error("clamav_query: protocol error: embedded CR/LF");
+		goto error;
+	}
+
 	/*
-	 * Expect "stream: OK" or "stream: <virus> FOUND"
+	 * Expect exact "stream: OK" or "stream: <virus> FOUND"
 	 */
-	if (resp_len >= CLAMAV_STREAMLEN + CLAMAV_OKLEN &&
-	    strncmp(buffer, CLAMAV_STREAM, CLAMAV_STREAMLEN) == 0 &&
-	    strcmp(buffer + resp_len - CLAMAV_OKLEN, CLAMAV_OK) == 0)
+	if (resp_len == CLAMAV_STREAMLEN + CLAMAV_OKLEN &&
+	    strcmp(buffer, CLAMAV_STREAM CLAMAV_OK) == 0)
 	{
 		log_message(LOG_ERR, attrs, "clamav: clean message");
 		goto exit;

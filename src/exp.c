@@ -812,9 +812,27 @@ exp_math_int(int op, var_t *left, var_t *right)
 
 	switch (op)
 	{
-	case '+':	x = *l + *r;	break;
-	case '-':	x = *l - *r;	break;
-	case '*':	x = *l * *r;	break;
+	case '+':
+		if (__builtin_add_overflow(*l, *r, &x))
+		{
+			log_error("exp_math_int: integer overflow in addition");
+			return NULL;
+		}
+		break;
+	case '-':
+		if (__builtin_sub_overflow(*l, *r, &x))
+		{
+			log_error("exp_math_int: integer overflow in subtraction");
+			return NULL;
+		}
+		break;
+	case '*':
+		if (__builtin_mul_overflow(*l, *r, &x))
+		{
+			log_error("exp_math_int: integer overflow in multiplication");
+			return NULL;
+		}
+		break;
 	case '/':
 		if (*r == 0)
 		{
@@ -1833,11 +1851,13 @@ exp_test(int n)
 	TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('/', exp_test_float_3, exp_test_int_3), exp_test_float_1), NULL) == EXP_TRUE);
 	TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('/', exp_test_int_3, exp_test_float_3), exp_test_int_2), NULL) == EXP_TRUE);
 
-	// % modulo & division/modulo by zero + LONG_MIN/-1 safety (no SIGFPE!)
+	// % modulo, div/mod by zero, and signed integer overflow safety (no SIGFPE/UB)
 	{
 		VAR_INT_T lmin = LONG_MIN;
+		VAR_INT_T lmax = LONG_MAX;
 		VAR_INT_T neg1 = -1;
 		exp_t *e_lmin = exp_constant(VT_INT, &lmin, VF_COPYDATA);
+		exp_t *e_lmax = exp_constant(VT_INT, &lmax, VF_COPYDATA);
 		exp_t *e_neg1 = exp_constant(VT_INT, &neg1, VF_COPYDATA);
 
 		TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('%', exp_test_int_3, exp_test_int_2), exp_test_int_1), NULL) == EXP_TRUE);
@@ -1846,6 +1866,10 @@ exp_test(int n)
 		TEST_ASSERT(exp_eval(exp_operation('/', exp_test_float_1, exp_test_float_0), NULL) == NULL);
 		TEST_ASSERT(exp_eval(exp_operation('/', e_lmin, e_neg1), NULL) == NULL);
 		TEST_ASSERT(exp_eval(exp_operation(EQ, exp_operation('%', e_lmin, e_neg1), exp_test_int_0), NULL) == EXP_TRUE);
+		TEST_ASSERT(exp_eval(exp_operation('+', e_lmax, exp_test_int_1), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation('-', e_lmin, exp_test_int_1), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation('*', e_lmax, exp_test_int_2), NULL) == NULL);
+		TEST_ASSERT(exp_eval(exp_operation('*', e_lmin, e_neg1), NULL) == NULL);
 	}
 
 	// IS_NULL (including VF_EXP_FREE computed expression: regression test for double-free!)

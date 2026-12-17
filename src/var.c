@@ -69,6 +69,7 @@ var_clear_name(var_t *v)
 	{
 		free(v->v_name);
 	}
+	v->v_name = NULL;
 
 	return;
 }

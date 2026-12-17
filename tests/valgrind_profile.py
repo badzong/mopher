@@ -31,7 +31,7 @@ import sys
 import tempfile
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-SUPPORTED_TOOLS = ("memcheck", "helgrind")
+SUPPORTED_TOOLS = ("memcheck", "helgrind", "drd")
 
 
 def build_valgrind_cmd(vg_log, enable_vg, tool="memcheck", extra_args=None):
@@ -68,7 +68,7 @@ def build_valgrind_cmd(vg_log, enable_vg, tool="memcheck", extra_args=None):
             "-s",
             f"--log-file={vg_log}",
         ]
-    else:
+    elif tool == "helgrind":
         supp = os.path.join(TESTS_DIR, "helgrind.supp")
         cmd = [
             "valgrind",
@@ -76,6 +76,21 @@ def build_valgrind_cmd(vg_log, enable_vg, tool="memcheck", extra_args=None):
             "--error-exitcode=99",
             "--vgdb=no",
             "--history-level=full",
+            "--keep-debuginfo=yes",
+            "--num-callers=32",
+            "--read-inline-info=yes",
+            "--error-limit=no",
+            "-s",
+            f"--log-file={vg_log}",
+        ]
+    else:
+        supp = os.path.join(TESTS_DIR, "drd.supp")
+        cmd = [
+            "valgrind",
+            "--tool=drd",
+            "--error-exitcode=99",
+            "--vgdb=no",
+            "--check-stack-var=yes",
             "--keep-debuginfo=yes",
             "--num-callers=32",
             "--read-inline-info=yes",

@@ -194,7 +194,7 @@ parse_path_and_params(const char *p, int allow_empty, int strict_envelope,
 				tend++;
 			tlen = (size_t)(tend - tok);
 
-			if (tlen > 5 && strncasecmp(tok, "SIZE=", 5) == 0) {
+			if (tlen >= 5 && strncasecmp(tok, "SIZE=", 5) == 0) {
 				char numbuf[32];
 				size_t nlen = tlen - 5;
 				char *ep = NULL;

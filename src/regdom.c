@@ -58,6 +58,11 @@ regdom_has_nonascii(char *name)
 {
 	unsigned char *p;
 
+	if (name == NULL)
+	{
+		return 0;
+	}
+
 	// Check if a translation to punycode is neccessary.
 	for (p = (unsigned char *) name; *p; ++p)
 	{

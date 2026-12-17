@@ -50,14 +50,21 @@ sock_unix_listen(char *path, int backlog)
 		goto error;
 	}
 
-	if(listen(fd, backlog) == -1) {
-		log_sys_error("sock_unix_listen: listen: %s", path);
-		goto error;
-	}
-
+	/*
+	 * Apply restrictive permissions before listen() so no peer can
+	 * connect while the socket still has default umask permissions.
+	 */
 	if (util_chmod(path, cf_control_socket_permissions))
 	{
+		unlink(path);
+		close(fd);
 		log_die(EX_SOFTWARE, "sock_unix_listen: util_chmod failed");
+	}
+
+	if(listen(fd, backlog) == -1) {
+		log_sys_error("sock_unix_listen: listen: %s", path);
+		unlink(path);
+		goto error;
 	}
 
 	return fd;

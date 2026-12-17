@@ -92,7 +92,6 @@ static proxy_symbol_t proxy_symbols[] = {
 /* Global proxy state */
 static int proxy_running_flag = 1;
 static pthread_mutex_t proxy_running_mutex = PTHREAD_MUTEX_INITIALIZER;
-static volatile sig_atomic_t proxy_stop_requested = 0;
 static int proxy_initialized;
 
 int
@@ -122,7 +121,6 @@ static const char proxy_alpha62[] =
 
 static SSL_CTX *proxy_server_tls_ctx;
 static pthread_mutex_t proxy_tls_mutex = PTHREAD_MUTEX_INITIALIZER;
-static volatile sig_atomic_t proxy_reload_pending = 0;
 
 typedef struct proxy_reload_node {
 	proxy_reload_cb_t         prn_cb;
@@ -2031,9 +2029,8 @@ proxy_worker_main(void *arg)
 static void
 proxy_sig_handler(int sig)
 {
-	char b = 1;
+	char b = 'S';
 	(void)sig;
-	proxy_stop_requested = 1;
 	if (proxy_wake_pipe[1] >= 0) {
 		ssize_t unused = write(proxy_wake_pipe[1], &b, 1);
 		(void)unused;
@@ -2045,7 +2042,6 @@ proxy_hup_handler(int sig)
 {
 	char b = 'R';
 	(void)sig;
-	proxy_reload_pending = 1;
 	if (proxy_wake_pipe[1] >= 0) {
 		ssize_t unused = write(proxy_wake_pipe[1], &b, 1);
 		(void)unused;
@@ -2280,13 +2276,23 @@ proxy_accept_one(int listen_fd, int smtps)
 	if (cf_thread_stack_size >= 65536)
 		pthread_attr_setstacksize(&attr, (size_t)cf_thread_stack_size);
 
-	pthread_mutex_lock(&proxy_conn_mutex);
-	r = pthread_create(&node->pwn_tid, &attr, proxy_worker_main, wa);
-	if (r == 0) {
-		node->pwn_next = proxy_workers;
-		proxy_workers = node;
+	{
+		sigset_t block_set, old_set;
+		sigemptyset(&block_set);
+		sigaddset(&block_set, SIGHUP);
+		sigaddset(&block_set, SIGTERM);
+		sigaddset(&block_set, SIGINT);
+
+		pthread_sigmask(SIG_BLOCK, &block_set, &old_set);
+		pthread_mutex_lock(&proxy_conn_mutex);
+		r = pthread_create(&node->pwn_tid, &attr, proxy_worker_main, wa);
+		if (r == 0) {
+			node->pwn_next = proxy_workers;
+			proxy_workers = node;
+		}
+		pthread_mutex_unlock(&proxy_conn_mutex);
+		pthread_sigmask(SIG_SETMASK, &old_set, NULL);
 	}
-	pthread_mutex_unlock(&proxy_conn_mutex);
 
 	pthread_attr_destroy(&attr);
 
@@ -2735,64 +2741,70 @@ proxy_run(void)
 	if (pfds == NULL)
 		log_sys_die(EX_OSERR, "proxy_run: calloc");
 
-	proxy_stop_requested = 0;
 	proxy_set_running(1);
-	proxy_reload_pending = 0;
 	util_signal(SIGINT, proxy_sig_handler);
 	util_signal(SIGTERM, proxy_sig_handler);
 	util_signal(SIGHUP, proxy_hup_handler);
 
-	while (!proxy_stop_requested) {
-		int ready;
-		size_t i;
+	{
+		int stop = 0;
 
-		if (proxy_reload_pending) {
-			proxy_reload_pending = 0;
-			if (proxy_reload() != 0)
-				log_error("proxy: SIGHUP reload failed; "
-				    "continuing with previous certificates/keys");
-		}
+		while (!stop) {
+			int ready;
+			int do_reload = 0;
+			size_t i;
 
-		proxy_reap_workers(0);
+			proxy_reap_workers(0);
 
-		pfds[0].fd = proxy_wake_pipe[0];
-		pfds[0].events = POLLIN;
-		pfds[0].revents = 0;
+			pfds[0].fd = proxy_wake_pipe[0];
+			pfds[0].events = POLLIN;
+			pfds[0].revents = 0;
 
-		for (i = 0; i < proxy_listener_count; i++) {
-			pfds[i + 1].fd = proxy_listeners[i].pl_fd;
-			pfds[i + 1].events = POLLIN;
-			pfds[i + 1].revents = 0;
-		}
+			for (i = 0; i < proxy_listener_count; i++) {
+				pfds[i + 1].fd = proxy_listeners[i].pl_fd;
+				pfds[i + 1].events = POLLIN;
+				pfds[i + 1].revents = 0;
+			}
 
-		ready = poll(pfds, (nfds_t)nfds, 1000);
-		if (ready < 0) {
-			if (errno == EINTR)
+			ready = poll(pfds, (nfds_t)nfds, 1000);
+			if (ready < 0) {
+				if (errno == EINTR)
+					continue;
+				log_sys_error("proxy_run: poll");
 				continue;
-			log_sys_error("proxy_run: poll");
-			continue;
-		}
-		if (ready == 0)
-			continue;
-
-		if (pfds[0].revents & POLLIN) {
-			char drain[64];
-			while (read(proxy_wake_pipe[0], drain, sizeof(drain)) > 0)
-				;
-		}
-
-		if (proxy_reload_pending) {
-			proxy_reload_pending = 0;
-			if (proxy_reload() != 0)
-				log_error("proxy: SIGHUP reload failed; "
-				    "continuing with previous certificates/keys");
-		}
-
-		for (i = 0; i < proxy_listener_count; i++) {
-			if ((pfds[i + 1].revents & POLLIN) == 0)
+			}
+			if (ready == 0)
 				continue;
-			proxy_accept_one(proxy_listeners[i].pl_fd,
-			    proxy_listeners[i].pl_smtps);
+
+			if (pfds[0].revents & POLLIN) {
+				char drain[64];
+				ssize_t dn;
+				while ((dn = read(proxy_wake_pipe[0], drain, sizeof(drain))) > 0) {
+					ssize_t j;
+					for (j = 0; j < dn; j++) {
+						if (drain[j] == 'S')
+							stop = 1;
+						else if (drain[j] == 'R')
+							do_reload = 1;
+					}
+				}
+			}
+
+			if (stop)
+				break;
+
+			if (do_reload) {
+				if (proxy_reload() != 0)
+					log_error("proxy: SIGHUP reload failed; "
+					    "continuing with previous certificates/keys");
+			}
+
+			for (i = 0; i < proxy_listener_count; i++) {
+				if ((pfds[i + 1].revents & POLLIN) == 0)
+					continue;
+				proxy_accept_one(proxy_listeners[i].pl_fd,
+				    proxy_listeners[i].pl_smtps);
+			}
 		}
 	}
 

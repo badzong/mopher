@@ -29,6 +29,7 @@ import signal
 import smtplib
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -1183,12 +1184,13 @@ eom accept
             try:
                 body = (f"W{i:02d}-" + "M" * 60 + "\r\n") * (60 if i % 2 == 0 else 4)
                 msg = f"From: w{i}@example.com\r\nSubject: Stress {i}\r\n\r\n{body}"
+                tmo = 90 if ENABLE_VALGRIND else 20
                 if i % 3 == 0:
-                    with smtplib.SMTP_SSL("127.0.0.1", self.smtps_port, timeout=20, context=ctx) as s:
+                    with smtplib.SMTP_SSL("127.0.0.1", self.smtps_port, timeout=tmo, context=ctx) as s:
                         s.ehlo(f"w{i}.test")
                         s.sendmail(f"w{i}@example.com", [f"r{i}@example.org"], msg)
                 else:
-                    with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=20) as s:
+                    with smtplib.SMTP("127.0.0.1", self.listen_port, timeout=tmo) as s:
                         s.ehlo(f"w{i}.test")
                         if i % 3 == 1:
                             s.starttls(context=ctx)
@@ -4085,7 +4087,7 @@ class TestTLSReload(unittest.TestCase):
 
     def _fetch_peer_cn(self, port, ca_crt):
         ctx = ssl.create_default_context(cafile=ca_crt)
-        cli = RawSMTPClient(port)
+        cli = RawSMTPClient(port, timeout=(30.0 if ENABLE_VALGRIND else 10.0))
         try:
             self.assertEqual(cli.read_reply()[0], 220)
             self.assertEqual(cli.cmd("EHLO probe.test")[0], 250)
@@ -4151,7 +4153,7 @@ class TestTLSReload(unittest.TestCase):
                 h.proc.send_signal(signal.SIGHUP)
 
                 # Poll until new connection presents Cert B
-                deadline = time.time() + 5.0
+                deadline = time.time() + (20.0 if ENABLE_VALGRIND else 5.0)
                 got_cn = None
                 while time.time() < deadline:
                     got_cn = self._fetch_peer_cn(p, ca_crt)
@@ -5337,6 +5339,468 @@ class TestACLTestFileSuite(unittest.TestCase):
             error_lines, [],
             "config/mopherd.acl.test logged ERROR(s):\n" + "\n".join(error_lines),
         )
+
+
+# =============================================================================
+# Suite 12: Security Hardening, Overflows, Control Socket & Hostile Scanners
+# =============================================================================
+
+
+class TestSecurityHardeningAndOverflows(unittest.TestCase):
+    """Targeted security, overflow, protocol abuse, and fail-closed tests."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_sec_")
+        self.pki = generate_pki(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_01_oversized_line_command_injection_and_unbounded_drain(self):
+        """Oversized SMTP command tail must be drained (no command splitting) and capped."""
+        be = RecordingBackendMTA()
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "line_split",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'smtp_max_line_length = 256\n'
+            f'smtp_max_errors = 10\n',
+            "eom accept\n",
+            listen_port=p,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            # 1. Oversized line with an injected MAIL FROM in the tail (>256B)
+            cli = RawSMTPClient(p)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                cli.send_raw(b"EHLO " + (b"A" * 300) + b"MAIL FROM:<injected@evil.test>\r\n")
+                c, lines = cli.read_reply()
+                self.assertEqual(c, 500, f"Expected 500 for oversized line, got {c} {lines}")
+
+                # If tail was NOT drained, MAIL FROM would have been executed and RCPT would succeed!
+                c2, lines2 = cli.cmd("RCPT TO:<victim@example.org>")
+                self.assertEqual(
+                    c2, 503,
+                    f"Injected MAIL FROM tail executed! Expected 503, got {c2} {lines2}",
+                )
+
+                # Same session must recover cleanly for a normal transaction
+                self.assertEqual(cli.cmd("EHLO ok.test")[0], 250)
+                self.assertEqual(cli.cmd("MAIL FROM:<legit@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<bob@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: AfterOversize\r\n\r\nOK\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(len(be.messages), 1)
+            self.assertEqual(be.messages[0]["from"], "legit@example.com")
+
+            # 2. Unbounded >64KiB line with NO newline must hit drain cap and drop connection cleanly
+            s = socket.create_connection(("127.0.0.1", p), timeout=10)
+            try:
+                s.settimeout(10)
+                banner = s.recv(4096)
+                self.assertTrue(banner.startswith(b"220 "))
+                try:
+                    s.sendall(b"EHLO " + (b"Z" * 70000))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                # Server must close without hanging
+                try:
+                    rem = s.recv(4096)
+                    self.assertEqual(rem, b"")
+                except ConnectionResetError:
+                    pass
+            finally:
+                s.close()
+
+            # Follow-up normal delivery confirms daemon stayed healthy
+            with smtplib.SMTP("127.0.0.1", p, timeout=15) as smtp:
+                smtp.ehlo("after-cap.test")
+                smtp.sendmail("ok@example.com", ["bob@example.org"], "Subject: OK\r\n\r\nStill alive.\r\n")
+            self.assertEqual(len(be.messages), 2)
+        finally:
+            h.stop()
+            be.close()
+
+    def test_02_esmtp_size_integer_overflow_and_acl_arithmetic_overflow(self):
+        """Malformed/overflowing ESMTP SIZE= and ACL signed integer overflows fail safely."""
+        be = RecordingBackendMTA()
+        p = get_free_port()
+        acl = (
+            'envrcpt envrcpt_addr == "overflow-add@example.org" && (9223372036854775807 + 1) < 0 reject reply "550" message "Wrapped"\n'
+            'envrcpt envrcpt_addr == "overflow-add@example.org" && (9223372036854775807 + 1) >= 0 reject reply "550" message "Evaluated"\n'
+            'envrcpt envrcpt_addr == "overflow-sub@example.org" && ((0 - 9223372036854775807 - 1) - 1) > 0 reject reply "550" message "Wrapped"\n'
+            'envrcpt envrcpt_addr == "overflow-mul@example.org" && (9223372036854775807 * 2) != 0 reject reply "550" message "Wrapped"\n'
+            'envrcpt envrcpt_addr == "overflow-div@example.org" && ((0 - 9223372036854775807 - 1) / -1) != 0 reject reply "550" message "Wrapped"\n'
+            'eom accept\n'
+        )
+        h = MopherProxyHarness(
+            self.tmp.name, "int_overflow",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'smtp_max_errors = 20\n',
+            acl,
+            listen_port=p,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            bad_sizes = [
+                "SIZE=9223372036854775808",
+                "SIZE=99999999999999999999999999999",
+                "SIZE=-1",
+                "SIZE=+100",
+                "SIZE=0x100",
+                "SIZE=123abc",
+                "SIZE=",
+            ]
+            cli = RawSMTPClient(p)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                self.assertEqual(cli.cmd("EHLO ovf.test")[0], 250)
+                for sz in bad_sizes:
+                    c, lines = cli.cmd(f"MAIL FROM:<a@example.com> {sz}")
+                    self.assertEqual(
+                        c, 501,
+                        f"Expected 501 for malformed ESMTP param {sz!r}, got {c} {lines}",
+                    )
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            self.assertEqual(be.conn_count, 0, "Malformed SIZE= must never touch backend")
+
+            # Trigger each signed 64-bit ACL arithmetic overflow; must NOT wrap/evaluate-true or crash/UB!
+            for rcpt in (
+                "overflow-add@example.org",
+                "overflow-sub@example.org",
+                "overflow-mul@example.org",
+                "overflow-div@example.org",
+            ):
+                cli = RawSMTPClient(p)
+                try:
+                    self.assertEqual(cli.read_reply()[0], 220)
+                    self.assertEqual(cli.cmd("EHLO acl-ovf.test")[0], 250)
+                    self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                    c, lines = cli.cmd(f"RCPT TO:<{rcpt}>")
+                    self.assertNotEqual(
+                        c, 550,
+                        f"Overflow ACL rule for {rcpt} wrapped or evaluated non-null: {c} {lines}",
+                    )
+                    cli.cmd("QUIT")
+                finally:
+                    cli.close()
+
+            # Normal delivery still works after overflow errors
+            with smtplib.SMTP("127.0.0.1", p, timeout=15) as smtp:
+                smtp.ehlo("post-ovf.test")
+                smtp.sendmail("s@example.com", ["clean@example.org"], "Subject: Clean\r\n\r\nOK\r\n")
+            self.assertEqual(len(be.messages), 1)
+        finally:
+            h.stop()
+            be.close()
+
+        # Confirm every overflow guard logged cleanly in mopherd stderr
+        for expected in (
+            "integer overflow in addition",
+            "integer overflow in subtraction",
+            "integer overflow in multiplication",
+            "integer overflow in division",
+        ):
+            self.assertIn(expected, h.last_stderr, f"Missing overflow log {expected!r}:\n{h.last_stderr}")
+
+    def test_03_control_socket_permissions_abuse_and_slot_exhaustion(self):
+        """Control socket enforces 0600 mode, resists oversized/NUL/arg-flood payloads and slot exhaustion."""
+        be = RecordingBackendMTA()
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "ctrl_hardening",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'control_socket_permissions = 600\n',
+            "eom accept\n",
+            listen_port=p,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            # 1. Verify Unix control socket permissions are strictly 0600
+            mode = stat.S_IMODE(os.stat(h.ctrl_sock).st_mode)
+            self.assertEqual(mode, 0o600, f"Expected control socket mode 0600, got {oct(mode)}")
+
+            # 2. Abuse probes: oversized payload, >MAXARGS tokens, embedded NUL, format strings
+            probes = [
+                b"A" * 5000 + b"\n",
+                b"help " + (b"arg " * 25) + b"\n",
+                b"greylist\x00dump\n",
+                b"%n%s%p%x %n%s%p%x\n",
+                b"\r\n",
+            ]
+            for payload in probes:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5.0)
+                    s.connect(h.ctrl_sock)
+                    try:
+                        s.sendall(payload)
+                        s.shutdown(socket.SHUT_WR)
+                        _ = s.recv(4096)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+            # 3. Exhaust MAX_CLIENTS (10) with idle control sockets; verify SMTP unaffected & recovery works
+            idle_socks = []
+            try:
+                for _ in range(10):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(5.0)
+                    s.connect(h.ctrl_sock)
+                    idle_socks.append(s)
+                # SMTP proxy must remain fully responsive while control slots are full
+                with smtplib.SMTP("127.0.0.1", p, timeout=15) as smtp:
+                    smtp.ehlo("ctrl-full.test")
+                    smtp.sendmail("a@example.com", ["b@example.org"], "Subject: Alive\r\n\r\nOK\r\n")
+                self.assertEqual(len(be.messages), 1)
+            finally:
+                for s in idle_socks:
+                    s.close()
+
+            # Allow server_main poll loop to reap closed idle clients, then verify mopherctl works
+            time.sleep(0.3 if not ENABLE_VALGRIND else 1.0)
+            res = run_cmd([MOPHERCTL, "-c", h.conf_path, "greylist", "dump"])
+            self.assertEqual(res.returncode, 0)
+        finally:
+            h.stop()
+            be.close()
+
+    def test_04_hostile_rspamd_clamav_spamd_parsers_and_fail_closed(self):
+        """Hostile Rspamd, ClamAV, and SpamD replies never crash/leak and fail closed."""
+        be = RecordingBackendMTA()
+        p = get_free_port()
+
+        # Hostile Rspamd returning rotating malformed HTTP/JSON payloads, then a valid HAM reply
+        rspamd_payloads = [
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + (b"{" * 120) + (b"}" * 120),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n" + (b"A" * 64),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"score\":1",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"action\":\"\\uZZZZ\"}",
+            b"NOT_HTTP_GARBAGE\x00\xff\xfe\r\n",
+            b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"score":0.2,"required_score":15.0,"action":"no action","symbols":{"HAM":{"score":0.0}}}',
+        ]
+        rspamd_idx = {"i": 0}
+
+        class RawTCPResponder:
+            def __init__(self, responses):
+                self.responses = list(responses)
+                self.idx = 0
+                self.stop_evt = threading.Event()
+                self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.srv.bind(("127.0.0.1", 0))
+                self.port = self.srv.getsockname()[1]
+                self.srv.listen(16)
+                self.srv.settimeout(0.2)
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+
+            def _run(self):
+                while not self.stop_evt.is_set():
+                    try:
+                        conn, _ = self.srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+            def _handle(self, conn):
+                try:
+                    conn.settimeout(2.0)
+                    try:
+                        conn.recv(65536)
+                    except OSError:
+                        pass
+                    resp = self.responses[min(self.idx, len(self.responses) - 1)]
+                    self.idx += 1
+                    if resp:
+                        conn.sendall(resp)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+            def close(self):
+                self.stop_evt.set()
+                self.srv.close()
+                self.thread.join(timeout=2)
+
+        hostile_rspamd = RawTCPResponder(rspamd_payloads)
+        hostile_clamav = RawTCPResponder([
+            b"stream: " + (b"X" * 6000),              # oversized without NUL
+            b"",                                      # empty EOF
+            b"stream: EICAR FOUND\r\nstream: OK\x00", # spoofed multiline OK
+            b"stream: Evil.Trojan.OK\x00",            # suffix-OK spoofing
+            b"stream: OK\x00",                        # valid clean
+        ])
+        hostile_spamd = RawTCPResponder([
+            b"SPAMD/",                                # truncated status
+            b"SPAMD/1.1 0 EX_OK no_crlf_here",        # missing CRLF
+            b"GARBAGE" * 1000,                        # oversized garbage
+            b"SPAMD/1.1 0 EX_OK\r\nSpam: False ; 0.1 / 5.0\r\n\r\nCLEAN_RULE\r\n",
+        ])
+
+        acl = (
+            'eom envrcpt_addr == "rspamd@example.org" && rspamd_action is null reject reply "451" message "Rspamd failed closed"\n'
+            'eom envrcpt_addr == "clamav@example.org" && clamav_clean is null reject reply "451" message "ClamAV failed closed"\n'
+            'eom envrcpt_addr == "spamd@example.org" && spamd_spam is null reject reply "451" message "SpamD failed closed"\n'
+            'eom accept\n'
+        )
+        h = MopherProxyHarness(
+            self.tmp.name, "hostile_scanners",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'rspamd_socket = "inet:{hostile_rspamd.port}@127.0.0.1"\n'
+            f'clamav_socket = "inet:{hostile_clamav.port}@127.0.0.1"\n'
+            f'spamd_socket = "inet:{hostile_spamd.port}@127.0.0.1"\n',
+            acl,
+            listen_port=p,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            def send_one(rcpt):
+                cli = RawSMTPClient(p)
+                try:
+                    self.assertEqual(cli.read_reply()[0], 220)
+                    self.assertEqual(cli.cmd("EHLO scan.test")[0], 250)
+                    self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                    self.assertEqual(cli.cmd(f"RCPT TO:<{rcpt}>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    cli.send_raw("Subject: Probe\r\n\r\nBody\r\n.\r\n")
+                    c, _ = cli.read_reply()
+                    cli.cmd("QUIT")
+                    return c
+                finally:
+                    cli.close()
+
+            # 5 hostile Rspamd replies must all fail closed (451), then 6th valid HAM passes (250)
+            for _ in range(5):
+                self.assertEqual(send_one("rspamd@example.org"), 451)
+            self.assertEqual(send_one("rspamd@example.org"), 250)
+
+            # 4 hostile ClamAV replies must ALL fail closed (451), then 5th valid passes (250)
+            for _ in range(4):
+                self.assertEqual(send_one("clamav@example.org"), 451)
+            self.assertEqual(send_one("clamav@example.org"), 250)
+
+            # 3 hostile SpamD replies must all fail closed (451), then 4th valid passes (250)
+            for _ in range(3):
+                self.assertEqual(send_one("spamd@example.org"), 451)
+            self.assertEqual(send_one("spamd@example.org"), 250)
+        finally:
+            h.stop()
+            be.close()
+            hostile_rspamd.close()
+            hostile_clamav.close()
+            hostile_spamd.close()
+
+    def test_05_hostile_tls_smtps_wire_garbage_and_spool_cleanup(self):
+        """Hostile non-TLS wire garbage on SMTPS, CVE-2011-0411 STARTTLS pipelining, and spool cleanup."""
+        be = RecordingBackendMTA()
+        p = get_free_port()
+        ps = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "tls_wire_abuse",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'smtps_socket = "inet:{ps}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'tls_cert = "{self.pki["srv_crt"]}"\n'
+            f'tls_key = "{self.pki["srv_key"]}"\n'
+            f'spool_ram_threshold = 512\n',
+            "eom accept\n",
+            listen_port=p,
+            smtps_port=ps,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            # 1. Hostile wire payloads on implicit SMTPS port (plaintext HTTP, binary garbage, EOF)
+            for garbage in (
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                bytes(range(256)) * 8,
+                b"\x16\x03\x01\x00\x05\x01\x00",  # truncated TLS ClientHello
+                b"",
+            ):
+                s = socket.create_connection(("127.0.0.1", ps), timeout=10)
+                try:
+                    s.settimeout(5)
+                    if garbage:
+                        try:
+                            s.sendall(garbage)
+                        except OSError:
+                            pass
+                    s.shutdown(socket.SHUT_WR)
+                    try:
+                        _ = s.recv(4096)
+                    except OSError:
+                        pass
+                finally:
+                    s.close()
+
+            # 2. CVE-2011-0411: pipelined plaintext command immediately after STARTTLS
+            s = socket.create_connection(("127.0.0.1", p), timeout=10)
+            try:
+                s.settimeout(5)
+                self.assertTrue(s.recv(4096).startswith(b"220 "))
+                s.sendall(b"EHLO pipe.test\r\n")
+                ehlo_buf = b""
+                while b"250 " not in ehlo_buf:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    ehlo_buf += chunk
+                self.assertIn(b"STARTTLS", ehlo_buf)
+                s.sendall(b"STARTTLS\r\nMAIL FROM:<injected@evil.test>\r\n")
+                resp = s.recv(4096)
+                # Must either reject or drop before accepting injected MAIL FROM
+                self.assertNotIn(b"250 ", resp)
+            finally:
+                s.close()
+
+            # 3. Disk-spilled message aborted mid-DATA + valid disk-spilled delivery -> spool dir empty
+            cli = RawSMTPClient(p)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                self.assertEqual(cli.cmd("EHLO spill-abort.test")[0], 250)
+                self.assertEqual(cli.cmd("MAIL FROM:<s@example.com>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<b@example.org>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("Subject: AbortSpill\r\n\r\n" + ("S" * 60 + "\r\n") * 80)
+            finally:
+                cli.close()
+
+            ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
+            with smtplib.SMTP_SSL("127.0.0.1", ps, timeout=20, context=ctx) as smtp:
+                smtp.ehlo("post-abuse.test")
+                body = ("V" * 60 + "\r\n") * 80
+                smtp.sendmail("ok@example.com", ["bob@example.org"], f"Subject: ValidSpill\r\n\r\n{body}")
+            self.assertEqual(len(be.messages), 1)
+            self.assertEqual(os.listdir(h.spool_dir), [])
+        finally:
+            h.stop()
+            be.close()
 
 
 def main():

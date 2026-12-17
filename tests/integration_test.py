@@ -482,14 +482,62 @@ def wait_for_tcp_port(port, proc, timeout=15.0):
 
 
 def check_binary_hardening():
-    log("Checking ELF GNU_STACK hardening and library linkages (no libmilter, has libssl)...")
-    for binary in (MOPHERD, MOPHERCTL):
-        res = run_cmd(["readelf", "-lW", binary])
-        m = re.search(r"GNU_STACK\s+.*\s(RW[E ]?)\s", res.stdout)
-        assert m is not None, f"GNU_STACK not found in {binary}"
-        assert "E" not in m.group(1), f"Executable stack detected in {binary}: {m.group(1)}"
+    log("Checking ELF hardening (NX stack, PIE, Full RELRO, stack canary, no RPATH/TEXTREL/banned APIs) & linkages...")
 
     ldd_mopherd = run_cmd(["ldd", MOPHERD]).stdout
+    is_asan = "libasan.so" in ldd_mopherd
+
+    expected_mods = [
+        "mopher_base.so", "mopher_clamav.so", "mopher_counter.so", "mopher_dblog.so",
+        "mopher_dnsbl.so", "mopher_hitlist.so", "mopher_memdb.so",
+        "mopher_random.so", "mopher_rspamd.so", "mopher_spamd.so", "mopher_string.so",
+        "mopher_spf.so", "mopher_dkim.so", "mopher_dmarc.so", "mopher_arc.so",
+        "mopher_bdb.so", "mopher_mysql.so", "mopher_pgsql.so", "mopher_mongodb.so",
+        "mopher_sqlite3.so", "mopher_geoip.so",
+    ]
+    mod_paths = [os.path.join(MODULE_DIR, mod) for mod in expected_mods]
+    for path in mod_paths:
+        assert os.path.isfile(path), f"Missing compiled module: {path}"
+    installed_sos = sorted(f for f in os.listdir(MODULE_DIR) if f.endswith(".so"))
+    assert installed_sos == sorted(expected_mods), (
+        f"Unexpected .so files in {MODULE_DIR}: {installed_sos}"
+    )
+
+    banned_syms = re.compile(r"\sU\s+(?:gets|mktemp|tmpnam)(?:@|$)")
+
+    for binary in (MOPHERD, MOPHERCTL):
+        hdr = run_cmd(["readelf", "-h", binary]).stdout
+        assert re.search(r"Type:\s+DYN\b", hdr), f"Binary is not PIE (ET_DYN): {binary}\n{hdr}"
+
+        if not is_asan:
+            syms = run_cmd(["nm", "-D", binary]).stdout
+            assert "__stack_chk_fail" in syms, f"Stack protector missing in {binary}"
+
+    for elf in [MOPHERD, MOPHERCTL] + mod_paths:
+        phdrs = run_cmd(["readelf", "-lW", elf]).stdout
+        m = re.search(r"GNU_STACK\s+.*\s(RW[E ]?)\s", phdrs)
+        assert m is not None, f"GNU_STACK not found in {elf}"
+        assert "E" not in m.group(1), f"Executable stack detected in {elf}: {m.group(1)}"
+        assert "GNU_RELRO" in phdrs, f"GNU_RELRO missing in {elf}"
+
+        dyn = run_cmd(["readelf", "-dW", elf]).stdout
+        has_bind_now = (
+            "(BIND_NOW)" in dyn
+            or re.search(r"\(FLAGS\).*\bBIND_NOW\b", dyn) is not None
+            or re.search(r"\(FLAGS_1\).*\bNOW\b", dyn) is not None
+        )
+        assert has_bind_now, f"Full RELRO (BIND_NOW) missing in {elf}:\n{dyn}"
+        assert "(TEXTREL)" not in dyn and not re.search(r"\(FLAGS\).*\bTEXTREL\b", dyn), (
+            f"TEXTREL detected in {elf}:\n{dyn}"
+        )
+        assert "(RPATH)" not in dyn and "(RUNPATH)" not in dyn, (
+            f"RPATH/RUNPATH detected in {elf}:\n{dyn}"
+        )
+
+        syms = run_cmd(["nm", "-D", elf]).stdout
+        bad = banned_syms.search(syms)
+        assert bad is None, f"Banned unsafe libc symbol in {elf}: {bad.group(0)}"
+
     assert "libmilter" not in ldd_mopherd, f"libmilter still linked!\n{ldd_mopherd}"
     assert "libssl.so" in ldd_mopherd, f"OpenSSL libssl not linked:\n{ldd_mopherd}"
     assert "libcrypto.so" in ldd_mopherd, f"OpenSSL libcrypto not linked:\n{ldd_mopherd}"
@@ -500,22 +548,7 @@ def check_binary_hardening():
     ldd_geoip = run_cmd(["ldd", geoip_so]).stdout
     assert "libmaxminddb.so" in ldd_geoip, f"mopher_geoip.so not linked against libmaxminddb:\n{ldd_geoip}"
 
-    expected_mods = [
-        "mopher_base.so", "mopher_clamav.so", "mopher_counter.so", "mopher_dblog.so",
-        "mopher_dnsbl.so", "mopher_hitlist.so", "mopher_memdb.so",
-        "mopher_random.so", "mopher_rspamd.so", "mopher_spamd.so", "mopher_string.so",
-        "mopher_spf.so", "mopher_dkim.so", "mopher_dmarc.so", "mopher_arc.so",
-        "mopher_bdb.so", "mopher_mysql.so", "mopher_pgsql.so", "mopher_mongodb.so",
-        "mopher_sqlite3.so", "mopher_geoip.so",
-    ]
-    for mod in expected_mods:
-        path = os.path.join(MODULE_DIR, mod)
-        assert os.path.isfile(path), f"Missing compiled module: {path}"
-    installed_sos = sorted(f for f in os.listdir(MODULE_DIR) if f.endswith(".so"))
-    assert installed_sos == sorted(expected_mods), (
-        f"Unexpected .so files in {MODULE_DIR}: {installed_sos}"
-    )
-    log(f"Hardening, libmilter removal, libssl linkage & {len(expected_mods)} modules verified.")
+    log(f"ELF hardening (PIE, Full RELRO, NX, canary, no RPATH/TEXTREL/banned APIs) & {len(expected_mods)} modules verified.")
 
 
 def valgrind_prefix(vg_log, enable_vg):

@@ -203,7 +203,14 @@ base64_decode(unsigned char *dest, int size, char *src)
 		return -1;
 	}
 
-	dlen = (int) ((slen / 4) * 3 - padlen);
+	{
+		size_t raw = (slen / 4) * 3;
+		if (padlen > raw || raw - padlen > (size_t) INT_MAX)
+		{
+			return -1;
+		}
+		dlen = (int) (raw - padlen);
+	}
 	if (dlen < 0 || dlen > size)
 	{
 		return -1;

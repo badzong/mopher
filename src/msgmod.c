@@ -18,6 +18,12 @@ msgmod_get_target(char *id)
 	char **p;
 	int i = 0;
 
+	if (id == NULL)
+	{
+		acl_parser_error("bad keyword: (null)");
+		return -1;
+	}
+
 	for (p = msgmod_targets; *p != NULL; ++p, ++i)
 	{
 		if (strcasecmp(*p, id) == 0)
