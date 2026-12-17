@@ -294,6 +294,35 @@ will yield false if the list is empty, true otherwise.
 During the evaluation of any rule, action will only be taken if
 condition is true.
 false and null are equivalent in that case.
+.Pp
+.Em Null tests
+.Pq Ql "is null"
+evaluate to true (1) if the left-hand expression yields null and false (0)
+otherwise.
+.Em Ternary conditionals
+.Pq Ql "cond ? a : b"
+evaluate to
+.Em a
+if
+.Em cond
+is true, and
+.Em b
+otherwise.
+.Pp
+.Em Operator precedence ,
+from highest to lowest:
+.Bl -column -offset indent "== != <= >= < > in ~ !~ is null" "Associativity"
+.It Sy Operators Ta Sy Associativity
+.It Li "! (logical NOT)" Ta right
+.It Li "* / %" Ta left
+.It Li "+ -" Ta left
+.It Li "= (inline assignment)" Ta right
+.It Li "== != <= >= < > in ~ !~ is null" Ta left
+.It Li "&&" Ta left
+.It Li "||" Ta left
+.It Li "? :" Ta right
+.It Li ", (list separator)" Ta left
+.El
 .Sh ACTIONS
 An action describes how
 .Xr mopherd 8

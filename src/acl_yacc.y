@@ -60,10 +60,10 @@ acl_scale_int(long val, long mult)
 %type <mm_t>	target
 
 %left ','
-%left IS
-%left AND OR
-%left EQ NE LE GE '<' '>' IN '~' NR
 %right '?' ':'
+%left OR
+%left AND
+%left EQ NE LE GE '<' '>' IN '~' NR IS
 %right '='
 %left '+' '-'
 %left '*' '/' '%'

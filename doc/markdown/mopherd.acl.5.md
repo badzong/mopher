@@ -135,6 +135,22 @@ Evaluating a *list* will yield false if the list is empty, true otherwise.
 
 *Note*: During the evaluation of any rule, action will only be taken if condition is true. false and null are equivalent in that case.
 
+*Null tests* (`is null`) evaluate to true (1) if the left-hand expression yields null and false (0) otherwise. *Ternary conditionals* (`cond ? a : b`) evaluate to *a* if *cond* is true, and *b* otherwise.
+
+*Operator precedence*, from highest to lowest:
+
+| **Operators** | **Associativity** |
+| --- | --- |
+| `!` (logical NOT) | right |
+| `* / %` | left |
+| `+ -` | left |
+| `=` (inline assignment) | right |
+| `== != <= >= < > in ~ !~ is null` | left |
+| `&&` | left |
+| `\|\|` | left |
+| `? :` | right |
+| `,` (list separator) | left |
+
 ## ACTIONS
 
 An action describes how [mopherd(8)](mopherd.8.md) and therefore the MTA, should handle the current SMTP transaction. Actions may have parameters that may or may not be omitted.
