@@ -108,11 +108,11 @@ parameter will use this value.
 .It Sy greylist_visa Pq 30d
 Default maximal lifetime of a greylist visa item.
 Older visa items will be removed from the greylist.
-Greylist items are upgraded to visa items when
+Greylist items are upgraded to visa items when both
 .Em delay
-expires or the number of
+has elapsed and the required number of deferred
 .Em attempts
-is met.
+has been exceeded.
 Subsequent successful mail deliveries will renew any existing visa item
 (i.e. reset its remaining lifetime).
 .It Sy hostname Pq Xr gethostname 3
@@ -333,8 +333,13 @@ If no backend driver was configured for a table, that table will use the
 driver and therefore lose all its content as soon as
 .Xr mopherd 8
 shuts down.
-.It Sy mysql Pq MySQL
-MySQL database management system.
+.It Sy mysql Pq MySQL / MariaDB
+MySQL/MariaDB database management system (provided by loadable module
+.Pa sakila.so ;
+named to avoid colliding with MySQL's own
+.Pa mysql.so
+and
+.Fn mysql_init ).
 .It Sy pgsql Pq PostgreSQL
 PostgreSQL database management system.
 .It Sy sqlite3 Pq SQLite3
@@ -556,6 +561,11 @@ The following directives control the general behaviour of
 Socket used by
 .Xr mopherd 8
 to check incoming messages for malware.
+See
+.Xr mopherd.acl 5
+for fail-closed ACL rules when
+.Xr clamd 8
+is unavailable.
 .El
 .Ss Relay and Penpal Counter
 .Em counter

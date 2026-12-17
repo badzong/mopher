@@ -2611,10 +2611,7 @@ proxy_init(void)
 			    runs_as_nobody ? " user=nobody" : "",
 			    runs_as_nogroup ? " group=nogroup" : "");
 		}
-		if (cf_mopherd_group)
-			util_setgid(cf_mopherd_group);
-		if (cf_mopherd_user)
-			util_setuid(cf_mopherd_user);
+		util_drop_privileges(cf_mopherd_user, cf_mopherd_group);
 	} else {
 		log_info("proxy_init: already running as unprivileged user");
 	}

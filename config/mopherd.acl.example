@@ -48,6 +48,16 @@ envrcpt spamd_score > 5 greylist delay 30m attempts 5 deadline 4h visa 7d
 envrcpt spamd_score > 8 reject
 
 
+# Fail-closed ClamAV malware check (uncomment if clamd is running).
+# WARNING: When clamd is unreachable, clamav_clean evaluates to null/unknown,
+# so rules like `clamav_clean == 0`, `!clamav_clean`, or `type(clamav_clean) == "null"`
+# evaluate to false and fail open! Always guard with `is null` or only continue
+# when `clamav_clean == 1` and tempfail everything else:
+#
+#eom clamav_clean is null tempfail reply "451" xcode "4.3.0" message "Virus scanner unavailable"
+#eom clamav_clean == 0 reject reply "550" xcode "5.7.1" message "Malware detected: " + clamav_virus
+
+
 # More tarpitting for unknown relays
 #
 eom counter_relay > 5 jump stamp

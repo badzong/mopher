@@ -935,6 +935,73 @@ util_setuid(char *name)
 
 
 void
+util_drop_privileges(char *user, char *group)
+{
+	struct passwd *pw = NULL;
+	struct group *gr = NULL;
+	gid_t gid = 0;
+	int have_gid = 0;
+
+	/*
+	 * Not thread safe. Used only once at startup by the initial thread.
+	 */
+	if (user != NULL && *user != '\0')
+	{
+		pw = getpwnam(user);
+		if (pw == NULL)
+		{
+			log_die(EX_SOFTWARE, "unknown user: %s", user);
+		}
+		gid = pw->pw_gid;
+		have_gid = 1;
+	}
+
+	if (group != NULL && *group != '\0')
+	{
+		gr = getgrnam(group);
+		if (gr == NULL)
+		{
+			log_die(EX_SOFTWARE, "unknown group: %s", group);
+		}
+		gid = gr->gr_gid;
+		have_gid = 1;
+	}
+
+	if (geteuid() == 0)
+	{
+		if (pw != NULL)
+		{
+			if (initgroups(pw->pw_name, gid) == -1)
+			{
+				log_sys_die(EX_OSERR,
+				    "util_drop_privileges: initgroups");
+			}
+		}
+		else if (have_gid)
+		{
+			if (setgroups(0, NULL) == -1)
+			{
+				log_sys_die(EX_OSERR,
+				    "util_drop_privileges: setgroups");
+			}
+		}
+	}
+
+	if (have_gid && setgid(gid) == -1)
+	{
+		log_sys_die(EX_OSERR, "util_drop_privileges: setgid");
+	}
+
+	if (pw != NULL && setuid(pw->pw_uid) == -1)
+	{
+		log_sys_die(EX_OSERR, "util_drop_privileges: setuid");
+	}
+
+	return;
+}
+
+
+void
 util_daemonize(void)
 {
 	pid_t pid;

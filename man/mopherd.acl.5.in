@@ -325,37 +325,47 @@ Bo Sy delay Em exp Bc \
 Bo Sy attempts Em exp Bc \
 Bo Sy deadline Em exp Bc \
 Bo Sy visa Em exp Bc
-Until one of two possible thresholds are met, the greylist action will
+Until both the
+.Em delay
+and
+.Em attempts
+thresholds are met, the greylist action will
 reject the current SMTP transaction with a temporary error code and stop
 any further processing.
+Omitted thresholds default to 0 (so specifying only
+.Em delay
+requires the delay to elapse before the next delivery attempt, and specifying
+only
+.Em attempts
+requires that many deferred attempts before acceptance).
 .Pp
 Greylisting an origin
 .Pq address or domain
 means keeping track of the effort made by that origin to deliver a
 message by a specific sender to a specific recipient.
-Effort is defined as either the number of
-.Em attempts
-made by the origin or the
+Effort is defined by the
 .Em delay
-he was willing to accept in order to carry out a particular SMTP
+the origin accepts and the number of deferred
+.Em attempts
+it makes in order to carry out a particular SMTP
 transaction:
 .Bd -literal -offset indent
-# reject until 12 hours have passed
+# reject until 5 minutes have passed
 #
-greylist delay 12h
+greylist delay 5m
 
-# reject until 2 attempts are recorded
+# reject until 2 deferred attempts are recorded
 #
 greylist attempts 2
 
-# reject until 2 attempts are recorded within 4 hours
+# reject until 2 deferred attempts are recorded within 4 hours
 #
 greylist attempts 2 deadline 4h
 
-# reject until 12 hours have passed
-#   or 5 attempts are recorded within 4 hours
+# reject until both 5 minutes have passed
+#   and 3 deferred attempts are recorded within 4 hours
 #
-greylist delay 12h attempts 5 deadline 4h
+greylist delay 5m attempts 3 deadline 4h
 .Ed
 .Pp
 After the required effort has been made,
@@ -368,11 +378,11 @@ triplet.
 A visa triplet will allow for undelayed SMTP transactions until it
 expires:
 .Bd -literal -offset indent
-# reject until 12 hours have passed
-#   or 5 attempts are recorded within 4 hours
+# reject until both 5 minutes have passed
+#   and 3 deferred attempts are recorded within 4 hours,
 #   and issue a visa for 7 days on success
 #
-greylist delay 12h attempts 5 deadline 4h visa 7d
+greylist delay 5m attempts 3 deadline 4h visa 7d
 .Ed
 .Pp
 Successful SMTP transactions that resemble a valid visa triplet will
@@ -696,16 +706,48 @@ String containing the whole message body.
 .It Sy body_size Pq int, eom
 Size of message body in bytes.
 .\"
-.It Sy clamav_clean Pq int, any
+.It Sy clamav_clean Pq int, eom
 True
 .Pq 1 ,
 if no malware was detected.
 False
 .Pq 0
 otherwise.
+.Pp
+.Em Warning :
+If
+.Xr clamd 8
+is unreachable or returns an error,
+.Em clamav_clean
+fails to evaluate and yields
+.Em null
+(unknown) under Kleene three-valued logic.
+Comparison and negation rules such as
+.Ql clamav_clean == 0 ,
+.Ql !clamav_clean ,
+or
+.Ql type(clamav_clean) == "null"
+therefore evaluate to false and will
+.Em fail open
+(delivering unscanned mail).
+To fail closed on scanner errors, check
+.Ql is null
+explicitly or allow continuation only when
+.Ql clamav_clean == 1
+and tempfail all other cases:
+.Bd -literal -offset indent
+eom clamav_clean is null tempfail reply "451" xcode "4.3.0" \\
+	message "Virus scanner unavailable"
+eom clamav_clean == 0 reject reply "550" xcode "5.7.1" \\
+	message "Malware detected: " + clamav_virus
+.Ed
+.Pp
+The same three-valued evaluation behaviour applies to other external scanner
+symbols
+.Pq Em spamd_* , rspamd_* .
 .\"
-.It Sy clamav_virus Pq string, any
-Name of detected malware.
+.It Sy clamav_virus Pq string, eom
+Name of detected malware (null when clean or when scanning fails).
 .\"
 .It Sy counter_domain Pq int, envfrom*
 Number of previously delivered messages for the origin and envelope sender domain.

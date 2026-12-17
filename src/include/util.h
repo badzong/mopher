@@ -42,6 +42,7 @@ int util_now(struct timespec *ts);
 int util_concat(char *buffer, int size, ...);
 void util_setgid(char *name);
 void util_setuid(char *name);
+void util_drop_privileges(char *user, char *group);
 void util_daemonize(void);
 void util_pidfile(char *path);
 int util_chmod(char *path, int mode_decimal);

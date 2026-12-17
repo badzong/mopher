@@ -4760,6 +4760,61 @@ class TestConfigAndACLSuffixes(unittest.TestCase):
             h.stop()
             be.close()
 
+    def test_02_default_acl_syntax_and_clamav_fail_closed(self):
+        """Default /etc/mopher/mopherd.acl passes mopherd -C, and unreachable clamd fails closed with is null / allowlist ACLs."""
+        # 1. Default installed config & ACL must pass mopherd -C
+        if os.path.exists("/etc/mopher/mopherd.conf") and os.path.exists("/etc/mopher/mopherd.acl"):
+            chk = run_cmd([MOPHERD, "-C", "-c", "/etc/mopher/mopherd.conf"], check=False)
+            self.assertEqual(chk.returncode, 0, f"Default mopherd.conf/acl failed -C:\n{chk.stdout}\n{chk.stderr}")
+
+        # 2. Unreachable clamd socket: both fail-closed patterns must return 451 and never deliver to backend
+        dead_sock = os.path.join(self.tmp.name, "missing_clamd.ctl")
+        for tag, acl in (
+            (
+                "clamav_is_null",
+                'eom clamav_clean is null tempfail reply "451" xcode "4.3.0" message "Virus scanner unavailable"\n'
+                'eom clamav_clean == 0 reject reply "550" xcode "5.7.1" message "Malware detected"\n'
+                'eom accept\n',
+            ),
+            (
+                "clamav_allowlist",
+                'eom clamav_clean == 0 reject reply "550" xcode "5.7.1" message "Malware detected"\n'
+                'eom clamav_clean == 1 continue\n'
+                'eom tempfail reply "451" xcode "4.3.0" message "Virus scanner unavailable"\n',
+            ),
+        ):
+            be = RecordingBackendMTA(allow_xforward=False)
+            p = get_free_port()
+            h = MopherProxyHarness(
+                self.tmp.name, tag,
+                f'listen_socket = "inet:{p}@127.0.0.1"\n'
+                f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+                f'clamav_socket = "unix:{dead_sock}"\n'
+                f'connect_retries = 0\n',
+                acl,
+                listen_port=p, rdns_lookup=0,
+            )
+            h.start()
+            try:
+                cli = RawSMTPClient(p)
+                try:
+                    self.assertEqual(cli.read_reply()[0], 220)
+                    self.assertEqual(cli.cmd("EHLO clamd-down.test")[0], 250)
+                    self.assertEqual(cli.cmd("MAIL FROM:<a@test.example>")[0], 250)
+                    self.assertEqual(cli.cmd("RCPT TO:<b@dest.example>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    cli.send_raw("From: a@test.example\r\nSubject: Scan\r\n\r\nPayload\r\n.\r\n")
+                    code, lines = cli.read_reply()
+                    self.assertEqual(code, 451, f"{tag}: expected 451 fail-closed, got {code} {lines}")
+                    self.assertIn("Virus scanner unavailable", lines[0])
+                    cli.cmd("QUIT")
+                finally:
+                    cli.close()
+                self.assertEqual(len(be.messages), 0, f"{tag}: unscanned message must not reach backend")
+            finally:
+                h.stop()
+                be.close()
+
 
 def main():
     global ENABLE_VALGRIND
