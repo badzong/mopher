@@ -50,8 +50,8 @@ Each integer may have one of the following optional suffixes:
 
 The following directives control the general behaviour of mopher (default values are enclosed in parentheses):
 
-- **acl_log_level** (3)  
-  Syslog severity level (0-7) for messages logged by the *log* keyword in [mopherd.acl(5)](mopherd.acl.5.md).
+- **acl_log_level** (6)  
+  Syslog severity level (0-7, or `LOG_EMERG` through `LOG_DEBUG`) for messages logged by the *log* keyword in [mopherd.acl(5)](mopherd.acl.5.md).
 - **acl_path** ("/etc/mopher/mopherd.acl")  
   Path to [mopherd.acl(5)](mopherd.acl.5.md).
 - **control_socket** ("inet:44554@127.0.0.1")  
@@ -66,8 +66,8 @@ The following directives control the general behaviour of mopher (default values
   Default maximal lifetime of a greylist visa item. Older visa items will be removed from the greylist. Greylist items are upgraded to visa items when both *delay* has elapsed and the required number of deferred *attempts* has been exceeded. Subsequent successful mail deliveries will renew any existing visa item (i.e. reset its remaining lifetime).
 - **hostname** (`gethostname(3)`)  
   Default hostname used in self-references.
-- **log_level** (4)  
-  Syslog severity level (0-7) for messages logged by [mopherd(8)](mopherd.8.md).
+- **log_level** (6)  
+  Syslog severity level (0-7, or `LOG_EMERG` through `LOG_DEBUG`) for messages logged by [mopherd(8)](mopherd.8.md). Overridden by the `-d` command-line option.
 - **listen_socket** ("inet:2525@127.0.0.1")  
   Primary SMTP/STARTTLS listener socket (or list of sockets) for incoming mail connections. Supported socket types are tcp (inet:port@address) and unix domain sockets (unix:/path/to/socket).
 - **smtps_socket** ("")  

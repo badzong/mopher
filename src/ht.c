@@ -204,7 +204,7 @@ ht_resize(ht_t *ht)
 
 	memcpy(ht, &new, sizeof(ht_t));
 
-	log_info("ht_resize: successful, records=%d (%.1f%%), collisions=%d "
+	log_debug("ht_resize: successful, records=%d (%.1f%%), collisions=%d "
 	    "(%.1f%%)", ht->ht_records, HT_LOADFACTOR(ht), ht->ht_collisions,
 	    HT_COLLFACTOR(ht));
 

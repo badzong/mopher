@@ -481,7 +481,7 @@ util_hostaddr(struct sockaddr_storage *ss)
 
 	if (ss == NULL)
 	{
-		log_info("util_hostaddr: supplied sockaddr_storage is NULL");
+		log_debug("util_hostaddr: supplied sockaddr_storage is NULL");
 		return NULL;
 	}
 

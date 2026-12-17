@@ -20,6 +20,7 @@
  */
 
 void log_init(const char *name, int level, int use_syslog, int foreground);
+void log_set_level(int level);
 void log_close(void);
 void log_logv(int type, int syserr, const char *f, va_list ap) MOPHER_PRINTF(3, 0);
 void log_log(int type, int syserr, const char *f, ...) MOPHER_PRINTF(3, 4);

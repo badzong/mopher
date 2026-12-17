@@ -646,7 +646,7 @@ dkim_verify_cb(proxy_stage_t stage, char *name, var_t *attrs)
 		}
 	}
 
-	log_message(LOG_ERR, attrs,
+	log_message(LOG_INFO, attrs,
 	    "dkim: result=%s domain=%s selector=%s valid=%ld/%ld reason=%s",
 	    dkimstr, domain, selector, valid_count, sig_count, reason);
 
@@ -813,14 +813,14 @@ dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 		}
 
 		if (matched_ptr[0] != '\0') {
-			log_message(LOG_ERR, mailspec,
+			log_message(LOG_INFO, mailspec,
 			    "dkim: signed domain=%s selector=%s algorithm=%s "
 			    "sender=%s ptr=%s",
 			    cfg.domain, cfg.selector, cfg.algorithm,
 			    client_ip_str ? client_ip_str : "(unknown)",
 			    matched_ptr);
 		} else {
-			log_message(LOG_ERR, mailspec,
+			log_message(LOG_INFO, mailspec,
 			    "dkim: signed domain=%s selector=%s algorithm=%s "
 			    "sender=%s",
 			    cfg.domain, cfg.selector, cfg.algorithm,

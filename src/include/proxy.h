@@ -94,7 +94,7 @@ int proxy_is_running(void);
 
 typedef int (*proxy_reload_cb_t)(void);
 
-void proxy_init(void);
+void proxy_init(int loglevel_override);
 void proxy_clear(void);
 int proxy_run(void);
 int proxy_reload_callback(proxy_reload_cb_t cb);

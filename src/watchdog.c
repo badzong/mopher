@@ -161,7 +161,7 @@ watchdog_check(void)
 			continue;
 		}
 
-		log_error("%s: %s: %s: slow connection: age=%ld %s=%ld",
+		log_warning("%s: %s: %s: slow connection: age=%ld %s=%ld",
 			wd->wd_id, wd->wd_stage, wd->wd_hostaddr, (long) diff,
 			wd->wd_stage, (long) (now - wd->wd_instage));
 	}

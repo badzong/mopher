@@ -98,6 +98,7 @@ char		*cf_spool_dir;
 VAR_INT_T	 cf_add_received_header;
 VAR_INT_T	 cf_rdns_lookup;
 VAR_INT_T	 cf_strict_crlf;
+VAR_INT_T	 cf_log_level;
 VAR_INT_T	 cf_acl_log_level;
 VAR_INT_T	 cf_dbt_cleanup_interval;
 VAR_INT_T        cf_dbt_fatal_errors;
@@ -122,6 +123,7 @@ VAR_INT_T	 cf_watchdog_stage_timeout;
 static cf_symbol_t cf_symbols[] = {
 	{ "hashtable_buckets", VT_INT, &cf_hashtable_buckets },
 	{ "syslog_facility", VT_INT, &cf_syslog_facility },
+	{ "log_level", VT_INT, &cf_log_level },
 	{ "workdir_path", VT_STRING, &cf_workdir_path },
 	{ "mopherd_group", VT_STRING, &cf_mopherd_group },
 	{ "mopherd_user", VT_STRING, &cf_mopherd_user },

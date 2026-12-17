@@ -976,7 +976,7 @@ exit:
 	// First match in this stage
 	if (matched && rule != NULL && line != NULL)
 	{
-		log_message(LOG_ERR, mailspec, "match: stage=%s rule=%ld "
+		log_message(LOG_INFO, mailspec, "match: stage=%s rule=%ld "
 			"file=%s line=%ld reply=%s", stagename, *rule, filename, *line, response);
 	}
 
@@ -1228,7 +1228,7 @@ acl(proxy_stage_t stage, char *stagename, var_t *mailspec, int depth)
 	rules = sht_lookup(acl_tables, stagename);
 	if (rules == NULL)
 	{
-		log_info("acl: no rules for \"%s\"", stagename);
+		log_debug("acl: no rules for \"%s\"", stagename);
 		goto exit;
 	}
 
@@ -1252,7 +1252,7 @@ acl(proxy_stage_t stage, char *stagename, var_t *mailspec, int depth)
 
 		aa = ar->ar_action;
 
-		log_message(LOG_NOTICE, mailspec, "acl: %s: rule number %ld in "
+		log_message(LOG_DEBUG, mailspec, "acl: %s: rule number %ld in "
 			"table \"%s\" on line %ld matched", aa->aa_filename, i,
 			stagename, aa->aa_line);
 
@@ -1328,7 +1328,7 @@ exit:
 	/*
 	 * No rule matched
 	 */
-	log_message(LOG_INFO, mailspec, "acl: no match in \"%s\"",
+	log_message(LOG_DEBUG, mailspec, "acl: no match in \"%s\"",
 		stagename);
 
 	return ACL_NONE;

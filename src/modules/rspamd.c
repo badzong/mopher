@@ -1021,7 +1021,7 @@ rspamd_symbol_cb(proxy_stage_t stage, char *name, var_t *attrs)
 	req_score = res.rr_required_score;
 	spam = res.rr_spam;
 
-	log_message(LOG_ERR, attrs,
+	log_message(LOG_INFO, attrs,
 	    "rspamd: action=%s score=%.2f required=%.2f spam=%ld symbols=%zu",
 	    res.rr_action, score, req_score, (long)spam, res.rr_symbol_count);
 

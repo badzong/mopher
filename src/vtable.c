@@ -74,7 +74,7 @@ vtable_getva(var_type_t type, var_t *table, va_list ap)
 
 		if (v->v_type != VT_TABLE)
 		{
-			log_info("vtable_getva: \"%s\" not a table", key);
+			log_debug("vtable_getva: \"%s\" not a table", key);
 			return NULL;
 		}
 

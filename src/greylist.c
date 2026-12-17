@@ -467,7 +467,7 @@ greylist_add(greylist_t *gl, var_t *mailspec, char *origin, char *envfrom,
 	
 	var_delete(record);
 
-	log_message(LOG_ERR, mailspec, "greylist: status=defer delay=0/%ld "
+	log_message(LOG_INFO, mailspec, "greylist: status=defer delay=0/%ld "
 	    "attempts=1/%ld", delay, attempts);
 
 	return 1;
@@ -596,7 +596,7 @@ greylist_recipient(greylist_t * gl, VAR_INT_T *delayed, var_t *mailspec,
 			++(*passed);
 		}
 
-		log_message(LOG_ERR, mailspec, "greylist: status=passed "
+		log_message(LOG_INFO, mailspec, "greylist: status=passed "
 		    "delay=%ld/%ld attempts=%ld/%ld visa=%ld passed=%ld",
 		    passed_delay, *delay, *connections, *attempts, *visa,
 		    *passed);
@@ -618,7 +618,7 @@ greylist_recipient(greylist_t * gl, VAR_INT_T *delayed, var_t *mailspec,
 	*expire = *created + *deadline;
 	*passed = 0;
 
-	log_message(LOG_ERR, mailspec, "greylist: status=defer delay=%ld/%ld "
+	log_message(LOG_INFO, mailspec, "greylist: status=defer delay=%ld/%ld "
 	    "attempts=%ld/%ld", passed_delay, *delay, *connections,
 	    *attempts);
 

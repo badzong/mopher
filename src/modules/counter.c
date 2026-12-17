@@ -295,7 +295,7 @@ counter_update_record(dbt_t *dbt, char *prefix, var_t *mailspec, counter_add_t a
 
 	if (record == NULL)
 	{
-		log_info("counter_update_record: create new record in %s",
+		log_debug("counter_update_record: create new record in %s",
 		    prefix);
 		return add(dbt, mailspec);
 	}
@@ -317,7 +317,7 @@ counter_update_record(dbt_t *dbt, char *prefix, var_t *mailspec, counter_add_t a
 		goto error;
 	}
 
-	log_message(LOG_NOTICE, mailspec, "counter: %s=%ld", prefix, *count);
+	log_message(LOG_INFO, mailspec, "counter: %s=%ld", prefix, *count);
 
 	*updated = *received;
 	++(*count);

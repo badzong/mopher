@@ -94,7 +94,7 @@ arc_verify_cb(proxy_stage_t stage, char *name, var_t *attrs)
 		}
 	}
 
-	log_message(LOG_ERR, attrs,
+	log_message(LOG_INFO, attrs,
 	    "arc: result=%s chain=%ld oldest_pass=%ld reason=%s",
 	    arcstr, chain_len, oldest_pass, out.reason);
 
@@ -338,7 +338,7 @@ arc_eom_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 			return -1;
 		}
 
-		log_message(LOG_ERR, mailspec,
+		log_message(LOG_INFO, mailspec,
 		    "arc: sealed i=%d domain=%s selector=%s",
 		    sealed.instance, cfg.domain, cfg.selector);
 

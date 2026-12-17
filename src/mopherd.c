@@ -60,12 +60,13 @@ mopherd_cleanup(void)
 int
 main(int argc, char **argv)
 {
-	int r, opt, foreground, loglevel, check_config, test;
+	int r, opt, foreground, loglevel, loglevel_set, check_config, test;
 
 	check_config = 0;
 	foreground = 0;
 	test = 0;
-	loglevel = LOG_WARNING;
+	loglevel = LOG_INFO;
+	loglevel_set = 0;
 
 	while ((opt = getopt(argc, argv, "?hvfCTd:c:p:")) != -1) {
 		switch(opt) {
@@ -79,6 +80,7 @@ main(int argc, char **argv)
 
 		case 'd':
 			loglevel = atoi(optarg);
+			loglevel_set = 1;
 			break;
 
 		case 'c':
@@ -166,7 +168,7 @@ main(int argc, char **argv)
 	/*
 	 * Initialize proxy
 	 */
-	proxy_init();
+	proxy_init(loglevel_set);
 
 	/*
 	 * Check configuration and exit
@@ -179,11 +181,11 @@ main(int argc, char **argv)
 		return 0;
 	}
 
-	log_error("%s-%s started", BINNAME, PACKAGE_VERSION);
+	log_notice("%s-%s started", BINNAME, PACKAGE_VERSION);
 
 	r = proxy_run();
 
-	log_error("terminated");
+	log_notice("terminated");
 	mopherd_cleanup();
 
 	return r;

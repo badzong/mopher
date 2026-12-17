@@ -35,6 +35,7 @@ typedef struct cf_function {
 
 extern VAR_INT_T	 cf_hashtable_buckets;
 extern VAR_INT_T	 cf_syslog_facility;
+extern VAR_INT_T	 cf_log_level;
 extern char		*cf_workdir_path;
 extern char		*cf_mopherd_group;
 extern char		*cf_mopherd_user;

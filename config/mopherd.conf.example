@@ -4,6 +4,8 @@
 #mopherd_group   = "mopher"
 #workdir_path    = "/var/lib/mopher"
 #control_socket  = "unix:/run/mopher/control.sock"
+#log_level       = LOG_INFO
+#acl_log_level   = LOG_INFO
 
 # SMTP proxy listeners (single URI or list of URIs) and greeting
 #

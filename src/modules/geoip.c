@@ -124,7 +124,7 @@ geoip_query(proxy_stage_t stage, char *name, var_t *attrs)
 	}
 	else
 	{
-		log_message(LOG_ERR, attrs, "geoip: country=%s code=%s",
+		log_message(LOG_INFO, attrs, "geoip: country=%s code=%s",
 			country_name ? country_name : "(unknown)", country_code);
 	}
 

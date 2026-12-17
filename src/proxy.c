@@ -639,23 +639,23 @@ proxy_eval_acl(proxy_session_t *ps, proxy_stage_t stage, char *stagename)
 			ps->ps_accept_helo = 1;
 		else if (stage != MS_CLOSE && stage != MS_ABORT && stage != MS_INIT)
 			ps->ps_accept_msg = 1;
-		log_message(LOG_ERR, ps->ps_table, "message accepted");
+		log_message(LOG_INFO, ps->ps_table, "message accepted");
 		return ACL_ACCEPT;
 
 	case ACL_REJECT:
-		log_message(LOG_ERR, ps->ps_table, "message rejected");
+		log_message(LOG_INFO, ps->ps_table, "message rejected");
 		return ACL_REJECT;
 
 	case ACL_DISCARD:
-		log_message(LOG_ERR, ps->ps_table, "message discarded");
+		log_message(LOG_INFO, ps->ps_table, "message discarded");
 		return ACL_DISCARD;
 
 	case ACL_TEMPFAIL:
-		log_message(LOG_ERR, ps->ps_table, "message temporary failed");
+		log_message(LOG_INFO, ps->ps_table, "message temporary failed");
 		return ACL_TEMPFAIL;
 
 	case ACL_GREYLIST:
-		log_message(LOG_ERR, ps->ps_table, "message greylisted");
+		log_message(LOG_INFO, ps->ps_table, "message greylisted");
 		return ACL_GREYLIST;
 
 	case ACL_ERROR:
@@ -843,7 +843,7 @@ proxy_on_header(const char *name, const char *value, const char *raw_line,
 			{
 				free(mid);
 			} else {
-				log_message(LOG_ERR, ps->ps_table, "message_id=%s", mid);
+				log_message(LOG_INFO, ps->ps_table, "message_id=%s", mid);
 			}
 		}
 	}
@@ -1085,7 +1085,7 @@ proxy_handle_data(proxy_session_t *ps)
 		smtp_data_status_t st;
 
 		if (proxy_session_expired(ps)) {
-			log_message(LOG_ERR, ps->ps_table,
+			log_message(LOG_WARNING, ps->ps_table,
 			    "session timeout exceeded during DATA");
 			smtp_data_parser_clear(&dp);
 			smtp_client_close(&ps->ps_backend, 0);
@@ -1100,7 +1100,7 @@ proxy_handle_data(proxy_session_t *ps)
 		    proxy_effective_max_line(), &len, (int)cf_strict_crlf);
 
 		if (r == TLS_LINE_BADCRLF) {
-			log_message(LOG_ERR, ps->ps_table,
+			log_message(LOG_WARNING, ps->ps_table,
 			    "bare CR/LF in DATA rejected (SMTP smuggling guard)");
 			smtp_data_parser_clear(&dp);
 			smtp_client_close(&ps->ps_backend, 1);
@@ -1109,7 +1109,7 @@ proxy_handle_data(proxy_session_t *ps)
 			return -1;
 		}
 		if (r == TLS_LINE_TOOLONG) {
-			log_message(LOG_ERR, ps->ps_table,
+			log_message(LOG_WARNING, ps->ps_table,
 			    "line too long in DATA");
 			smtp_data_parser_clear(&dp);
 			smtp_client_close(&ps->ps_backend, 1);
@@ -1224,7 +1224,7 @@ proxy_handle_data(proxy_session_t *ps)
 	        VF_KEEPNAME | VF_COPYDATA,
 	    VT_NULL);
 
-	log_message(LOG_ERR, ps->ps_table,
+	log_message(LOG_INFO, ps->ps_table,
 	    "message=%ld headers=%ld body=%ld spool=%s",
 	    msg_size, hdrs_size, body_size,
 	    msgbuf_on_disk(ps->ps_msg) ? "disk" : "ram");
@@ -1277,10 +1277,10 @@ proxy_handle_data(proxy_session_t *ps)
 			    VT_STRING, "queue_id", ps->ps_backend.sc_queue_id,
 			        VF_KEEPNAME | VF_COPYDATA,
 			    VT_NULL);
-			log_message(LOG_ERR, ps->ps_table, "delivered backend_queue_id=%s",
+			log_message(LOG_INFO, ps->ps_table, "delivered backend_queue_id=%s",
 			    ps->ps_backend.sc_queue_id);
 		} else {
-			log_message(LOG_ERR, ps->ps_table, "message delivered");
+			log_message(LOG_INFO, ps->ps_table, "message delivered");
 		}
 
 		/* Notify post-delivery hooks (e.g. counter_update) */
@@ -1402,7 +1402,7 @@ proxy_run_session(proxy_session_t *ps)
 		    tls_conn_accept(&ps->ps_client, tls_ctx) == 0);
 		tls_ctx_free(tls_ctx);
 		if (!ok) {
-			log_error("%s: implicit TLS handshake failed", ps->ps_id);
+			log_warning("%s: implicit TLS handshake failed", ps->ps_id);
 			return;
 		}
 		if (cf_smtp_timeout > 0)
@@ -1453,7 +1453,7 @@ proxy_run_session(proxy_session_t *ps)
 	if (proxy_update_tls_symbols(ps) != 0)
 		return;
 
-	log_message(LOG_ERR, ps->ps_table, "host=%s addr=%s resolve=%s",
+	log_message(LOG_INFO, ps->ps_table, "host=%s addr=%s resolve=%s",
 	    hostname, hostaddr_str, resolve);
 
 	action = proxy_eval_acl(ps, MS_CONNECT, MSN_CONNECT);
@@ -1532,7 +1532,7 @@ proxy_run_session(proxy_session_t *ps)
 			    cmd.sc_arg, VF_KEEPNAME | VF_COPYDATA))
 				goto close_stage;
 
-			log_message(LOG_ERR, ps->ps_table, "name=%s", cmd.sc_arg);
+			log_message(LOG_INFO, ps->ps_table, "name=%s", cmd.sc_arg);
 
 			action = proxy_eval_acl(ps, MS_HELO, MSN_HELO);
 			if (action == ACL_REJECT || action == ACL_TEMPFAIL ||
@@ -1665,7 +1665,7 @@ proxy_run_session(proxy_session_t *ps)
 			    VT_NULL))
 				goto close_stage;
 
-			log_message(LOG_ERR, ps->ps_table, "from=%s", cmd.sc_addr);
+			log_message(LOG_INFO, ps->ps_table, "from=%s", cmd.sc_addr);
 
 			action = proxy_eval_acl(ps, MS_ENVFROM, MSN_ENVFROM);
 			if (action == ACL_REJECT || action == ACL_TEMPFAIL ||
@@ -1727,7 +1727,7 @@ proxy_run_session(proxy_session_t *ps)
 			    VT_NULL))
 				goto close_stage;
 
-			log_message(LOG_ERR, ps->ps_table, "rcpt=%s", cmd.sc_addr);
+			log_message(LOG_INFO, ps->ps_table, "rcpt=%s", cmd.sc_addr);
 
 			action = proxy_eval_acl(ps, MS_ENVRCPT, MSN_ENVRCPT);
 			if (action == ACL_REJECT || action == ACL_TEMPFAIL ||
@@ -1869,7 +1869,7 @@ proxy_run_session(proxy_session_t *ps)
 		default:
 			vtable_set_new(ps->ps_table, VT_STRING, "unknown_command",
 			    cmd.sc_verb, VF_KEEPNAME | VF_COPYDATA);
-			log_message(LOG_ERR, ps->ps_table, "command=%s", cmd.sc_verb);
+			log_message(LOG_INFO, ps->ps_table, "command=%s", cmd.sc_verb);
 			action = proxy_eval_acl(ps, MS_UNKNOWN, MSN_UNKNOWN);
 			if (action == ACL_REJECT || action == ACL_TEMPFAIL ||
 			    action == ACL_GREYLIST)
@@ -1894,7 +1894,7 @@ proxy_run_session(proxy_session_t *ps)
 
 close_stage:
 	proxy_eval_acl(ps, MS_CLOSE, MSN_CLOSE);
-	log_message(LOG_ERR, ps->ps_table, "%s", "");
+	log_message(LOG_INFO, ps->ps_table, "%s", "");
 	if (cf_watchdog_stage_timeout)
 		watchdog_close(ps->ps_table);
 }
@@ -2605,12 +2605,23 @@ proxy_close_listeners(void)
 }
 
 void
-proxy_init(void)
+proxy_init(int loglevel_override)
 {
 	int runs_as_nobody, runs_as_nogroup;
 	struct timeval tv;
 
 	cf_init();
+
+	if (cf_log_level < LOG_EMERG || cf_log_level > LOG_DEBUG)
+		log_die(EX_CONFIG,
+		    "proxy_init: invalid log_level %ld (expected %d-%d)",
+		    (long)cf_log_level, LOG_EMERG, LOG_DEBUG);
+	if (cf_acl_log_level < LOG_EMERG || cf_acl_log_level > LOG_DEBUG)
+		log_die(EX_CONFIG,
+		    "proxy_init: invalid acl_log_level %ld (expected %d-%d)",
+		    (long)cf_acl_log_level, LOG_EMERG, LOG_DEBUG);
+	if (!loglevel_override)
+		log_set_level((int)cf_log_level);
 
 	if (gettimeofday(&tv, NULL))
 		log_die(EX_OSERR, "proxy_init: gettimeofday failed");

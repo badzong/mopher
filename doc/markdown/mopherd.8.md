@@ -23,7 +23,7 @@ Available options are:
 - `-C`  
   Check configuration file syntax and exit.
 - `-d` *level*  
-  Set logging severity level to *level*.
+  Set logging severity level to *level* (0-7, default 6 / `LOG_INFO`; overrides *log_level* in [mopherd.conf(5)](mopherd.conf.5.md)).
 - `-c` *file*  
   Read configuration from *file*.
 - `-p` *pidfile*  

@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt MOPHERD 8
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -29,7 +29,13 @@ Run in foreground, don't detach from the controlling terminal.
 Check configuration file syntax and exit.
 .It Fl d Ar level
 Set logging severity level to
-.Ar level .
+.Ar level
+(0-7, default 6 /
+.Dv LOG_INFO ;
+overrides
+.Em log_level
+in
+.Xr mopherd.conf 5 ) .
 .It Fl c Ar file
 Read configuration from
 .Ar file .

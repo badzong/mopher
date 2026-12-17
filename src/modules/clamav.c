@@ -192,7 +192,7 @@ clamav_query(proxy_stage_t stage, char *name, var_t *attrs)
 	if (resp_len == CLAMAV_STREAMLEN + CLAMAV_OKLEN &&
 	    strcmp(buffer, CLAMAV_STREAM CLAMAV_OK) == 0)
 	{
-		log_message(LOG_ERR, attrs, "clamav: clean message");
+		log_message(LOG_INFO, attrs, "clamav: clean message");
 		goto exit;
 	}
 
@@ -212,7 +212,7 @@ clamav_query(proxy_stage_t stage, char *name, var_t *attrs)
 	virus = buffer + CLAMAV_STREAMLEN;
 	clean = 0;
 
-	log_message(LOG_ERR, attrs, "clamav: virus=%s", virus);
+	log_message(LOG_WARNING, attrs, "clamav: virus=%s", virus);
 
 exit:
 	if (vtable_setv(attrs,

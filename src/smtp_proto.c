@@ -415,7 +415,7 @@ dp_append_hdr_line(smtp_data_parser_t *dp, const char *line, size_t len)
 	    (add > dp->dp_max_header_size ||
 	     dp->dp_header_bytes > dp->dp_max_header_size - add))
 	{
-		log_error("smtp_data_parser: header size limit exceeded");
+		log_warning("smtp_data_parser: header size limit exceeded");
 		return -1;
 	}
 
@@ -456,7 +456,7 @@ dp_commit_header(smtp_data_parser_t *dp)
 		return 0;
 
 	if (dp->dp_max_headers > 0 && dp->dp_header_count >= dp->dp_max_headers) {
-		log_error("smtp_data_parser: maximum header count (%zu) exceeded",
+		log_warning("smtp_data_parser: maximum header count (%zu) exceeded",
 		    dp->dp_max_headers);
 		dp->dp_hdr_len = 0;
 		return -1;
@@ -586,7 +586,7 @@ smtp_data_parser_line(smtp_data_parser_t *dp, const char *line, size_t len)
 		return SMTP_DATA_ERR;
 
 	if (dp->dp_strict_crlf && smtp_check_bare_crlf(line, len) != 0) {
-		log_error("smtp_data_parser: bare CR/LF in DATA line");
+		log_warning("smtp_data_parser: bare CR/LF in DATA line");
 		return SMTP_DATA_ERR;
 	}
 

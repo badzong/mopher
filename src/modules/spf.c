@@ -65,7 +65,7 @@ spf(proxy_stage_t stage, char *name, var_t *attrs)
 	spfstr = auth_spf_result_str(out.result);
 	helostr = auth_spf_result_str(out.helo_result);
 
-	log_message(LOG_ERR, attrs, "spf: helo=%s from=%s domain=%s spf=%s",
+	log_message(LOG_INFO, attrs, "spf: helo=%s from=%s domain=%s spf=%s",
 	    helo ? helo : "", envfrom ? envfrom : "", out.domain, spfstr);
 
 	if (vtable_setv(attrs,

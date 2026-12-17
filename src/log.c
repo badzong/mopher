@@ -41,6 +41,13 @@ log_init(const char *name, int level, int use_syslog, int foreground)
 }
 
 void
+log_set_level(int level)
+{
+	log_level = level;
+	return;
+}
+
+void
 log_close(void)
 {
 	if (log_syslog)

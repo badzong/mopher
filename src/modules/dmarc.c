@@ -145,7 +145,7 @@ dmarc_cb(proxy_stage_t stage, char *name, var_t *attrs)
 	dkim_aligned = out.dkim_aligned;
 	pct = out.pct;
 
-	log_message(LOG_ERR, attrs,
+	log_message(LOG_INFO, attrs,
 	    "dmarc: result=%s policy=%s disposition=%s from=%s spf_aligned=%ld "
 	    "dkim_aligned=%ld reason=%s",
 	    dmarcstr, polstr, dispstr, out.from_domain,

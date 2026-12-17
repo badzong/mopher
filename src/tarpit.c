@@ -48,7 +48,7 @@ tarpit(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 		return ACL_NONE;
 	}
 
-	log_message(LOG_ERR, mailspec, "tarpit: delay=%ld", delay);
+	log_message(LOG_INFO, mailspec, "tarpit: delay=%ld", delay);
 
 	for (;;)
 	{
@@ -75,7 +75,7 @@ tarpit(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 		/* Abort tarpit early if the client closed the connection */
 		if (!proxy_client_alive(mailspec))
 		{
-			log_message(LOG_ERR, mailspec, "tarpit: connection aborted");
+			log_message(LOG_INFO, mailspec, "tarpit: connection aborted");
 			return ACL_TEMPFAIL;
 		}
 	}

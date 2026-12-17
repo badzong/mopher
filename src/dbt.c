@@ -72,7 +72,7 @@ dbt_driver_register(dbt_driver_t *dd)
 		    "driver \"%s\" failed", dd->dd_name);
 	}
 
-	log_info("dbt_driver_register: database driver \"%s\" registered",
+	log_debug("dbt_driver_register: database driver \"%s\" registered",
 	    dd->dd_name);
 
 	return;

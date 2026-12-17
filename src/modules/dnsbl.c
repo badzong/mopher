@@ -256,7 +256,7 @@ dnsbl_query(proxy_stage_t stage, char *name, var_t *attrs)
 			goto error;
 		}
 
-		log_message(LOG_ERR, attrs, "dnsbl_query: addr=%s dnsbl=%s "
+		log_message(LOG_INFO, attrs, "dnsbl_query: addr=%s dnsbl=%s "
 		    "result=%s", hostaddr_str ? hostaddr_str : "(null)", domain, resultstr);
 
 		free(resultstr);

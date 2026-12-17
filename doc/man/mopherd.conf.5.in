@@ -64,8 +64,12 @@ multiply by 1073741824
 The following directives control the general behaviour of mopher
 (default values are enclosed in parentheses):
 .Bl -tag -width 4n
-.It Sy acl_log_level Pq 3
-Syslog severity level (0-7) for messages logged by the
+.It Sy acl_log_level Pq 6
+Syslog severity level (0-7, or
+.Dv LOG_EMERG
+through
+.Dv LOG_DEBUG )
+for messages logged by the
 .Em log
 keyword in
 .Xr mopherd.acl 5 .
@@ -117,9 +121,16 @@ Subsequent successful mail deliveries will renew any existing visa item
 (i.e. reset its remaining lifetime).
 .It Sy hostname Pq Xr gethostname 3
 Default hostname used in self-references.
-.It Sy log_level Pq 4
-Syslog severity level (0-7) for messages logged by
+.It Sy log_level Pq 6
+Syslog severity level (0-7, or
+.Dv LOG_EMERG
+through
+.Dv LOG_DEBUG )
+for messages logged by
 .Xr mopherd 8 .
+Overridden by the
+.Fl d
+command-line option.
 .It Sy listen_socket Pq Qq inet:2525@127.0.0.1
 Primary SMTP/STARTTLS listener socket (or list of sockets) for incoming mail connections.
 Supported socket types are tcp (inet:port@address) and unix domain

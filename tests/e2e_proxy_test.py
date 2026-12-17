@@ -5803,6 +5803,129 @@ class TestSecurityHardeningAndOverflows(unittest.TestCase):
             be.close()
 
 
+class TestSyslogLevels(unittest.TestCase):
+    """Verify normalized syslog severities, log_level config, and -d override."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_loglevel_")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_one_message(self, name, extra_conf="", cli_log_level=None, acl=None):
+        be = RecordingBackendMTA()
+        p = get_free_port()
+        conf = (
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'backend_tls = "none"\n'
+            + extra_conf
+        )
+        if acl is None:
+            acl = (
+                'eom 1 log "acl-default-level-msg"\n'
+                'eom 1 accept\n'
+            )
+        h = MopherProxyHarness(
+            self.tmp.name, name, conf, acl,
+            listen_port=p, log_level=cli_log_level,
+        )
+        h.start()
+        try:
+            with smtplib.SMTP("127.0.0.1", p, timeout=15) as smtp:
+                smtp.ehlo("client.loglevel.test")
+                smtp.sendmail(
+                    "alice@example.com", ["bob@example.org"],
+                    "From: alice@example.com\r\nTo: bob@example.org\r\n"
+                    "Subject: LogLevel\r\n\r\nhello\r\n",
+                )
+            self.assertEqual(len(be.messages), 1)
+        finally:
+            h.stop()
+            be.close()
+        return h.last_stderr
+
+    def test_default_log_level_is_info(self):
+        from integration_test import build_minimal_mmdb
+        mmdb_path = os.path.join(self.tmp.name, "geoip_info.mmdb")
+        build_minimal_mmdb(mmdb_path)
+        err = self._run_one_message(
+            "default_info",
+            extra_conf=(
+                'modules[geoip] = 1\n'
+                f'geoip_database = "{mmdb_path}"\n'
+            ),
+            acl=(
+                'connect geoip_country_code != "CH" reject\n'
+                'eom 1 log "acl-default-level-msg"\n'
+                'eom 1 accept\n'
+            ),
+        )
+        self.assertIn("started", err)
+        self.assertIn("host=", err)
+        self.assertIn("geoip: country=Switzerland code=CH", err)
+        self.assertIn("from=alice@example.com", err)
+        self.assertIn("rcpt=bob@example.org", err)
+        self.assertIn("acl-default-level-msg", err)
+        self.assertIn("message accepted", err)
+        self.assertIn("delivered", err)
+        # Debug-level messages must remain suppressed at default LOG_INFO
+        self.assertNotIn("acl: no match in", err)
+        self.assertNotIn("acl: no rules for", err)
+
+    def test_log_level_err_suppresses_operational_logs(self):
+        from integration_test import build_minimal_mmdb
+        mmdb_path = os.path.join(self.tmp.name, "geoip_err.mmdb")
+        build_minimal_mmdb(mmdb_path)
+        err = self._run_one_message(
+            "conf_err",
+            extra_conf=(
+                'log_level = LOG_ERR\n'
+                'modules[geoip] = 1\n'
+                f'geoip_database = "{mmdb_path}"\n'
+            ),
+            acl=(
+                'connect geoip_country_code != "CH" reject\n'
+                'eom 1 log "acl-default-level-msg"\n'
+                'eom 1 accept\n'
+            ),
+        )
+        for token in (
+            "started", "terminated", "host=", "geoip: country=",
+            "from=alice@example.com", "rcpt=bob@example.org",
+            "acl-default-level-msg", "message accepted",
+            "delivered", "match: stage=",
+        ):
+            self.assertNotIn(token, err, f"unexpected operational log at LOG_ERR: {token}")
+
+    def test_cli_d_overrides_conf_log_level(self):
+        err = self._run_one_message(
+            "cli_override",
+            extra_conf="log_level = LOG_ERR\n",
+            cli_log_level=6,
+        )
+        self.assertIn("host=", err)
+        self.assertIn("from=alice@example.com", err)
+        self.assertIn("delivered", err)
+
+    def test_invalid_log_level_rejected(self):
+        conf_path = os.path.join(self.tmp.name, "bad_loglevel.conf")
+        acl_path = os.path.join(self.tmp.name, "bad_loglevel.acl")
+        with open(acl_path, "w") as f:
+            f.write("")
+        with open(conf_path, "w") as f:
+            f.write(
+                f'acl_path = "{acl_path}"\n'
+                f'log_level = 99\n'
+            )
+        proc = subprocess.run(
+            [MOPHERD, "-C", "-c", conf_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid log_level", proc.stderr)
+
+
 def main():
     global ENABLE_VALGRIND, VALGRIND_TOOL
     parser = argparse.ArgumentParser(description="Two-sided Python E2E test suite for mopherd SMTP proxy")
