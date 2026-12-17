@@ -1,6 +1,6 @@
 # mopherctl(8)
 
-*mopher 0.7.0 — December 16, 2026*
+*mopher 0.7.1 — December 16, 2026*
 
 ## NAME
 

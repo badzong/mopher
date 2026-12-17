@@ -1,5 +1,21 @@
 Recent changes to mopher's source.
 
+Version 0.7.1
+17.12.2026
+    Fixed ACL operator precedence in `src/acl_yacc.y`:
+        - Raised `is null` (`IS`) precedence above `&&`/`||` to the
+          comparison level so expressions like `a && b is null` and
+          `a || b is null` bind `is null` to `b` rather than to the
+          entire boolean expression.
+        - Lowered ternary conditional (`? :`) precedence below `||`,
+          `&&`, `is null`, and relational/equality operators so
+          expressions like `$fast_path == 1 ? "fast" : "inspected"`
+          parse as expected.
+        - Gave `&&` higher precedence than `||`.
+    Expanded `config/mopherd.acl.test` with operator-precedence and
+        ternary regression tests and documented operator precedence in
+        `mopherd.acl(5)`.
+
 Version 0.7.0
 17.12.2026
     Replaced libmilter with a standalone multi-threaded before-queue
