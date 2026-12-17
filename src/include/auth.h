@@ -86,6 +86,45 @@ int auth_extract_from_domains(const auth_headers_t *hdrs, char ***domains_out,
 void auth_string_array_free(char **arr, int count);
 
 /* =========================================================================
+ * Sender MTA Authorization (IP/CIDR & FCrDNS PTR Matching)
+ * ========================================================================= */
+
+typedef struct auth_cidr {
+	int family; /* AF_INET or AF_INET6 */
+	int prefix; /* 0..32 for AF_INET, 0..128 for AF_INET6 */
+	union {
+		struct in_addr  v4;
+		struct in6_addr v6;
+	} addr;
+} auth_cidr_t;
+
+typedef struct auth_sender_acl {
+	auth_cidr_t  *cidrs;
+	int           cidr_count;
+	char        **ptrs;      /* lowercased exact host or ".suffix" */
+	int           ptr_count;
+} auth_sender_acl_t;
+
+int auth_cidr_parse(const char *str, auth_cidr_t *out);
+int auth_cidr_from_sockaddr(const struct sockaddr_storage *ss, auth_cidr_t *out);
+int auth_cidr_match(const auth_cidr_t *cidr, const struct sockaddr_storage *ip);
+
+int auth_ptr_pattern_normalize(const char *in, char *out, size_t out_size);
+int auth_ptr_pattern_match(const char *ptr_host, const char *pattern);
+
+void auth_sender_acl_init(auth_sender_acl_t *acl);
+void auth_sender_acl_free(auth_sender_acl_t *acl);
+int auth_sender_acl_add_cidr_str(auth_sender_acl_t *acl, const char *str);
+int auth_sender_acl_add_addr(auth_sender_acl_t *acl,
+    const struct sockaddr_storage *ss);
+int auth_sender_acl_add_ptr(auth_sender_acl_t *acl, const char *pattern);
+int auth_sender_acl_copy(auth_sender_acl_t *dst, const auth_sender_acl_t *src);
+int auth_sender_acl_is_empty(const auth_sender_acl_t *acl);
+int auth_sender_acl_check(const auth_dns_t *dns, const auth_sender_acl_t *acl,
+    const struct sockaddr_storage *ip, char *matched_ptr,
+    size_t matched_ptr_size);
+
+/* =========================================================================
  * SPF (RFC 7208)
  * ========================================================================= */
 

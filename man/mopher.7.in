@@ -104,7 +104,8 @@ Support for spamd queries.
 Support for IPv4 and IPv6 DNSBL queries.
 .It Sy Authentication: SPF, DKIM, DMARC, and ARC
 Built-in SPF (RFC 7208), DKIM verify and per-domain / dual-algorithm
-(RSA-SHA256 + Ed25519-SHA256) signing (RFC 6376 / RFC 8463), DMARC
+(RSA-SHA256 + Ed25519-SHA256) signing (RFC 6376 / RFC 8463) with IP/CIDR and
+forward-confirmed PTR sender MTA restrictions, DMARC
 (RFC 7489), ARC verify/seal (RFC 8617), and Authentication-Results (RFC 8601).
 .It Sy Tracking: Hitlists and Counters
 Configurable multi-key rate-limiting hitlists and post-delivery relay, origin,

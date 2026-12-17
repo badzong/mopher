@@ -994,11 +994,257 @@ test_arc(void)
 }
 #endif
 
+static void
+test_sender_acl(void)
+{
+	auth_cidr_t c;
+	char norm[260];
+	char matched_ptr[256];
+	auth_sender_acl_t acl, copy;
+	struct sockaddr_storage ip4, ip6, ip4mapped;
+
+	/* 1. CIDR parsing (valid & invalid) */
+	TEST_ASSERT(auth_cidr_parse("127.0.0.1", &c) == 0 &&
+	    c.family == AF_INET && c.prefix == 32);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.0/8", &c) == 0 &&
+	    c.family == AF_INET && c.prefix == 8);
+	TEST_ASSERT(auth_cidr_parse("0.0.0.0/0", &c) == 0 &&
+	    c.family == AF_INET && c.prefix == 0);
+	TEST_ASSERT(auth_cidr_parse("192.168.1.42/24", &c) == 0 &&
+	    c.family == AF_INET && c.prefix == 24);
+	TEST_ASSERT(auth_cidr_parse("::1", &c) == 0 &&
+	    c.family == AF_INET6 && c.prefix == 128);
+	TEST_ASSERT(auth_cidr_parse("2001:db8::/32", &c) == 0 &&
+	    c.family == AF_INET6 && c.prefix == 32);
+	TEST_ASSERT(auth_cidr_parse("::/0", &c) == 0 &&
+	    c.family == AF_INET6 && c.prefix == 0);
+
+	TEST_ASSERT(auth_cidr_parse("", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.0/33", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.0/08", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.0/-1", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.0/", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("2001:db8::/129", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("not-an-ip", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.999", &c) != 0);
+	TEST_ASSERT(auth_cidr_parse("10.0.0.1/24/1", &c) != 0);
+
+	/* 2. CIDR matching (IPv4, IPv6, non-byte prefix, IPv4-mapped IPv6) */
+	TEST_ASSERT(auth_cidr_parse("192.168.1.0/24", &c) == 0);
+	ip4 = make_ipv4("192.168.1.255");
+	TEST_ASSERT(auth_cidr_match(&c, &ip4) == 1);
+	ip4 = make_ipv4("192.168.2.0");
+	TEST_ASSERT(auth_cidr_match(&c, &ip4) == 0);
+	ip4mapped = make_ipv6("::ffff:192.168.1.77");
+	TEST_ASSERT(auth_cidr_match(&c, &ip4mapped) == 1);
+	ip4mapped = make_ipv6("::ffff:192.168.2.77");
+	TEST_ASSERT(auth_cidr_match(&c, &ip4mapped) == 0);
+
+	TEST_ASSERT(auth_cidr_parse("2001:db8:8000::/33", &c) == 0);
+	ip6 = make_ipv6("2001:db8:ffff::1");
+	TEST_ASSERT(auth_cidr_match(&c, &ip6) == 1);
+	ip6 = make_ipv6("2001:db8:7fff::1");
+	TEST_ASSERT(auth_cidr_match(&c, &ip6) == 0);
+
+	/* 3. PTR pattern normalization & matching */
+	TEST_ASSERT(auth_ptr_pattern_normalize("Mail.Example.ORG.", norm,
+	    sizeof(norm)) == 0 && strcmp(norm, "mail.example.org") == 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize(".Out.Example.ORG.", norm,
+	    sizeof(norm)) == 0 && strcmp(norm, ".out.example.org") == 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("", norm, sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize(".", norm, sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("..", norm, sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("*.example.org", norm,
+	    sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("bad..example.org", norm,
+	    sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("-bad.example.org", norm,
+	    sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("bad-.example.org", norm,
+	    sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("10.0.0.0/8", norm,
+	    sizeof(norm)) != 0);
+	TEST_ASSERT(auth_ptr_pattern_normalize("bad host", norm,
+	    sizeof(norm)) != 0);
+
+	TEST_ASSERT(auth_ptr_pattern_match("MAIL.example.org.",
+	    "mail.example.org") == 1);
+	TEST_ASSERT(auth_ptr_pattern_match("sub.mail.example.org",
+	    "mail.example.org") == 0);
+	TEST_ASSERT(auth_ptr_pattern_match("xmail.example.org",
+	    "mail.example.org") == 0);
+	TEST_ASSERT(auth_ptr_pattern_match("mta1.out.example.org",
+	    ".out.example.org") == 1);
+	TEST_ASSERT(auth_ptr_pattern_match("a.b.out.example.org",
+	    ".out.example.org") == 1);
+	TEST_ASSERT(auth_ptr_pattern_match("out.example.org",
+	    ".out.example.org") == 1);
+	TEST_ASSERT(auth_ptr_pattern_match("evil-out.example.org",
+	    ".out.example.org") == 0);
+
+	/* 4. FCrDNS PTR authorization with mock DNS */
+	{
+		static const mock_rr_t zone_rrs[] = {
+			/* Valid IPv4 FCrDNS */
+			{ "10.100.51.198.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_OK, { "mta1.outbound.example.org" }, 1 },
+			{ "mta1.outbound.example.org", AUTH_DNS_A,
+			  AUTH_DNS_OK, { "198.51.100.10" }, 1 },
+
+			/* Forged IPv4 PTR: claims mta1.outbound.example.org but A != IP */
+			{ "66.113.0.203.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_OK, { "mta1.outbound.example.org" }, 1 },
+
+			/* Forged IPv4 PTR: PTR matches wildcard, A is NXDOMAIN */
+			{ "67.113.0.203.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_OK, { "ghost.outbound.example.org" }, 1 },
+
+			/* Forged IPv4 PTR: PTR matches wildcard, A is TEMPFAIL */
+			{ "68.113.0.203.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_OK, { "temp.outbound.example.org" }, 1 },
+			{ "temp.outbound.example.org", AUTH_DNS_A,
+			  AUTH_DNS_TEMPFAIL, { NULL }, 0 },
+
+			/* PTR TEMPFAIL */
+			{ "70.113.0.203.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_TEMPFAIL, { NULL }, 0 },
+
+			/* Valid FCrDNS but hostname not in allowlist */
+			{ "20.100.51.198.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_OK, { "other.attacker.example" }, 1 },
+			{ "other.attacker.example", AUTH_DNS_A,
+			  AUTH_DNS_OK, { "198.51.100.20" }, 1 },
+
+			/* Multiple PTRs + multiple A records (2nd PTR & 2nd A match) */
+			{ "30.100.51.198.in-addr.arpa", AUTH_DNS_PTR,
+			  AUTH_DNS_OK,
+			  { "unrelated.other.example", "relay2.outbound.example.org" }, 2 },
+			{ "relay2.outbound.example.org", AUTH_DNS_A,
+			  AUTH_DNS_OK, { "198.51.100.31", "198.51.100.30" }, 2 },
+
+			/* Valid IPv6 FCrDNS: 2001:db8::10 */
+			{ "0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+			  AUTH_DNS_PTR, AUTH_DNS_OK,
+			  { "v6.outbound.example.org" }, 1 },
+			{ "v6.outbound.example.org", AUTH_DNS_AAAA,
+			  AUTH_DNS_OK, { "2001:db8::10" }, 1 },
+
+			/* Forged IPv6 PTR: 2001:db8::66 claims v6.outbound.example.org */
+			{ "6.6.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+			  AUTH_DNS_PTR, AUTH_DNS_OK,
+			  { "v6.outbound.example.org" }, 1 },
+		};
+		mock_zone_t z = { zone_rrs,
+		    (int)(sizeof(zone_rrs) / sizeof(zone_rrs[0])) };
+		auth_dns_t dns = { mock_dns_query, &z };
+
+		auth_sender_acl_init(&acl);
+		TEST_ASSERT(auth_sender_acl_is_empty(&acl) == 1);
+
+		/* Empty ACL always denies */
+		ip4 = make_ipv4("198.51.100.10");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		TEST_ASSERT(auth_sender_acl_add_ptr(&acl,
+		    ".outbound.example.org") == 0);
+		TEST_ASSERT(auth_sender_acl_is_empty(&acl) == 0);
+
+		/* Valid IPv4 FCrDNS passes */
+		ip4 = make_ipv4("198.51.100.10");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		TEST_ASSERT(strcmp(matched_ptr,
+		    "mta1.outbound.example.org") == 0);
+
+		/* IPv4-mapped IPv6 FCrDNS passes */
+		ip4mapped = make_ipv6("::ffff:198.51.100.10");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4mapped,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		TEST_ASSERT(strcmp(matched_ptr,
+		    "mta1.outbound.example.org") == 0);
+
+		/* Forged PTR (wrong forward A) MUST fail */
+		ip4 = make_ipv4("203.0.113.66");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* Forged PTR (NXDOMAIN forward A) MUST fail */
+		ip4 = make_ipv4("203.0.113.67");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* Forged PTR (TEMPFAIL forward A) MUST fail */
+		ip4 = make_ipv4("203.0.113.68");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* Missing PTR (NXDOMAIN) MUST fail */
+		ip4 = make_ipv4("203.0.113.69");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* PTR TEMPFAIL MUST fail */
+		ip4 = make_ipv4("203.0.113.70");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* Valid FCrDNS outside allowlist MUST fail */
+		ip4 = make_ipv4("198.51.100.20");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* Multiple PTRs + multiple A records passes */
+		ip4 = make_ipv4("198.51.100.30");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		TEST_ASSERT(strcmp(matched_ptr,
+		    "relay2.outbound.example.org") == 0);
+
+		/* Valid IPv6 FCrDNS passes */
+		ip6 = make_ipv6("2001:db8::10");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip6,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		TEST_ASSERT(strcmp(matched_ptr,
+		    "v6.outbound.example.org") == 0);
+
+		/* Forged IPv6 PTR MUST fail */
+		ip6 = make_ipv6("2001:db8::66");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &acl, &ip6,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		/* Combined IP + PTR ACL and copy */
+		TEST_ASSERT(auth_sender_acl_add_cidr_str(&acl,
+		    "10.50.0.0/16") == 0);
+		ip4 = make_ipv4("172.16.0.5");
+		TEST_ASSERT(auth_sender_acl_add_addr(&acl, &ip4) == 0);
+
+		TEST_ASSERT(auth_sender_acl_copy(&copy, &acl) == 0);
+		ip4 = make_ipv4("10.50.9.9");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &copy, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		TEST_ASSERT(matched_ptr[0] == '\0');
+		ip4 = make_ipv4("172.16.0.5");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &copy, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		ip4 = make_ipv4("198.51.100.10");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &copy, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 1);
+		ip4 = make_ipv4("203.0.113.66");
+		TEST_ASSERT(auth_sender_acl_check(&dns, &copy, &ip4,
+		    matched_ptr, sizeof(matched_ptr)) == 0);
+
+		auth_sender_acl_free(&copy);
+		auth_sender_acl_free(&acl);
+	}
+}
+
 void
 auth_test(int n)
 {
 	(void)n;
 	test_parsers();
+	test_sender_acl();
 	test_spf();
 #ifdef WITH_OPENSSL
 	test_dkim();

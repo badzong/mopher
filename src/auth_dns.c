@@ -893,3 +893,525 @@ auth_extract_from_domains(const auth_headers_t *hdrs, char ***domains_out,
 	*count_out = count;
 	return 0;
 }
+
+/* =========================================================================
+ * Sender MTA Authorization (IP/CIDR & FCrDNS PTR Matching)
+ * ========================================================================= */
+
+#define AUTH_SENDER_MAX_PTR_RECORDS 10
+
+static int
+cidr_parse_prefix(const char *s, int max_v, int *out)
+{
+	long val = 0;
+	const char *p = s;
+
+	if (s == NULL || *s == '\0')
+		return -1;
+	if (*s == '0' && s[1] != '\0')
+		return -1;
+	while (*p) {
+		if (!isdigit((unsigned char)*p))
+			return -1;
+		val = val * 10 + (*p - '0');
+		if (val > max_v)
+			return -1;
+		p++;
+	}
+	*out = (int)val;
+	return 0;
+}
+
+static int
+cidr_ipv4_match(const struct in_addr *a, const struct in_addr *b, int prefix)
+{
+	uint32_t mask;
+
+	if (prefix < 0 || prefix > 32)
+		return 0;
+	if (prefix == 0)
+		return 1;
+	mask = htonl(0xffffffffU << (32 - prefix));
+	return (a->s_addr & mask) == (b->s_addr & mask);
+}
+
+static int
+cidr_ipv6_match(const struct in6_addr *a, const struct in6_addr *b, int prefix)
+{
+	int full_bytes, rem_bits;
+
+	if (prefix < 0 || prefix > 128)
+		return 0;
+	full_bytes = prefix / 8;
+	rem_bits = prefix % 8;
+
+	if (full_bytes > 0 &&
+	    memcmp(a->s6_addr, b->s6_addr, (size_t)full_bytes) != 0)
+		return 0;
+	if (rem_bits > 0) {
+		unsigned char mask = (unsigned char)(0xffU << (8 - rem_bits));
+		if ((a->s6_addr[full_bytes] & mask) !=
+		    (b->s6_addr[full_bytes] & mask))
+			return 0;
+	}
+	return 1;
+}
+
+int
+auth_cidr_parse(const char *str, auth_cidr_t *out)
+{
+	const char *slash;
+	char addr_buf[128];
+	int prefix = -1;
+
+	if (str == NULL || out == NULL || *str == '\0')
+		return -1;
+
+	memset(out, 0, sizeof(*out));
+	slash = strchr(str, '/');
+	if (slash != NULL) {
+		size_t alen = (size_t)(slash - str);
+		if (alen == 0 || alen >= sizeof(addr_buf))
+			return -1;
+		memcpy(addr_buf, str, alen);
+		addr_buf[alen] = '\0';
+	} else {
+		if (strlen(str) >= sizeof(addr_buf))
+			return -1;
+		strcpy(addr_buf, str);
+	}
+
+	if (inet_pton(AF_INET, addr_buf, &out->addr.v4) == 1) {
+		out->family = AF_INET;
+		if (slash != NULL) {
+			if (cidr_parse_prefix(slash + 1, 32, &prefix) != 0)
+				return -1;
+			out->prefix = prefix;
+		} else {
+			out->prefix = 32;
+		}
+		return 0;
+	}
+
+	if (inet_pton(AF_INET6, addr_buf, &out->addr.v6) == 1) {
+		out->family = AF_INET6;
+		if (slash != NULL) {
+			if (cidr_parse_prefix(slash + 1, 128, &prefix) != 0)
+				return -1;
+			out->prefix = prefix;
+		} else {
+			out->prefix = 128;
+		}
+		return 0;
+	}
+
+	return -1;
+}
+
+int
+auth_cidr_from_sockaddr(const struct sockaddr_storage *ss, auth_cidr_t *out)
+{
+	if (ss == NULL || out == NULL)
+		return -1;
+
+	memset(out, 0, sizeof(*out));
+	if (ss->ss_family == AF_INET) {
+		out->family = AF_INET;
+		out->prefix = 32;
+		out->addr.v4 = ((const struct sockaddr_in *)ss)->sin_addr;
+		return 0;
+	}
+	if (ss->ss_family == AF_INET6) {
+		out->family = AF_INET6;
+		out->prefix = 128;
+		out->addr.v6 = ((const struct sockaddr_in6 *)ss)->sin6_addr;
+		return 0;
+	}
+	return -1;
+}
+
+int
+auth_cidr_match(const auth_cidr_t *cidr, const struct sockaddr_storage *ip)
+{
+	if (cidr == NULL || ip == NULL)
+		return 0;
+
+	if (cidr->family == AF_INET) {
+		if (ip->ss_family == AF_INET) {
+			return cidr_ipv4_match(
+			    &((const struct sockaddr_in *)ip)->sin_addr,
+			    &cidr->addr.v4, cidr->prefix);
+		}
+		if (ip->ss_family == AF_INET6) {
+			const struct in6_addr *v6 =
+			    &((const struct sockaddr_in6 *)ip)->sin6_addr;
+			if (IN6_IS_ADDR_V4MAPPED(v6)) {
+				struct in_addr v4;
+				memcpy(&v4.s_addr, v6->s6_addr + 12, 4);
+				return cidr_ipv4_match(&v4, &cidr->addr.v4,
+				    cidr->prefix);
+			}
+		}
+		return 0;
+	}
+
+	if (cidr->family == AF_INET6 && ip->ss_family == AF_INET6) {
+		return cidr_ipv6_match(
+		    &((const struct sockaddr_in6 *)ip)->sin6_addr,
+		    &cidr->addr.v6, cidr->prefix);
+	}
+
+	return 0;
+}
+
+int
+auth_ptr_pattern_normalize(const char *in, char *out, size_t out_size)
+{
+	int is_wild = 0;
+	const char *body;
+	size_t len, i, pos = 0, label_len = 0;
+
+	if (in == NULL || out == NULL || out_size < 3 || *in == '\0')
+		return -1;
+
+	if (in[0] == '.') {
+		is_wild = 1;
+		body = in + 1;
+	} else {
+		body = in;
+	}
+
+	len = strlen(body);
+	/* Allow a single optional trailing FQDN dot */
+	if (len > 0 && body[len - 1] == '.')
+		len--;
+
+	if (len == 0 || len > 253)
+		return -1;
+	if ((size_t)(is_wild ? 1 : 0) + len + 1 > out_size)
+		return -1;
+
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)body[i];
+		if (c == '.') {
+			if (label_len == 0 || body[i - 1] == '-')
+				return -1;
+			label_len = 0;
+		} else if (isalnum(c) || c == '-' || c == '_') {
+			if (label_len == 0 && c == '-')
+				return -1;
+			label_len++;
+			if (label_len > 63)
+				return -1;
+		} else {
+			return -1;
+		}
+	}
+	if (label_len == 0 || body[len - 1] == '-')
+		return -1;
+
+	if (is_wild)
+		out[pos++] = '.';
+	for (i = 0; i < len; i++)
+		out[pos++] = (char)tolower((unsigned char)body[i]);
+	out[pos] = '\0';
+	return 0;
+}
+
+int
+auth_ptr_pattern_match(const char *ptr_host, const char *pattern)
+{
+	char nhost[256];
+	char npat[260];
+
+	if (auth_domain_normalize(ptr_host, nhost, sizeof(nhost)) != 0 ||
+	    auth_ptr_pattern_normalize(pattern, npat, sizeof(npat)) != 0)
+		return 0;
+
+	if (npat[0] == '.') {
+		size_t hlen = strlen(nhost);
+		size_t plen = strlen(npat);
+		if (strcmp(nhost, npat + 1) == 0)
+			return 1;
+		if (hlen >= plen && strcmp(nhost + (hlen - plen), npat) == 0)
+			return 1;
+		return 0;
+	}
+
+	return strcmp(nhost, npat) == 0;
+}
+
+void
+auth_sender_acl_init(auth_sender_acl_t *acl)
+{
+	if (acl != NULL)
+		memset(acl, 0, sizeof(*acl));
+}
+
+void
+auth_sender_acl_free(auth_sender_acl_t *acl)
+{
+	if (acl == NULL)
+		return;
+	free(acl->cidrs);
+	auth_string_array_free(acl->ptrs, acl->ptr_count);
+	memset(acl, 0, sizeof(*acl));
+}
+
+static int
+sender_acl_append_cidr(auth_sender_acl_t *acl, const auth_cidr_t *cidr)
+{
+	auth_cidr_t *tmp;
+
+	tmp = (auth_cidr_t *)realloc(acl->cidrs,
+	    (size_t)(acl->cidr_count + 1) * sizeof(*tmp));
+	if (tmp == NULL)
+		return -1;
+	acl->cidrs = tmp;
+	acl->cidrs[acl->cidr_count++] = *cidr;
+	return 0;
+}
+
+int
+auth_sender_acl_add_cidr_str(auth_sender_acl_t *acl, const char *str)
+{
+	auth_cidr_t cidr;
+
+	if (acl == NULL || auth_cidr_parse(str, &cidr) != 0)
+		return -1;
+	return sender_acl_append_cidr(acl, &cidr);
+}
+
+int
+auth_sender_acl_add_addr(auth_sender_acl_t *acl,
+    const struct sockaddr_storage *ss)
+{
+	auth_cidr_t cidr;
+
+	if (acl == NULL || auth_cidr_from_sockaddr(ss, &cidr) != 0)
+		return -1;
+	return sender_acl_append_cidr(acl, &cidr);
+}
+
+int
+auth_sender_acl_add_ptr(auth_sender_acl_t *acl, const char *pattern)
+{
+	char norm[260];
+	char **tmp;
+	char *dup;
+
+	if (acl == NULL ||
+	    auth_ptr_pattern_normalize(pattern, norm, sizeof(norm)) != 0)
+		return -1;
+
+	dup = strdup(norm);
+	if (dup == NULL)
+		return -1;
+
+	tmp = (char **)realloc(acl->ptrs,
+	    (size_t)(acl->ptr_count + 1) * sizeof(char *));
+	if (tmp == NULL) {
+		free(dup);
+		return -1;
+	}
+	acl->ptrs = tmp;
+	acl->ptrs[acl->ptr_count++] = dup;
+	return 0;
+}
+
+int
+auth_sender_acl_copy(auth_sender_acl_t *dst, const auth_sender_acl_t *src)
+{
+	int i;
+
+	if (dst == NULL)
+		return -1;
+	auth_sender_acl_init(dst);
+	if (src == NULL)
+		return 0;
+
+	if (src->cidr_count > 0) {
+		dst->cidrs = (auth_cidr_t *)malloc(
+		    (size_t)src->cidr_count * sizeof(*dst->cidrs));
+		if (dst->cidrs == NULL)
+			return -1;
+		memcpy(dst->cidrs, src->cidrs,
+		    (size_t)src->cidr_count * sizeof(*dst->cidrs));
+		dst->cidr_count = src->cidr_count;
+	}
+
+	if (src->ptr_count > 0) {
+		dst->ptrs = (char **)calloc((size_t)src->ptr_count,
+		    sizeof(char *));
+		if (dst->ptrs == NULL) {
+			auth_sender_acl_free(dst);
+			return -1;
+		}
+		for (i = 0; i < src->ptr_count; i++) {
+			dst->ptrs[i] = strdup(src->ptrs[i]);
+			if (dst->ptrs[i] == NULL) {
+				dst->ptr_count = i;
+				auth_sender_acl_free(dst);
+				return -1;
+			}
+		}
+		dst->ptr_count = src->ptr_count;
+	}
+
+	return 0;
+}
+
+int
+auth_sender_acl_is_empty(const auth_sender_acl_t *acl)
+{
+	if (acl == NULL)
+		return 1;
+	return (acl->cidr_count == 0 && acl->ptr_count == 0);
+}
+
+static int
+format_sender_reverse_ip(const struct sockaddr_storage *ss, char *out,
+    size_t out_size)
+{
+	if (ss->ss_family == AF_INET) {
+		const unsigned char *b = (const unsigned char *)
+		    &((const struct sockaddr_in *)ss)->sin_addr.s_addr;
+		int n = snprintf(out, out_size, "%u.%u.%u.%u.in-addr.arpa",
+		    b[3], b[2], b[1], b[0]);
+		return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+	}
+	if (ss->ss_family == AF_INET6) {
+		static const char hex[] = "0123456789abcdef";
+		const unsigned char *b =
+		    ((const struct sockaddr_in6 *)ss)->sin6_addr.s6_addr;
+		size_t pos = 0;
+		int i, n;
+		for (i = 15; i >= 0 && pos + 4 < out_size; i--) {
+			out[pos++] = hex[b[i] & 0x0f];
+			out[pos++] = '.';
+			out[pos++] = hex[(b[i] >> 4) & 0x0f];
+			out[pos++] = '.';
+		}
+		n = snprintf(out + pos, out_size - pos, "ip6.arpa");
+		return (n > 0 && pos + (size_t)n < out_size) ? 0 : -1;
+	}
+	return -1;
+}
+
+int
+auth_sender_acl_check(const auth_dns_t *dns, const auth_sender_acl_t *acl,
+    const struct sockaddr_storage *ip, char *matched_ptr,
+    size_t matched_ptr_size)
+{
+	struct sockaddr_storage eff_ip;
+	char rev_name[128];
+	auth_dns_result_t ptr_res;
+	int i, j, lim;
+
+	if (matched_ptr != NULL && matched_ptr_size > 0)
+		matched_ptr[0] = '\0';
+
+	if (acl == NULL || ip == NULL)
+		return 0;
+
+	/* 1. Fast path: match against configured IP / CIDR list */
+	for (i = 0; i < acl->cidr_count; i++) {
+		if (auth_cidr_match(&acl->cidrs[i], ip))
+			return 1;
+	}
+
+	/* 2. PTR + Forward-Confirmed Reverse DNS (FCrDNS) check */
+	if (acl->ptr_count == 0)
+		return 0;
+
+	memset(&eff_ip, 0, sizeof(eff_ip));
+	if (ip->ss_family == AF_INET6 &&
+	    IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)ip)->sin6_addr))
+	{
+		struct sockaddr_in *sin = (struct sockaddr_in *)&eff_ip;
+		sin->sin_family = AF_INET;
+		memcpy(&sin->sin_addr.s_addr,
+		    ((const struct sockaddr_in6 *)ip)->sin6_addr.s6_addr + 12,
+		    4);
+	} else if (ip->ss_family == AF_INET || ip->ss_family == AF_INET6) {
+		eff_ip = *ip;
+	} else {
+		return 0;
+	}
+
+	if (format_sender_reverse_ip(&eff_ip, rev_name, sizeof(rev_name)) != 0)
+		return 0;
+
+	auth_dns_query(dns, rev_name, AUTH_DNS_PTR, &ptr_res);
+	if (ptr_res.status != AUTH_DNS_OK || ptr_res.count == 0) {
+		auth_dns_result_free(&ptr_res);
+		return 0;
+	}
+
+	lim = ptr_res.count < AUTH_SENDER_MAX_PTR_RECORDS ?
+	    ptr_res.count : AUTH_SENDER_MAX_PTR_RECORDS;
+
+	for (i = 0; i < lim; i++) {
+		char norm_ptr[256];
+		int pat_matched = 0;
+		auth_dns_type_t fwd_type;
+		auth_dns_result_t fwd_res;
+		int k, fwd_matched = 0;
+
+		if (auth_domain_normalize(ptr_res.records[i], norm_ptr,
+		    sizeof(norm_ptr)) != 0)
+			continue;
+
+		for (j = 0; j < acl->ptr_count; j++) {
+			if (auth_ptr_pattern_match(norm_ptr, acl->ptrs[j])) {
+				pat_matched = 1;
+				break;
+			}
+		}
+		if (!pat_matched)
+			continue;
+
+		/* Forward confirmation: A (IPv4) or AAAA (IPv6) must match IP */
+		fwd_type = (eff_ip.ss_family == AF_INET) ?
+		    AUTH_DNS_A : AUTH_DNS_AAAA;
+		auth_dns_query(dns, norm_ptr, fwd_type, &fwd_res);
+		if (fwd_res.status == AUTH_DNS_OK) {
+			for (k = 0; k < fwd_res.count; k++) {
+				if (eff_ip.ss_family == AF_INET) {
+					struct in_addr a;
+					if (inet_pton(AF_INET,
+					    fwd_res.records[k], &a) == 1 &&
+					    a.s_addr ==
+					    ((const struct sockaddr_in *)&eff_ip)->sin_addr.s_addr)
+					{
+						fwd_matched = 1;
+						break;
+					}
+				} else {
+					struct in6_addr a6;
+					if (inet_pton(AF_INET6,
+					    fwd_res.records[k], &a6) == 1 &&
+					    memcmp(&a6,
+					    &((const struct sockaddr_in6 *)&eff_ip)->sin6_addr,
+					    sizeof(a6)) == 0)
+					{
+						fwd_matched = 1;
+						break;
+					}
+				}
+			}
+		}
+		auth_dns_result_free(&fwd_res);
+
+		if (fwd_matched) {
+			if (matched_ptr != NULL && matched_ptr_size > 0)
+				snprintf(matched_ptr, matched_ptr_size, "%s",
+				    norm_ptr);
+			auth_dns_result_free(&ptr_res);
+			return 1;
+		}
+	}
+
+	auth_dns_result_free(&ptr_res);
+	return 0;
+}

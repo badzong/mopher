@@ -50,6 +50,7 @@ typedef struct dkim_sign_profile {
 	char                     *dsp_algorithm;
 	char                     *dsp_canon;
 	char                     *dsp_sign_headers;
+	auth_sender_acl_t         dsp_sender_acl;
 	struct dkim_sign_profile *dsp_next;
 } dkim_sign_profile_t;
 
@@ -78,6 +79,7 @@ dkim_profile_free_list(dkim_sign_profile_t *p)
 		free(p->dsp_algorithm);
 		free(p->dsp_canon);
 		free(p->dsp_sign_headers);
+		auth_sender_acl_free(&p->dsp_sender_acl);
 		free(p);
 		p = next;
 	}
@@ -94,10 +96,140 @@ dkim_entries_free(dkim_domain_entry_t *e)
 	}
 }
 
+static int
+dkim_parse_ips_var(auth_sender_acl_t *acl, var_t *v, const char *ctx_name)
+{
+	if (v == NULL)
+		return 0;
+
+	if (v->v_type == VT_STRING) {
+		const char *s = (const char *)v->v_data;
+		if (s == NULL || auth_sender_acl_add_cidr_str(acl, s) != 0) {
+			log_error("dkim: invalid IP/CIDR \"%s\" in %s",
+			    s ? s : "(null)", ctx_name);
+			return -1;
+		}
+		return 0;
+	}
+
+	if (v->v_type == VT_ADDR) {
+		const struct sockaddr_storage *ss =
+		    (const struct sockaddr_storage *)v->v_data;
+		if (ss == NULL || auth_sender_acl_add_addr(acl, ss) != 0) {
+			log_error("dkim: invalid IP address in %s", ctx_name);
+			return -1;
+		}
+		return 0;
+	}
+
+	if (v->v_type == VT_LIST) {
+		ll_t *list = (ll_t *)v->v_data;
+		ll_entry_t *pos;
+		var_t *item;
+
+		if (list == NULL || list->ll_size == 0) {
+			log_error("dkim: empty IP/CIDR list in %s", ctx_name);
+			return -1;
+		}
+
+		pos = LL_START(list);
+		while ((item = ll_next(list, &pos)) != NULL) {
+			if (item->v_type == VT_STRING) {
+				const char *s = (const char *)item->v_data;
+				if (s == NULL ||
+				    auth_sender_acl_add_cidr_str(acl, s) != 0)
+				{
+					log_error("dkim: invalid IP/CIDR \"%s\" in %s",
+					    s ? s : "(null)", ctx_name);
+					return -1;
+				}
+			} else if (item->v_type == VT_ADDR) {
+				const struct sockaddr_storage *ss =
+				    (const struct sockaddr_storage *)item->v_data;
+				if (ss == NULL ||
+				    auth_sender_acl_add_addr(acl, ss) != 0)
+				{
+					log_error("dkim: invalid IP address in %s",
+					    ctx_name);
+					return -1;
+				}
+			} else {
+				log_error("dkim: %s entries must be IP addresses or CIDR strings",
+				    ctx_name);
+				return -1;
+			}
+		}
+		return 0;
+	}
+
+	log_error("dkim: %s must be an IP address, CIDR string, or list",
+	    ctx_name);
+	return -1;
+}
+
+static int
+dkim_parse_ptrs_var(auth_sender_acl_t *acl, var_t *v, const char *ctx_name)
+{
+	if (v == NULL)
+		return 0;
+
+	if (v->v_type == VT_STRING) {
+		const char *s = (const char *)v->v_data;
+		if (s == NULL || auth_sender_acl_add_ptr(acl, s) != 0) {
+			log_error("dkim: invalid PTR pattern \"%s\" in %s "
+			    "(use hostname or \".suffix\")",
+			    s ? s : "(null)", ctx_name);
+			return -1;
+		}
+		return 0;
+	}
+
+	if (v->v_type == VT_LIST) {
+		ll_t *list = (ll_t *)v->v_data;
+		ll_entry_t *pos;
+		var_t *item;
+
+		if (list == NULL || list->ll_size == 0) {
+			log_error("dkim: empty PTR list in %s", ctx_name);
+			return -1;
+		}
+
+		pos = LL_START(list);
+		while ((item = ll_next(list, &pos)) != NULL) {
+			const char *s;
+			if (item->v_type != VT_STRING) {
+				log_error("dkim: %s entries must be PTR hostname strings",
+				    ctx_name);
+				return -1;
+			}
+			s = (const char *)item->v_data;
+			if (s == NULL || auth_sender_acl_add_ptr(acl, s) != 0) {
+				log_error("dkim: invalid PTR pattern \"%s\" in %s "
+				    "(use hostname or \".suffix\")",
+				    s ? s : "(null)", ctx_name);
+				return -1;
+			}
+		}
+		return 0;
+	}
+
+	log_error("dkim: %s must be a PTR hostname string or list", ctx_name);
+	return -1;
+}
+
+static int
+dkim_sender_acl_set_loopback(auth_sender_acl_t *acl)
+{
+	if (auth_sender_acl_add_cidr_str(acl, "127.0.0.0/8") != 0 ||
+	    auth_sender_acl_add_cidr_str(acl, "::1") != 0)
+		return -1;
+	return 0;
+}
+
 static dkim_sign_profile_t *
 dkim_profile_build(const char *domain, const char *selector,
     const char *key_path, const char *algorithm, const char *canon,
-    const char *sign_headers)
+    const char *sign_headers, const auth_sender_acl_t *sender_acl)
 {
 	dkim_sign_profile_t *p;
 	char *pem = NULL;
@@ -143,7 +275,8 @@ dkim_profile_build(const char *domain, const char *selector,
 	if (p->dsp_domain == NULL || p->dsp_selector == NULL ||
 	    p->dsp_key_path == NULL || p->dsp_algorithm == NULL ||
 	    p->dsp_canon == NULL ||
-	    (sign_headers && *sign_headers && p->dsp_sign_headers == NULL))
+	    (sign_headers && *sign_headers && p->dsp_sign_headers == NULL) ||
+	    auth_sender_acl_copy(&p->dsp_sender_acl, sender_acl) != 0)
 	{
 		dkim_profile_free_list(p);
 		return NULL;
@@ -155,9 +288,14 @@ dkim_profile_build(const char *domain, const char *selector,
 static dkim_sign_profile_t *
 dkim_profile_from_table(var_t *tbl, const char *default_domain,
     const char *global_alg, const char *global_canon,
-    const char *global_headers)
+    const char *global_headers, const auth_sender_acl_t *global_acl,
+    int global_acl_explicit, int *used_loopback_default)
 {
 	char *domain, *selector, *key_path, *alg, *canon, *hdrs;
+	var_t *ips_v, *ptrs_v;
+	auth_sender_acl_t local_acl;
+	const auth_sender_acl_t *use_acl;
+	dkim_sign_profile_t *p;
 
 	if (tbl == NULL || tbl->v_type != VT_TABLE) {
 		log_error("dkim: dkim_sign_domain entry must be a table or list of tables");
@@ -180,7 +318,27 @@ dkim_profile_from_table(var_t *tbl, const char *default_domain,
 	if (hdrs == NULL || *hdrs == '\0')
 		hdrs = (char *)global_headers;
 
-	return dkim_profile_build(domain, selector, key_path, alg, canon, hdrs);
+	auth_sender_acl_init(&local_acl);
+	ips_v = vtable_lookup(tbl, "sign_ips");
+	ptrs_v = vtable_lookup(tbl, "sign_ptrs");
+	if (ips_v != NULL || ptrs_v != NULL) {
+		if (dkim_parse_ips_var(&local_acl, ips_v, "sign_ips") != 0 ||
+		    dkim_parse_ptrs_var(&local_acl, ptrs_v, "sign_ptrs") != 0)
+		{
+			auth_sender_acl_free(&local_acl);
+			return NULL;
+		}
+		use_acl = &local_acl;
+	} else {
+		use_acl = global_acl;
+		if (!global_acl_explicit && used_loopback_default != NULL)
+			*used_loopback_default = 1;
+	}
+
+	p = dkim_profile_build(domain, selector, key_path, alg, canon, hdrs,
+	    use_acl);
+	auth_sender_acl_free(&local_acl);
+	return p;
 }
 
 static int
@@ -192,6 +350,10 @@ dkim_load_signing_config(dkim_domain_entry_t **entries_out,
 	VAR_INT_T *iv;
 	char *global_domain, *global_selector, *global_key;
 	char *global_alg, *global_canon, *global_headers;
+	var_t *cf_root, *global_ips_v, *global_ptrs_v;
+	auth_sender_acl_t global_acl;
+	int global_acl_explicit = 0;
+	int used_loopback_default = 0;
 	var_t *domains_tbl;
 	int sign_flag = 0;
 
@@ -199,9 +361,26 @@ dkim_load_signing_config(dkim_domain_entry_t **entries_out,
 	*default_out = NULL;
 	*enabled_out = 0;
 
+	auth_sender_acl_init(&global_acl);
+
 	global_alg = (char *)cf_get_value(VT_STRING, "dkim_algorithm", NULL);
 	global_canon = (char *)cf_get_value(VT_STRING, "dkim_canonicalization", NULL);
 	global_headers = (char *)cf_get_value(VT_STRING, "dkim_sign_headers", NULL);
+
+	cf_root = cf_get(VT_TABLE, NULL);
+	global_ips_v = cf_root ? vtable_lookup(cf_root, "dkim_sign_ips") : NULL;
+	global_ptrs_v = cf_root ? vtable_lookup(cf_root, "dkim_sign_ptrs") : NULL;
+	if (global_ips_v != NULL || global_ptrs_v != NULL) {
+		global_acl_explicit = 1;
+		if (dkim_parse_ips_var(&global_acl, global_ips_v,
+		        "dkim_sign_ips") != 0 ||
+		    dkim_parse_ptrs_var(&global_acl, global_ptrs_v,
+		        "dkim_sign_ptrs") != 0)
+			goto error;
+	} else {
+		if (dkim_sender_acl_set_loopback(&global_acl) != 0)
+			goto error;
+	}
 
 	/* 1. Load per-domain signing table: dkim_sign_domain["example.org"] = ... */
 	domains_tbl = cf_get(VT_TABLE, "dkim_sign_domain", NULL);
@@ -235,7 +414,9 @@ dkim_load_signing_config(dkim_domain_entry_t **entries_out,
 			if (entry->v_type == VT_TABLE) {
 				dkim_sign_profile_t *p = dkim_profile_from_table(
 				    entry, d_default, global_alg, global_canon,
-				    global_headers);
+				    global_headers, &global_acl,
+				    global_acl_explicit,
+				    &used_loopback_default);
 				if (p == NULL) {
 					free(de);
 					goto error;
@@ -259,7 +440,10 @@ dkim_load_signing_config(dkim_domain_entry_t **entries_out,
 					dkim_sign_profile_t *p =
 					    dkim_profile_from_table(item,
 					        d_default, global_alg,
-					        global_canon, global_headers);
+					        global_canon, global_headers,
+					        &global_acl,
+					        global_acl_explicit,
+					        &used_loopback_default);
 					if (p == NULL) {
 						dkim_profile_free_list(de->dde_profiles);
 						free(de);
@@ -294,9 +478,12 @@ dkim_load_signing_config(dkim_domain_entry_t **entries_out,
 		    global_key && *global_key)
 		{
 			def = dkim_profile_build(global_domain, global_selector,
-			    global_key, global_alg, global_canon, global_headers);
+			    global_key, global_alg, global_canon, global_headers,
+			    &global_acl);
 			if (def == NULL)
 				goto error;
+			if (!global_acl_explicit)
+				used_loopback_default = 1;
 		} else if (entries == NULL) {
 			log_error("dkim: dkim_sign enabled but dkim_domain, "
 			    "dkim_selector, or dkim_key not configured");
@@ -304,12 +491,20 @@ dkim_load_signing_config(dkim_domain_entry_t **entries_out,
 		}
 	}
 
+	if (used_loopback_default && (entries != NULL || def != NULL)) {
+		log_notice("dkim: neither dkim_sign_ips nor dkim_sign_ptrs "
+		    "configured; restricting signing to loopback "
+		    "(127.0.0.0/8, ::1)");
+	}
+
+	auth_sender_acl_free(&global_acl);
 	*entries_out = entries;
 	*default_out = def;
 	*enabled_out = (entries != NULL || def != NULL);
 	return 0;
 
 error:
+	auth_sender_acl_free(&global_acl);
 	dkim_entries_free(entries);
 	dkim_profile_free_list(def);
 	return -1;
@@ -498,6 +693,8 @@ dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	char **from_domains = NULL;
 	int from_count = 0;
 	const char *from_domain = NULL;
+	struct sockaddr_storage *client_ip;
+	const char *client_ip_str;
 	dkim_sign_profile_t *profiles, *p;
 	int insert_idx = 0;
 	int rc = 0;
@@ -517,6 +714,14 @@ dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	mb = proxy_get_msgbuf(mailspec);
 	if (mb == NULL)
 		return 0;
+
+	client_ip = (struct sockaddr_storage *)vtable_get(mailspec, "hostaddr");
+	client_ip_str = (const char *)vtable_get(mailspec, "hostaddr_str");
+	if (client_ip == NULL) {
+		log_message(LOG_INFO, mailspec,
+		    "dkim: skipping signing: missing client hostaddr");
+		return 0;
+	}
 
 	if (proxy_get_headers(mailspec, &headers, &headers_size) != 0 ||
 	    proxy_get_body(mailspec, &body, &body_size) != 0)
@@ -564,6 +769,20 @@ dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	for (p = profiles; p != NULL; p = p->dsp_next) {
 		auth_dkim_sign_cfg_t cfg;
 		char *sig_value = NULL;
+		char matched_ptr[256];
+
+		matched_ptr[0] = '\0';
+		if (!auth_sender_acl_check(auth_dns_default(),
+		    &p->dsp_sender_acl, client_ip,
+		    matched_ptr, sizeof(matched_ptr)))
+		{
+			log_message(LOG_INFO, mailspec,
+			    "dkim: skipping signing domain=%s selector=%s: "
+			    "unauthorized sender ip=%s",
+			    p->dsp_domain, p->dsp_selector,
+			    client_ip_str ? client_ip_str : "(unknown)");
+			continue;
+		}
 
 		memset(&cfg, 0, sizeof(cfg));
 		cfg.domain = p->dsp_domain;
@@ -593,9 +812,20 @@ dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 			break;
 		}
 
-		log_message(LOG_ERR, mailspec,
-		    "dkim: signed domain=%s selector=%s algorithm=%s",
-		    cfg.domain, cfg.selector, cfg.algorithm);
+		if (matched_ptr[0] != '\0') {
+			log_message(LOG_ERR, mailspec,
+			    "dkim: signed domain=%s selector=%s algorithm=%s "
+			    "sender=%s ptr=%s",
+			    cfg.domain, cfg.selector, cfg.algorithm,
+			    client_ip_str ? client_ip_str : "(unknown)",
+			    matched_ptr);
+		} else {
+			log_message(LOG_ERR, mailspec,
+			    "dkim: signed domain=%s selector=%s algorithm=%s "
+			    "sender=%s",
+			    cfg.domain, cfg.selector, cfg.algorithm,
+			    client_ip_str ? client_ip_str : "(unknown)");
+		}
 
 		free(sig_value);
 		insert_idx++;

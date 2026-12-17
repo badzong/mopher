@@ -140,16 +140,23 @@
 
 # Per-domain and dual-algorithm (RSA + Ed25519) DKIM signing
 # Matches RFC 5322 From: domain (exact or ".wildcard.tld" suffix).
+# Sender MTAs are restricted by IP/CIDR (dkim_sign_ips / sign_ips) or
+# forward-confirmed PTR record (dkim_sign_ptrs / sign_ptrs); defaults to
+# loopback (127.0.0.0/8, ::1) when neither is set to avoid signing forged mail.
 # Reload keys without restart via SIGHUP or `mopherctl reload`.
 #
+#dkim_sign_ips  = ( "127.0.0.0/8", "::1", "10.0.0.0/8" )
+#dkim_sign_ptrs = ( "mta1.example.org", ".outbound.example.org" )
 #dkim_sign_domain["example.org"] = (
 #    { selector = "rsa2026", algorithm = "rsa-sha256",     key = "/etc/mopher/dkim/example.org.rsa.key" },
 #    { selector = "ed2026",  algorithm = "ed25519-sha256", key = "/etc/mopher/dkim/example.org.ed25519.key" }
 #)
 #dkim_sign_domain[".sub.example.net"] = {
-#    selector = "s1",
+#    selector  = "s1",
 #    algorithm = "rsa-sha256",
-#    key = "/etc/mopher/dkim/sub.example.net.key"
+#    key       = "/etc/mopher/dkim/sub.example.net.key",
+#    sign_ips  = ( "10.20.0.0/24" ),
+#    sign_ptrs = ( ".relay.sub.example.net" )
 #}
 
 # Native Rspamd (/checkv2 HTTP API over TCP or Unix socket)

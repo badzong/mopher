@@ -467,6 +467,9 @@ Each entry is either a single signing profile table or a list of profile tables,
 allowing multiple signatures (such as RSA-SHA256 and Ed25519-SHA256) to be added
 to the same message:
 .Bd -literal -offset indent
+dkim_sign_ips  = ( "127.0.0.1", "10.0.0.0/8", "2001:db8::/32" )
+dkim_sign_ptrs = ( "mta1.example.org", ".outbound.example.org" )
+
 dkim_sign_domain["example.org"] = (
 	{ selector = "rsa2026", algorithm = "rsa-sha256",
 	  key = "/etc/mopher/dkim/example.org.rsa.key" },
@@ -474,8 +477,10 @@ dkim_sign_domain["example.org"] = (
 	  key = "/etc/mopher/dkim/example.org.ed25519.key" }
 )
 dkim_sign_domain[".corp.example"] = {
-	selector = "s1",
-	key      = "/etc/mopher/dkim/corp.key"
+	selector  = "s1",
+	key       = "/etc/mopher/dkim/corp.key",
+	sign_ips  = ( "10.10.0.0/24" ),
+	sign_ptrs = ( ".relay.corp.example" )
 }
 .Ed
 .Pp
@@ -487,9 +492,20 @@ and accepts optional
 .Em algorithm ,
 .Em canonicalization ,
 .Em sign_headers ,
+.Em sign_ips ,
+.Em sign_ptrs ,
 and
 .Em domain
 (defaults to the entry key without any leading dot).
+If a profile sets either
+.Em sign_ips
+or
+.Em sign_ptrs ,
+that profile's sender MTA allowlist completely overrides the global
+.Em dkim_sign_ips
+and
+.Em dkim_sign_ptrs
+settings.
 Signing keys can be hot-reloaded via
 .Dv SIGHUP
 or
@@ -497,6 +513,33 @@ or
 .It Sy dkim_sign_headers Pq unset
 Optional colon-separated list of headers to include in
 .Sq h= .
+.It Sy dkim_sign_ips Pq loopback 127.0.0.0/8, ::1 if neither dkim_sign_ips nor dkim_sign_ptrs is set
+Restrict outbound DKIM signing to sending MTAs whose IP address matches one of
+the listed IPv4/IPv6 addresses or CIDR prefixes (single address/string or list).
+Prevents mopher from signing forged email submitted by unauthorized external MTAs.
+When neither
+.Em dkim_sign_ips
+nor
+.Em dkim_sign_ptrs
+is configured (globally or per profile), signing defaults safely to loopback
+senders only
+.Pq 127.0.0.0/8 and ::1 .
+When both
+.Em dkim_sign_ips
+and
+.Em dkim_sign_ptrs
+are configured, a sending MTA is authorized if it matches either list.
+.It Sy dkim_sign_ptrs Pq unset
+Restrict outbound DKIM signing to sending MTAs whose DNS PTR record matches one
+of the listed exact hostnames
+.Pq e.g. Qq mta1.example.org
+or dot-prefixed domain suffixes
+.Pq e.g. Qq .outbound.example.org .
+A PTR record is accepted ONLY if forward-confirmed reverse DNS (FCrDNS) succeeds:
+the PTR hostname must resolve via forward DNS
+.Pq A for IPv4, AAAA for IPv6
+back to the exact connecting IP address.
+Forged, missing, or unresolvable PTR records are never authorized for signing.
 .El
 .Ss ClamAV Resolver
 .Em clamav

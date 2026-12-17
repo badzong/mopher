@@ -104,8 +104,10 @@ DESCRIPTION
      Authentication: DKIM (RFC 6376 / RFC 8463)
              Built-in RSA and Ed25519 DKIM signature verification and outbound
              DKIM signing, including per-domain key selection by RFC 5322 From
-             domain (exact or ".wildcard" suffix via `dkim_sign_domain`) and
-             dual-algorithm (RSA-SHA256 + Ed25519-SHA256) multi-signing.
+             domain (exact or ".wildcard" suffix via `dkim_sign_domain`),
+             dual-algorithm (RSA-SHA256 + Ed25519-SHA256) multi-signing, and
+             sender MTA authorization by IP/CIDR (`dkim_sign_ips`) or
+             forward-confirmed reverse DNS PTR (`dkim_sign_ptrs`).
 
      Authentication: DMARC (RFC 7489)
              Built-in DMARC alignment, organizational-domain policy lookup,

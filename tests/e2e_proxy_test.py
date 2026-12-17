@@ -4346,6 +4346,203 @@ class TestMultiDomainDualDKIM(unittest.TestCase):
             be_in.close()
             be_out.close()
 
+    def test_02_sender_mta_ip_and_fcrdns_ptr_limits(self):
+        """DKIM signing restricts sender MTAs by IP/CIDR or FCrDNS-validated PTR and refuses forged PTRs."""
+        k_ip, pub_ip = self._gen_rsa_key("iponly")
+        k_ptr, pub_ptr = self._gen_rsa_key("ptronly")
+        k_inh, pub_inh = self._gen_rsa_key("inherited")
+        k_ovr, pub_ovr = self._gen_rsa_key("override")
+
+        dns_lines = [
+            # Authorized FCrDNS peers
+            "host-record=mta1.good-mta.test,127.0.0.10",
+            "host-record=relay2.pool.good-mta.test,127.0.0.14",
+            # Forged PTR: 127.0.0.11 claims mta1.good-mta.test, whose A is 127.0.0.10 != 127.0.0.11!
+            "ptr-record=11.0.0.127.in-addr.arpa,mta1.good-mta.test",
+            # 127.0.0.12 intentionally has NO PTR record (NXDOMAIN)
+            # Valid FCrDNS but outside allowlist
+            "host-record=ext.attacker.test,127.0.0.15",
+            # PTR SERVFAIL (TEMPFAIL)
+            "server=/16.0.0.127.in-addr.arpa/127.0.0.1#{SERVFAIL_PORT}",
+
+            # DKIM public keys for end-to-end cryptographic verification
+            _format_dnsmasq_txt("s1._domainkey.iponly.test", f"v=DKIM1; k=rsa; p={pub_ip}"),
+            _format_dnsmasq_txt("s1._domainkey.ptronly.test", f"v=DKIM1; k=rsa; p={pub_ptr}"),
+            _format_dnsmasq_txt("s1._domainkey.inherited.test", f"v=DKIM1; k=rsa; p={pub_inh}"),
+            _format_dnsmasq_txt("s1._domainkey.override.test", f"v=DKIM1; k=rsa; p={pub_ovr}"),
+        ]
+        self.dns = DnsmasqHarness(self.tmp.name, dns_lines)
+        self.dns.start()
+
+        be_out = RecordingBackendMTA(allow_xforward=False)
+        p_out = get_free_port()
+        h_out = MopherProxyHarness(
+            self.tmp.name, "dkim_sender_acl",
+            f'listen_socket = "inet:{p_out}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_out.port}@127.0.0.1"\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n'
+            f'dkim_sign_ips = "127.0.0.20"\n'
+            f'dkim_sign_ptrs = "mta1.good-mta.test"\n'
+            f'dkim_sign_domain["iponly.test"] = {{\n'
+            f'    selector = "s1", algorithm = "rsa-sha256", key = "{k_ip}",\n'
+            f'    sign_ips = ( "127.0.0.20/31" )\n'
+            f'}}\n'
+            f'dkim_sign_domain["ptronly.test"] = {{\n'
+            f'    selector = "s1", algorithm = "rsa-sha256", key = "{k_ptr}",\n'
+            f'    sign_ptrs = ( "mta1.good-mta.test", ".pool.good-mta.test" )\n'
+            f'}}\n'
+            f'dkim_sign_domain["inherited.test"] = {{\n'
+            f'    selector = "s1", algorithm = "rsa-sha256", key = "{k_inh}"\n'
+            f'}}\n'
+            f'dkim_sign_domain["override.test"] = {{\n'
+            f'    selector = "s1", algorithm = "rsa-sha256", key = "{k_ovr}",\n'
+            f'    sign_ips = 127.0.0.21\n'
+            f'}}\n',
+            "eom accept\n", listen_port=p_out, rdns_lookup=0,
+        )
+
+        be_in = RecordingBackendMTA(allow_xforward=False)
+        p_in = get_free_port()
+        h_in = MopherProxyHarness(
+            self.tmp.name, "dkim_sender_acl_verify",
+            f'listen_socket = "inet:{p_in}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_in.port}@127.0.0.1"\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n',
+            'eom add header "X-DKIM" value dkim\n'
+            'eom accept\n',
+            listen_port=p_in, rdns_lookup=0,
+        )
+
+        h_out.start()
+        h_in.start()
+        try:
+            def send_from(src_ip, port, sender, raw_msg):
+                cli = RawSMTPClient(port, source_address=(src_ip, 0))
+                try:
+                    self.assertEqual(cli.read_reply()[0], 220)
+                    self.assertEqual(cli.cmd("EHLO mta.test")[0], 250)
+                    self.assertEqual(cli.cmd(f"MAIL FROM:<{sender}>")[0], 250)
+                    self.assertEqual(cli.cmd("RCPT TO:<dest@dest.test>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    cli.send_raw(raw_msg + "\r\n.\r\n")
+                    self.assertEqual(cli.read_reply()[0], 250)
+                    cli.cmd("QUIT")
+                finally:
+                    cli.close()
+
+            def mk_msg(domain, tag):
+                return (
+                    f"From: user@{domain}\r\n"
+                    f"To: dest@dest.test\r\n"
+                    f"Subject: {tag}\r\n"
+                    f"Message-ID: <{tag}@{domain}>\r\n\r\n"
+                    f"Body for {tag}"
+                )
+
+            # 1. IP/CIDR restriction (127.0.0.20/31 -> allows .20 and .21 only)
+            for allowed_ip in ("127.0.0.20", "127.0.0.21"):
+                send_from(allowed_ip, p_out, "u@iponly.test", mk_msg("iponly.test", f"ok-{allowed_ip}"))
+                raw = be_out.messages[-1]["raw"].decode("utf-8")
+                self.assertIn("DKIM-Signature:", raw, f"Expected signing for {allowed_ip}")
+                self.assertIn("d=iponly.test", raw)
+                send_from("127.0.0.1", p_in, "u@iponly.test", raw.rstrip("\r\n"))
+                self.assertIn("X-DKIM: pass\r\n", be_in.messages[-1]["raw"].decode("utf-8"))
+
+            for denied_ip in ("127.0.0.10", "127.0.0.15", "127.0.0.22"):
+                send_from(denied_ip, p_out, "u@iponly.test", mk_msg("iponly.test", f"deny-{denied_ip}"))
+                raw = be_out.messages[-1]["raw"].decode("utf-8")
+                self.assertNotIn("DKIM-Signature:", raw, f"Must NOT sign for unauthorized IP {denied_ip}")
+
+            # 2. PTR + FCrDNS restriction (works even with rdns_lookup=0!)
+            # 2a. Valid exact FCrDNS (127.0.0.10 -> mta1.good-mta.test -> 127.0.0.10) -> SIGNED
+            send_from("127.0.0.10", p_out, "u@ptronly.test", mk_msg("ptronly.test", "exact-ptr"))
+            raw = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("DKIM-Signature:", raw)
+            self.assertIn("d=ptronly.test", raw)
+            send_from("127.0.0.1", p_in, "u@ptronly.test", raw.rstrip("\r\n"))
+            self.assertIn("X-DKIM: pass\r\n", be_in.messages[-1]["raw"].decode("utf-8"))
+
+            # 2b. Valid wildcard suffix FCrDNS (127.0.0.14 -> relay2.pool.good-mta.test -> 127.0.0.14) -> SIGNED
+            send_from("127.0.0.14", p_out, "u@ptronly.test", mk_msg("ptronly.test", "wild-ptr"))
+            raw = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("DKIM-Signature:", raw)
+            self.assertIn("d=ptronly.test", raw)
+
+            # 2c. FORGED PTR (127.0.0.11 -> mta1.good-mta.test -> A 127.0.0.10 != 127.0.0.11) -> MUST NOT SIGN!
+            send_from("127.0.0.11", p_out, "u@ptronly.test", mk_msg("ptronly.test", "forged-ptr"))
+            raw = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertNotIn("DKIM-Signature:", raw, "MUST NOT sign forged PTR sender!")
+
+            # 2d. Missing PTR (127.0.0.12), non-allowlisted PTR (127.0.0.15), SERVFAIL PTR (127.0.0.16),
+            #     and global IP 127.0.0.20 (must NOT leak into ptronly.test!) -> MUST NOT SIGN!
+            for denied_ip, label in (
+                ("127.0.0.12", "no-ptr"),
+                ("127.0.0.15", "unallowed-ptr"),
+                ("127.0.0.16", "servfail-ptr"),
+                ("127.0.0.20", "global-ip-no-leak"),
+            ):
+                send_from(denied_ip, p_out, "u@ptronly.test", mk_msg("ptronly.test", label))
+                raw = be_out.messages[-1]["raw"].decode("utf-8")
+                self.assertNotIn("DKIM-Signature:", raw, f"Must NOT sign ptronly.test for {label} ({denied_ip})")
+
+            # 3. Inherited global ACL (dkim_sign_ips="127.0.0.20" OR dkim_sign_ptrs="mta1.good-mta.test")
+            for allowed_ip, label in (("127.0.0.20", "inh-ip"), ("127.0.0.10", "inh-ptr")):
+                send_from(allowed_ip, p_out, "u@inherited.test", mk_msg("inherited.test", label))
+                raw = be_out.messages[-1]["raw"].decode("utf-8")
+                self.assertIn("DKIM-Signature:", raw, f"Expected inherited signing for {label}")
+            for denied_ip, label in (("127.0.0.11", "inh-forged"), ("127.0.0.21", "inh-other-ip"), ("127.0.0.14", "inh-other-ptr")):
+                send_from(denied_ip, p_out, "u@inherited.test", mk_msg("inherited.test", label))
+                raw = be_out.messages[-1]["raw"].decode("utf-8")
+                self.assertNotIn("DKIM-Signature:", raw, f"Must NOT sign inherited.test for {label}")
+
+            # 4. Per-domain override (sign_ips = 127.0.0.21 overrides BOTH global dkim_sign_ips & dkim_sign_ptrs)
+            send_from("127.0.0.21", p_out, "u@override.test", mk_msg("override.test", "ovr-ok"))
+            self.assertIn("DKIM-Signature:", be_out.messages[-1]["raw"].decode("utf-8"))
+            for denied_ip, label in (("127.0.0.20", "ovr-global-ip"), ("127.0.0.10", "ovr-global-ptr")):
+                send_from(denied_ip, p_out, "u@override.test", mk_msg("override.test", label))
+                self.assertNotIn("DKIM-Signature:", be_out.messages[-1]["raw"].decode("utf-8"),
+                                 f"Global sender ACL must NOT leak into overridden profile ({label})")
+        finally:
+            h_in.stop()
+            h_out.stop()
+            be_in.close()
+            be_out.close()
+
+    def test_03_invalid_sender_mta_config_rejected(self):
+        """Malformed dkim_sign_ips or dkim_sign_ptrs causes mopherd to fail config initialization."""
+        k_bad, _ = self._gen_rsa_key("badcfg")
+        be = RecordingBackendMTA(allow_xforward=False)
+        try:
+            for name, bad_line in (
+                ("bad_cidr", 'dkim_sign_ips = "10.0.0.0/99"\n'),
+                ("bad_ptr_wildcard", 'dkim_sign_ptrs = "*.example.org"\n'),
+                ("bad_ptr_dot", 'dkim_sign_ptrs = "."\n'),
+            ):
+                p = get_free_port()
+                conf_path = os.path.join(self.tmp.name, f"{name}.conf")
+                acl_path = os.path.join(self.tmp.name, f"{name}.acl")
+                ctrl_sock = os.path.join(self.tmp.name, f"{name}.ctl")
+                with open(acl_path, "w") as f:
+                    f.write("eom accept\n")
+                with open(conf_path, "w") as f:
+                    f.write(
+                        f'acl_path = "{acl_path}"\n'
+                        f'control_socket = "unix:{ctrl_sock}"\n'
+                        f'listen_socket = "inet:{p}@127.0.0.1"\n'
+                        f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+                        f'{bad_line}'
+                        f'dkim_sign = 1\n'
+                        f'dkim_domain = "bad.test"\n'
+                        f'dkim_selector = "s1"\n'
+                        f'dkim_key = "{k_bad}"\n'
+                    )
+                res = run_cmd([MOPHERD, "-f", "-c", conf_path], check=False)
+                self.assertNotEqual(res.returncode, 0, f"Expected startup failure for {name}")
+        finally:
+            be.close()
+
 
 class TestNativeRspamd(unittest.TestCase):
     """End-to-end tests for the native Rspamd (/checkv2) module."""
