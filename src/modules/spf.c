@@ -85,8 +85,8 @@ spf(proxy_stage_t stage, char *name, var_t *attrs)
 	return 0;
 }
 
-int
-spf_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_spf_init(void)
 {
 	char **k, **v, **s;
 
@@ -101,8 +101,8 @@ spf_init(void)
 	return 0;
 }
 
-void
-spf_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_spf_fini(void)
 {
 	return;
 }

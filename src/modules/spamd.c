@@ -530,8 +530,8 @@ error:
 }
 
 
-int
-spamd_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_spamd_init(void)
 {
 	char **p;
 	
@@ -547,8 +547,8 @@ spamd_init(void)
 	return 0;
 }
 
-void
-spamd_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_spamd_fini(void)
 {
 	sock_rr_clear(&spamd_srr);
 

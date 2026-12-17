@@ -11,7 +11,7 @@
 static dbt_driver_t dbt_driver;
 
 static int
-sakila_exec(MYSQL *conn, MYSQL_RES **result, char *cmd, int *tuples, int *affected)
+mopher_mysql_exec(MYSQL *conn, MYSQL_RES **result, char *cmd, int *tuples, int *affected)
 {
 	my_ulonglong aff;
 
@@ -21,7 +21,7 @@ sakila_exec(MYSQL *conn, MYSQL_RES **result, char *cmd, int *tuples, int *affect
 
 	if (mysql_query(conn, cmd))
 	{
-		log_error("sakila_exec: %s", mysql_error(conn));
+		log_error("mopher_mysql_exec: %s", mysql_error(conn));
 		goto error;
 	}
 
@@ -32,7 +32,7 @@ sakila_exec(MYSQL *conn, MYSQL_RES **result, char *cmd, int *tuples, int *affect
 	}
 	else if (mysql_field_count(conn) != 0)
 	{
-		log_error("sakila_exec: mysql_store_result: %s", mysql_error(conn));
+		log_error("mopher_mysql_exec: mysql_store_result: %s", mysql_error(conn));
 		goto error;
 	}
 
@@ -59,14 +59,14 @@ error:
 }
 
 static int
-sakila_open(dbt_t *dbt)
+mopher_mysql_open(dbt_t *dbt)
 {
 	MYSQL *conn = NULL;
 
 	conn = mysql_init(NULL);
 	if (conn == NULL)
 	{
-		log_error("sakila_open: mysql_init failed");
+		log_error("mopher_mysql_open: mysql_init failed");
 		goto error;
 	}
 
@@ -74,7 +74,7 @@ sakila_open(dbt_t *dbt)
 		dbt->dbt_pass, dbt->dbt_database, (unsigned int) dbt->dbt_port,
 		dbt->dbt_path, CLIENT_FOUND_ROWS))
 	{
-		log_error("sakila_open: mysql_real_connect: %s",
+		log_error("mopher_mysql_open: mysql_real_connect: %s",
 			mysql_error(conn));
 		goto error;
 	}
@@ -95,7 +95,7 @@ error:
 }
 
 static int
-sakila_esc_identifier(MYSQL *conn, char *buffer, int size, char *str)
+mopher_mysql_esc_identifier(MYSQL *conn, char *buffer, int size, char *str)
 {
 	int n;
 
@@ -108,14 +108,14 @@ sakila_esc_identifier(MYSQL *conn, char *buffer, int size, char *str)
 
 	if (strchr(str, '`'))
 	{
-		log_error("sakila_esc_identifier: bad character ` in str");
+		log_error("mopher_mysql_esc_identifier: bad character ` in str");
 		return -1;
 	}
 
 	n = snprintf(buffer, (size_t) size, "`%s`", str);
 	if (n < 0 || n >= size)
 	{
-		log_error("sakila_esc_identifier: buffer exhausted");
+		log_error("mopher_mysql_esc_identifier: buffer exhausted");
 		return -1;
 	}
 
@@ -123,7 +123,7 @@ sakila_esc_identifier(MYSQL *conn, char *buffer, int size, char *str)
 }
 
 static int
-sakila_esc_value(MYSQL *conn, char *buffer, int size, char *str)
+mopher_mysql_esc_value(MYSQL *conn, char *buffer, int size, char *str)
 {
 	size_t slen;
 	unsigned long esc_len;
@@ -137,7 +137,7 @@ sakila_esc_value(MYSQL *conn, char *buffer, int size, char *str)
 	/* mysql_real_escape_string can expand up to 2 * slen + 1 bytes, plus 2 quotes */
 	if (slen > ((size_t) size - 3) / 2)
 	{
-		log_error("sakila_esc_value: buffer exhausted");
+		log_error("mopher_mysql_esc_value: buffer exhausted");
 		return -1;
 	}
 
@@ -146,7 +146,7 @@ sakila_esc_value(MYSQL *conn, char *buffer, int size, char *str)
 	esc_len = mysql_real_escape_string(conn, buffer + 1, str, (unsigned long) slen);
 	if (esc_len == (unsigned long) -1 || esc_len + 3 > (size_t) size)
 	{
-		log_error("sakila_esc_value: mysql_real_escape_string failed");
+		log_error("mopher_mysql_esc_value: mysql_real_escape_string failed");
 		return -1;
 	}
 
@@ -157,7 +157,7 @@ sakila_esc_value(MYSQL *conn, char *buffer, int size, char *str)
 }
 
 static int
-sakila_table_exists(MYSQL *conn, char *table)
+mopher_mysql_table_exists(MYSQL *conn, char *table)
 {
 	MYSQL_RES *res = NULL;
 	char escaped[BUFLEN];
@@ -165,9 +165,9 @@ sakila_table_exists(MYSQL *conn, char *table)
 	int tuples, affected;
 	int n;
 
-	if (sakila_esc_value(conn, escaped, sizeof escaped, table))
+	if (mopher_mysql_esc_value(conn, escaped, sizeof escaped, table))
 	{
-		log_die(EX_SOFTWARE, "sakila_table_exists: sakila_esc_value failed");
+		log_die(EX_SOFTWARE, "mopher_mysql_table_exists: mopher_mysql_esc_value failed");
 	}
 
 	n = snprintf(query, sizeof query,
@@ -175,13 +175,13 @@ sakila_table_exists(MYSQL *conn, char *table)
 		"WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s", escaped);
 	if (n < 0 || (size_t) n >= sizeof query)
 	{
-		log_die(EX_SOFTWARE, "sakila_table_exists: buffer exhausted");
+		log_die(EX_SOFTWARE, "mopher_mysql_table_exists: buffer exhausted");
 	}
 
 	// Execute query and clear result. If we have a tuple, the table exists.
-	if (sakila_exec(conn, &res, query, &tuples, &affected))
+	if (mopher_mysql_exec(conn, &res, query, &tuples, &affected))
 	{
-		log_die(EX_SOFTWARE, "sakila_table_exists: sakila_exec failed");
+		log_die(EX_SOFTWARE, "mopher_mysql_table_exists: mopher_mysql_exec failed");
 	}
 	if (res)
 	{
@@ -192,7 +192,7 @@ sakila_table_exists(MYSQL *conn, char *table)
 }
 
 static MYSQL_ROW
-sakila_get_row(MYSQL *conn, MYSQL_RES *result, int nrow)
+mopher_mysql_get_row(MYSQL *conn, MYSQL_RES *result, int nrow)
 {
 	(void) conn;
 	(void) nrow;
@@ -200,7 +200,7 @@ sakila_get_row(MYSQL *conn, MYSQL_RES *result, int nrow)
 }
 
 static char *
-sakila_get_value(MYSQL *conn, MYSQL_ROW row, int nrow, int field)
+mopher_mysql_get_value(MYSQL *conn, MYSQL_ROW row, int nrow, int field)
 {
 	(void) conn;
 	(void) nrow;
@@ -208,7 +208,7 @@ sakila_get_value(MYSQL *conn, MYSQL_ROW row, int nrow, int field)
 }
 
 static void
-sakila_close(dbt_t *dbt)
+mopher_mysql_close(dbt_t *dbt)
 {
 	if (dbt->dbt_handle)
 	{
@@ -220,12 +220,12 @@ sakila_close(dbt_t *dbt)
 	return;
 }
 
-int
-sakila_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_mysql_init(void)
 {
 	dbt_driver.dd_name    = "mysql";
-	dbt_driver.dd_open    = (dbt_db_open_t) sakila_open;
-	dbt_driver.dd_close   = (dbt_db_close_t) sakila_close;
+	dbt_driver.dd_open    = (dbt_db_open_t) mopher_mysql_open;
+	dbt_driver.dd_close   = (dbt_db_close_t) mopher_mysql_close;
 	dbt_driver.dd_flags   = DBT_LOCK;
 
 	// SQL driver
@@ -235,13 +235,13 @@ sakila_init(void)
 	dbt_driver.dd_sql.sql_t_string       = "VARCHAR(255)";
 	dbt_driver.dd_sql.sql_t_text         = "TEXT";
 	dbt_driver.dd_sql.sql_t_addr         = "VARCHAR(46)";
-	dbt_driver.dd_sql.sql_esc_identifier = (sql_escape_t) sakila_esc_identifier;
-	dbt_driver.dd_sql.sql_esc_value      = (sql_escape_t) sakila_esc_value;
-	dbt_driver.dd_sql.sql_exec           = (sql_exec_t) sakila_exec;
-	dbt_driver.dd_sql.sql_table_exists   = (sql_table_exists_t) sakila_table_exists;
+	dbt_driver.dd_sql.sql_esc_identifier = (sql_escape_t) mopher_mysql_esc_identifier;
+	dbt_driver.dd_sql.sql_esc_value      = (sql_escape_t) mopher_mysql_esc_value;
+	dbt_driver.dd_sql.sql_exec           = (sql_exec_t) mopher_mysql_exec;
+	dbt_driver.dd_sql.sql_table_exists   = (sql_table_exists_t) mopher_mysql_table_exists;
 	dbt_driver.dd_sql.sql_free_result    = (sql_free_result_t) mysql_free_result;
-	dbt_driver.dd_sql.sql_get_row        = (sql_get_row_t) sakila_get_row;
-	dbt_driver.dd_sql.sql_get_value      = (sql_get_value_t) sakila_get_value;
+	dbt_driver.dd_sql.sql_get_row        = (sql_get_row_t) mopher_mysql_get_row;
+	dbt_driver.dd_sql.sql_get_value      = (sql_get_value_t) mopher_mysql_get_value;
 
 	dbt_driver_register(&dbt_driver);
 

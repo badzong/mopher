@@ -1549,37 +1549,37 @@ dbt_test_clear(void)
 int
 dbt_test_memdb_init(void)
 {
-	return dbt_test_init("test_memdb", "memdb.so", 0);
+	return dbt_test_init("test_memdb", "mopher_memdb.so", 0);
 }
 
 int
 dbt_test_bdb_init(void)
 {
-	return dbt_test_init("test_bdb", "bdb.so", 1);
+	return dbt_test_init("test_bdb", "mopher_bdb.so", 1);
 }
 
 int
-dbt_test_lite_init(void)
+dbt_test_sqlite3_init(void)
 {
-	return dbt_test_init("test_lite", "lite.so", 1);
+	return dbt_test_init("test_sqlite3", "mopher_sqlite3.so", 1);
 }
 
 int
 dbt_test_pgsql_init(void)
 {
-	return dbt_test_init("test_pgsql", "pgsql.so", 1);
+	return dbt_test_init("test_pgsql", "mopher_pgsql.so", 1);
 }
 
 int
 dbt_test_mysql_init(void)
 {
-	return dbt_test_init("test_mysql", "sakila.so", 1);
+	return dbt_test_init("test_mysql", "mopher_mysql.so", 1);
 }
 
 int
 dbt_test_mongodb_init(void)
 {
-	return dbt_test_init("test_mongodb", "mongodb.so", 1);
+	return dbt_test_init("test_mongodb", "mopher_mongodb.so", 1);
 }
 
 #endif

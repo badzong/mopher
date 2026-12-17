@@ -577,8 +577,8 @@ hitlist_register(char *name)
 	return 0;
 }
 
-int
-hitlist_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_hitlist_init(void)
 {
 	var_t *hitlist;
 	ht_t *config;
@@ -613,8 +613,8 @@ hitlist_init(void)
 	return 0;
 }
 
-void
-hitlist_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_hitlist_fini(void)
 {
 	if (hitlists != NULL)
 	{

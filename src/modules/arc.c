@@ -348,8 +348,8 @@ arc_eom_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	return 0;
 }
 
-int
-arc_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_arc_init(void)
 {
 	char **k, **v, **s;
 	VAR_INT_T *iv;
@@ -418,8 +418,8 @@ arc_init(void)
 	return 0;
 }
 
-void
-arc_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_arc_fini(void)
 {
 	if (arc_seal_key_pem != NULL) {
 		free(arc_seal_key_pem);

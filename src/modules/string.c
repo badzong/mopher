@@ -90,8 +90,8 @@ string_mailaddr(int argc, void **argv)
 }
 
 
-int
-string_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_string_init(void)
 {
 	acl_function_register("strlen", AF_SIMPLE,
 	    (acl_function_callback_t){ .fc_simple = string_strlen },

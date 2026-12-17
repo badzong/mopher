@@ -5,18 +5,18 @@
 #	built on `all'
 #	removed on `clean'
 #
-OUT_A+=			base.so
-OUT_A+=			clamav.so
-OUT_A+=			counter.so
-OUT_A+=			dblog.so
-OUT_A+=			dnsbl.so
-OUT_A+=			hitlist.so
-OUT_A+=			memdb.so
-OUT_A+=			p0f.so
-OUT_A+=			random.so
-OUT_A+=			rspamd.so
-OUT_A+=			spamd.so
-OUT_A+=			string.so
+OUT_A+=			mopher_base.so
+OUT_A+=			mopher_clamav.so
+OUT_A+=			mopher_counter.so
+OUT_A+=			mopher_dblog.so
+OUT_A+=			mopher_dnsbl.so
+OUT_A+=			mopher_hitlist.so
+OUT_A+=			mopher_memdb.so
+OUT_A+=			mopher_p0f.so
+OUT_A+=			mopher_random.so
+OUT_A+=			mopher_rspamd.so
+OUT_A+=			mopher_spamd.so
+OUT_A+=			mopher_string.so
 OUT_A+=			@MOD_SPF@
 OUT_A+=			@MOD_DKIM@
 OUT_A+=			@MOD_DMARC@
@@ -38,23 +38,21 @@ INST=			$(OUT_A:=.lib)
 #
 CFLAGS+=		-I@top_srcdir@
 CFLAGS+=		-I@top_srcdir@/src/include
-CFLAGS+=		-fPIC
-CFLAGS.bdb.so+=		@BDB_DB185_H@
-CFLAGS.mongodb.so+=	@MONGOC_CFLAGS@
-CFLAGS.geoip.so+=	@MAXMINDDB_CFLAGS@
+CFLAGS+=		-fPIC -fvisibility=hidden
+CFLAGS.mopher_bdb.so+=		@BDB_DB185_H@
+CFLAGS.mopher_mongodb.so+=	@MONGOC_CFLAGS@
+CFLAGS.mopher_geoip.so+=	@MAXMINDDB_CFLAGS@
 LDFLAGS+=		-shared
-LDFLAGS.bdb.so+=	@BDB_LIBS@
-LDFLAGS.sakila.so+=	-lmysqlclient
-LDFLAGS.pgsql.so+=	-lpq
-LDFLAGS.mongodb.so+=	@MONGOC_LIBS@
-LDFLAGS.lite.so+=	-lsqlite3
-LDFLAGS.geoip.so+=	@MAXMINDDB_LIBS@
+LDFLAGS.mopher_bdb.so+=		@BDB_LIBS@
+LDFLAGS.mopher_mysql.so+=	-lmysqlclient
+LDFLAGS.mopher_pgsql.so+=	-lpq
+LDFLAGS.mopher_mongodb.so+=	@MONGOC_LIBS@
+LDFLAGS.mopher_sqlite3.so+=	-lsqlite3
+LDFLAGS.mopher_geoip.so+=	@MAXMINDDB_LIBS@
 
 
 include @top_srcdir@/make/mk.common
 
 
-.SUFFIXES:
-.SUFFIXES:		.c .so
-.c.so:
+mopher_%.so: %.c
 	@CC@ $(CFLAGS) $(CFLAGS.$@) $< $(LDFLAGS) $(LDFLAGS.$@) -o $@

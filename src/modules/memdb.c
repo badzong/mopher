@@ -215,8 +215,8 @@ memdb_walk(dbt_t *dbt, dbt_db_callback_t callback)
 }
 
 
-int
-memdb_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_memdb_init(void)
 {
 	dbt_driver.dd_name	= "memdb";
 	dbt_driver.dd_open	= (dbt_db_open_t)	memdb_open;

@@ -389,8 +389,8 @@ exit:
 	return rcode;
 }
 
-int
-p0f_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_p0f_init(void)
 {
 	char **p;
 	VAR_INT_T *i;

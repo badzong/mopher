@@ -616,8 +616,8 @@ mongodb_expire(dbt_t *dbt)
 	return deleted;
 }
 
-int
-mongodb_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_mongodb_init(void)
 {
 	dbt_driver.dd_name	= "mongodb";
 	dbt_driver.dd_init	= mongodb_driver_init;

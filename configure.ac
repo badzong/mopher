@@ -109,8 +109,8 @@ fi
 
 LIBS="$LIBS -lssl -lcrypto"
 AC_DEFINE([WITH_OPENSSL])
-MOD_DKIM="dkim.so"
-MOD_ARC="arc.so"
+MOD_DKIM="mopher_dkim.so"
+MOD_ARC="mopher_arc.so"
 AC_SUBST([MOD_DKIM])
 AC_SUBST([MOD_ARC])
 AC_DEFINE([WITH_MOD_DKIM])
@@ -141,7 +141,7 @@ AS_IF(
 
 if test "$with_bdb" = "yes"
 then
-  MOD_DB_BDB="bdb.so"
+  MOD_DB_BDB="mopher_bdb.so"
   AC_SUBST([MOD_DB_BDB])
   AC_SUBST([BDB_LIBS])
   AC_SUBST([BDB_DB185_H])
@@ -161,7 +161,7 @@ AS_IF(
 
 if test "$with_sqlite3" = "yes"
 then
-  MOD_DB_SQLITE3="lite.so"
+  MOD_DB_SQLITE3="mopher_sqlite3.so"
   AC_SUBST([MOD_DB_SQLITE3])
   AC_DEFINE([WITH_MOD_SQLITE3])
   MOD_LIBS="$MOD_LIBS -lsqlite3"
@@ -180,7 +180,7 @@ AS_IF(
 
 if test "$with_pgsql" = "yes"
 then
-  MOD_DB_PGSQL="pgsql.so"
+  MOD_DB_PGSQL="mopher_pgsql.so"
   AC_SUBST([MOD_DB_PGSQL])
   AC_DEFINE([WITH_MOD_PGSQL])
   MOD_LIBS="$MOD_LIBS -lpq"
@@ -199,7 +199,7 @@ AS_IF(
 
 if test "$with_mysql" = "yes"
 then
-  MOD_DB_MYSQL="sakila.so"
+  MOD_DB_MYSQL="mopher_mysql.so"
   AC_SUBST([MOD_DB_MYSQL])
   AC_DEFINE([WITH_MOD_MYSQL])
   MOD_LIBS="$MOD_LIBS -lmysqlclient"
@@ -226,7 +226,7 @@ AS_IF(
 
 if test "$with_mongodb" = "yes"
 then
-  MOD_DB_MONGODB="mongodb.so"
+  MOD_DB_MONGODB="mopher_mongodb.so"
   AC_SUBST([MOD_DB_MONGODB])
   AC_SUBST([MONGOC_CFLAGS])
   AC_SUBST([MONGOC_LIBS])
@@ -236,8 +236,8 @@ fi
 
 
 # Built-in SPF and DMARC modules (RFC 7208 / RFC 7489, no external libspf2 required)
-MOD_SPF="spf.so"
-MOD_DMARC="dmarc.so"
+MOD_SPF="mopher_spf.so"
+MOD_DMARC="mopher_dmarc.so"
 AC_SUBST([MOD_SPF])
 AC_SUBST([MOD_DMARC])
 AC_DEFINE([WITH_MOD_SPF])
@@ -268,7 +268,7 @@ AS_IF(
 
 if test "$with_geoip" = "yes"
 then
-  MOD_GEOIP="geoip.so"
+  MOD_GEOIP="mopher_geoip.so"
   AC_SUBST([MOD_GEOIP])
   AC_SUBST([MAXMINDDB_CFLAGS])
   AC_SUBST([MAXMINDDB_LIBS])

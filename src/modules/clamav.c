@@ -231,8 +231,8 @@ error:
 }
 
 
-int
-clamav_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_clamav_init(void)
 {
 	if (sock_rr_init(&clamav_srr, "clamav_socket"))
 	{
@@ -245,8 +245,8 @@ clamav_init(void)
 	return 0;
 }
 
-void
-clamav_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_clamav_fini(void)
 {
 	sock_rr_clear(&clamav_srr);
 

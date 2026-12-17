@@ -93,7 +93,7 @@ int dbt_dump(char **dump, char *tablename);
 
 int dbt_test_memdb_init(void);
 int dbt_test_bdb_init(void);
-int dbt_test_lite_init(void);
+int dbt_test_sqlite3_init(void);
 int dbt_test_pgsql_init(void);
 int dbt_test_mysql_init(void);
 int dbt_test_mongodb_init(void);

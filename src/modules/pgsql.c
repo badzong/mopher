@@ -258,8 +258,8 @@ pgsql_close(dbt_t *dbt)
 	return;
 }
 
-int
-pgsql_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_pgsql_init(void)
 {
 	dbt_driver.dd_name    = "postgresql";
 	dbt_driver.dd_open    = (dbt_db_open_t) pgsql_open;

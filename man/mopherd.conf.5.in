@@ -334,12 +334,7 @@ driver and therefore lose all its content as soon as
 .Xr mopherd 8
 shuts down.
 .It Sy mysql Pq MySQL / MariaDB
-MySQL/MariaDB database management system (provided by loadable module
-.Pa sakila.so ;
-named to avoid colliding with MySQL's own
-.Pa mysql.so
-and
-.Fn mysql_init ).
+MySQL/MariaDB database management system.
 .It Sy pgsql Pq PostgreSQL
 PostgreSQL database management system.
 .It Sy sqlite3 Pq SQLite3
@@ -360,11 +355,15 @@ during its evaluation of
 .Xr mopherd.acl 5 .
 .Pp
 .Xr mopherd 8
-will load any module m in
+will load any module
+.Pa mopher_ Ns Ar m Ns Pa .so
+in
 .Em module_path
 if
 .Em modules[m]
-is either unset or set to 1 and it will skip m if
+is either unset or set to 1 and it will skip
+.Ar m
+if
 .Em modules[m]
 is set to 0.
 .Pp

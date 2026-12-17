@@ -108,13 +108,42 @@ module_load(char *file)
 	module_t *mod;
 	VAR_INT_T *load;
 	char key[256];
+	const char *cfg_key;
 
 	if (util_stripped_filename(key, sizeof key, file))
 	{
 		log_die(EX_SOFTWARE, "module_load: util_stripped_filename failed");
 	}
 
-	load = (VAR_INT_T *) cf_get_value(VT_INT, "modules", key, NULL);
+	if (strncmp(key, MODULE_PREFIX, MODULE_PREFIX_LEN) == 0 &&
+	    key[MODULE_PREFIX_LEN] != '\0')
+	{
+		cfg_key = key + MODULE_PREFIX_LEN;
+	}
+	else
+	{
+		cfg_key = key;
+	}
+
+	load = (VAR_INT_T *) cf_get_value(VT_INT, "modules", cfg_key, NULL);
+	if (load == NULL && strcmp(cfg_key, "mysql") == 0)
+	{
+		load = (VAR_INT_T *) cf_get_value(VT_INT, "modules", "sakila", NULL);
+		if (load != NULL)
+		{
+			log_warning("module_load: modules[sakila] is deprecated; "
+			    "use modules[mysql]");
+		}
+	}
+	else if (load == NULL && strcmp(cfg_key, "sqlite3") == 0)
+	{
+		load = (VAR_INT_T *) cf_get_value(VT_INT, "modules", "lite", NULL);
+		if (load != NULL)
+		{
+			log_warning("module_load: modules[lite] is deprecated; "
+			    "use modules[sqlite3]");
+		}
+	}
 	if (load != NULL)
 	{
 		if (!*load)
@@ -145,7 +174,7 @@ module_load(char *file)
 	/*
 	 * Open module
 	 */
-	mod->mod_handle = dlopen(file, RTLD_LAZY);
+	mod->mod_handle = dlopen(file, RTLD_LAZY | RTLD_LOCAL);
 	if (mod->mod_handle == NULL)
 	{
 		const char *err = dlerror();
@@ -190,7 +219,7 @@ module_glob(const char *path)
 	char **file;
 
 	memset(&pglob, 0, sizeof(pglob));
-	snprintf(pattern, sizeof(pattern), "%s/*.so", path);
+	snprintf(pattern, sizeof(pattern), "%s/%s*.so", path, MODULE_PREFIX);
 
 	/*
 	 * Glob path

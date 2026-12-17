@@ -261,8 +261,8 @@ mopher_header(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 }
 
 
-int
-base_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_base_init(void)
 {
 	char **k;
 	var_type_t *v;
@@ -303,8 +303,8 @@ base_init(void)
 	return 0;
 }
 
-void
-base_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_base_fini(void)
 {
 	pthread_mutex_lock(&mopher_header_mutex);
 	mopher_header_config = NULL;

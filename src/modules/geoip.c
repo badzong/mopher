@@ -131,8 +131,8 @@ geoip_query(proxy_stage_t stage, char *name, var_t *attrs)
 	return 0;
 }
 
-int
-geoip_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_geoip_init(void)
 {
 	char *path;
 	int status;
@@ -167,8 +167,8 @@ geoip_init(void)
 	return 0;
 }
 
-void
-geoip_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_geoip_fini(void)
 {
 	pthread_mutex_lock(&geoip_mutex);
 	if (geoip_loaded)

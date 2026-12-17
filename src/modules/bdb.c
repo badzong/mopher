@@ -249,8 +249,8 @@ bdb_sync(dbt_t *dbt)
 }
 
 
-int
-bdb_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_bdb_init(void)
 {
 	dbt_driver.dd_name = "bdb";
 	dbt_driver.dd_open = (dbt_db_open_t) bdb_open;

@@ -705,7 +705,7 @@ rspamd_parse_http_response(const char *raw, size_t raw_len, rspamd_result_t *res
 #ifndef RSPAMD_PARSER_ONLY
 
 /* =========================================================================
- * Mopher Module Integration (rspamd.so)
+ * Mopher Module Integration (mopher_rspamd.so)
  * ========================================================================= */
 
 static sock_rr_t rspamd_rr;
@@ -1055,8 +1055,8 @@ done:
 	return rc;
 }
 
-int
-rspamd_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_rspamd_init(void)
 {
 	char **s, **k, **v;
 	VAR_INT_T *iv;
@@ -1087,8 +1087,8 @@ rspamd_init(void)
 	return 0;
 }
 
-void
-rspamd_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_rspamd_fini(void)
 {
 	if (rspamd_rr_init) {
 		sock_rr_clear(&rspamd_rr);

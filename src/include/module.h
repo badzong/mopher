@@ -1,6 +1,15 @@
 #ifndef _MODULES_H_
 #define _MODULES_H_
 
+#define MODULE_PREFIX     "mopher_"
+#define MODULE_PREFIX_LEN 7
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MOPHER_MODULE_EXPORT __attribute__((visibility("default")))
+#else
+#define MOPHER_MODULE_EXPORT
+#endif
+
 typedef int (*module_init_t)(void);
 typedef void (*module_fini_t)(void);
 

@@ -40,4 +40,4 @@ FROM build AS test
 
 RUN cp /etc/mopher/mopherd.conf.example /etc/mopher/mopherd.conf
 
-CMD ["/bin/sh", "-c", "set -e && /usr/sbin/mopherd -T hash.c ht.c ll.c sht.c var.c util.c vp.c msgmod.c msgbuf.c smtp_proto.c tls.c proxy.c regdom.c auth.c exp.c sql.c base64.c blob.c sock.c watchdog.c memdb.c bdb.c lite.c && python3 /src/tests/integration_test.py --valgrind && python3 /src/tests/e2e_proxy_test.py --valgrind"]
+CMD ["/bin/sh", "-c", "set -e && /usr/sbin/mopherd -T hash.c ht.c ll.c sht.c var.c util.c vp.c msgmod.c msgbuf.c smtp_proto.c tls.c proxy.c regdom.c auth.c exp.c sql.c base64.c blob.c sock.c watchdog.c memdb.c bdb.c sqlite3.c && python3 /src/tests/integration_test.py --valgrind && python3 /src/tests/e2e_proxy_test.py --valgrind"]

@@ -307,8 +307,8 @@ error:
 }
 
 
-int
-dnsbl_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_dnsbl_init(void)
 {
 	var_t *dnsbl;
 	ht_t *config;
@@ -358,8 +358,8 @@ dnsbl_init(void)
 }
 
 
-void
-dnsbl_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_dnsbl_fini(void)
 {
 	if (dnsbl_table != NULL)
 	{

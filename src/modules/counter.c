@@ -417,8 +417,8 @@ counter_update(proxy_stage_t stage, acl_action_type_t action, var_t *mailspec)
 }
 
 
-int
-counter_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_counter_init(void)
 {
 	var_t *relay_scheme;
 	var_t *origin_scheme;

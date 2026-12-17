@@ -33,8 +33,8 @@ random_number(int argc, void **argv)
 	return var_create(VT_INT, NULL, &r, VF_COPY | VF_EXP_FREE);
 }
 
-int
-random_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_random_init(void)
 {
 	struct timespec now;
 

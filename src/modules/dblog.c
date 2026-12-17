@@ -94,8 +94,8 @@ error:
 }
 
 
-int
-dblog_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_dblog_init(void)
 {
 	var_t *scheme;
 

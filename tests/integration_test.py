@@ -563,19 +563,25 @@ def check_binary_hardening():
     assert "libidn2.so" in ldd_mopherd, f"libidn2 not linked:\n{ldd_mopherd}"
     assert "libidn.so" not in ldd_mopherd, f"Legacy libidn still linked:\n{ldd_mopherd}"
 
-    geoip_so = os.path.join(MODULE_DIR, "geoip.so")
+    geoip_so = os.path.join(MODULE_DIR, "mopher_geoip.so")
     ldd_geoip = run_cmd(["ldd", geoip_so]).stdout
-    assert "libmaxminddb.so" in ldd_geoip, f"geoip.so not linked against libmaxminddb:\n{ldd_geoip}"
+    assert "libmaxminddb.so" in ldd_geoip, f"mopher_geoip.so not linked against libmaxminddb:\n{ldd_geoip}"
 
     expected_mods = [
-        "base.so", "clamav.so", "counter.so", "dblog.so", "dnsbl.so",
-        "hitlist.so", "memdb.so", "p0f.so", "random.so", "rspamd.so", "spamd.so",
-        "string.so", "spf.so", "dkim.so", "dmarc.so", "arc.so",
-        "bdb.so", "sakila.so", "pgsql.so", "mongodb.so", "lite.so", "geoip.so",
+        "mopher_base.so", "mopher_clamav.so", "mopher_counter.so", "mopher_dblog.so",
+        "mopher_dnsbl.so", "mopher_hitlist.so", "mopher_memdb.so", "mopher_p0f.so",
+        "mopher_random.so", "mopher_rspamd.so", "mopher_spamd.so", "mopher_string.so",
+        "mopher_spf.so", "mopher_dkim.so", "mopher_dmarc.so", "mopher_arc.so",
+        "mopher_bdb.so", "mopher_mysql.so", "mopher_pgsql.so", "mopher_mongodb.so",
+        "mopher_sqlite3.so", "mopher_geoip.so",
     ]
     for mod in expected_mods:
         path = os.path.join(MODULE_DIR, mod)
         assert os.path.isfile(path), f"Missing compiled module: {path}"
+    installed_sos = sorted(f for f in os.listdir(MODULE_DIR) if f.endswith(".so"))
+    assert installed_sos == sorted(expected_mods), (
+        f"Unexpected .so files in {MODULE_DIR}: {installed_sos}"
+    )
     log(f"Hardening, libmilter removal, libssl linkage & {len(expected_mods)} modules verified.")
 
 

@@ -178,8 +178,8 @@ dmarc_cb(proxy_stage_t stage, char *name, var_t *attrs)
 	return 0;
 }
 
-int
-dmarc_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_dmarc_init(void)
 {
 	char **k, **v, **s;
 
@@ -195,8 +195,8 @@ dmarc_init(void)
 	return 0;
 }
 
-void
-dmarc_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_dmarc_fini(void)
 {
 	return;
 }

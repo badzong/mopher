@@ -836,8 +836,8 @@ dkim_sign_update(proxy_stage_t stage, acl_action_type_t at, var_t *mailspec)
 	return rc;
 }
 
-int
-dkim_init(void)
+MOPHER_MODULE_EXPORT int
+mopher_dkim_init(void)
 {
 	char **k, **v, **s;
 	VAR_INT_T *iv;
@@ -889,8 +889,8 @@ dkim_init(void)
 	return 0;
 }
 
-void
-dkim_fini(void)
+MOPHER_MODULE_EXPORT void
+mopher_dkim_fini(void)
 {
 	pthread_rwlock_wrlock(&dkim_lock);
 	dkim_entries_free(dkim_domain_entries);
