@@ -1,5 +1,6 @@
 %{
 
+#include <limits.h>
 #include <stdio.h>
 #include "mopher.h"
 
@@ -9,6 +10,14 @@ static void
 acl_error(const char *msg)
 {
 	acl_parser_error("%s", msg);
+}
+
+static long
+acl_scale_int(long val, long mult)
+{
+	if (val > LONG_MAX / mult || val < LONG_MIN / mult)
+		acl_parser_error("integer overflow");
+	return val * mult;
 }
 
 %}
@@ -189,12 +198,12 @@ constant	: STRING		{ $$ = exp_constant(VT_STRING, $1, VF_REF); }
 		;
 
 number		: INTEGER 's'		{ $$ = $1; }
-		| INTEGER 'm'		{ $$ = $1 * 60; }
-		| INTEGER 'h'		{ $$ = $1 * 60 * 60; }
-		| INTEGER 'd'		{ $$ = $1 * 60 * 60 * 24; }
+		| INTEGER 'm'		{ $$ = acl_scale_int($1, 60L); }
+		| INTEGER 'h'		{ $$ = acl_scale_int($1, 3600L); }
+		| INTEGER 'd'		{ $$ = acl_scale_int($1, 86400L); }
 		| INTEGER 'B'		{ $$ = $1; }
-		| INTEGER 'K'		{ $$ = $1 * 1024; }
-		| INTEGER 'M'		{ $$ = $1 * 1024L * 1024L; }
-		| INTEGER 'G'		{ $$ = $1 * 1024L * 1024L * 1024L; }
-		| INTEGER 
+		| INTEGER 'K'		{ $$ = acl_scale_int($1, 1024L); }
+		| INTEGER 'M'		{ $$ = acl_scale_int($1, 1024L * 1024L); }
+		| INTEGER 'G'		{ $$ = acl_scale_int($1, 1024L * 1024L * 1024L); }
+		| INTEGER
 		;

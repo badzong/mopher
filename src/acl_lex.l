@@ -47,7 +47,7 @@ or		\|\|
 nr		!~
 
 op		[-+*/!()<>=,~%?:]
-multiplier	[smhdwMy]
+multiplier	[smhdBKMG]
 cbr		[{}]
 
 id		[a-zA-Z_][a-zA-Z0-9_-]*

@@ -51,6 +51,8 @@ multiply by 60
 multiply by 3600
 .It d[ay]
 multiply by 86400
+.It B[yte]
+multiply by 1
 .It K[ibi]
 multiply by 1024
 .It M[ebi]

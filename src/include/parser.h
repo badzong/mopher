@@ -40,6 +40,7 @@ void parser_error(parser_t *p, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3), noreturn))
 #endif
 	;
+int parser_parse_int(const char *token, long *out);
 int parser_tok_int(int r, long *i, const char *token);
 int parser_tok_float(int r, double *d, const char *token);
 int parser_tok_addr(int r, struct sockaddr_storage **ss, const char *token);

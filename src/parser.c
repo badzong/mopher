@@ -1,6 +1,7 @@
 #include <config.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -213,12 +214,57 @@ parser_error(parser_t *p, const char *fmt, ...)
 }
 
 int
-parser_tok_int(int r, long *i, const char *token)
+parser_parse_int(const char *token, long *out)
 {
 	char *endptr = NULL;
+	long val, mult = 1;
+
+	if (token == NULL || out == NULL || *token == '\0')
+	{
+		return -1;
+	}
+
 	errno = 0;
-	*i = strtol(token, &endptr, 10);
-	if (errno != 0 || endptr == token || *endptr != '\0')
+	val = strtol(token, &endptr, 10);
+	if (errno != 0 || endptr == token)
+	{
+		return -1;
+	}
+
+	if (*endptr != '\0')
+	{
+		if (endptr[1] != '\0')
+		{
+			return -1;
+		}
+		switch (*endptr)
+		{
+		case 's': mult = 1L; break;
+		case 'm': mult = 60L; break;
+		case 'h': mult = 3600L; break;
+		case 'd': mult = 86400L; break;
+		case 'B': mult = 1L; break;
+		case 'K': mult = 1024L; break;
+		case 'M': mult = 1024L * 1024L; break;
+		case 'G': mult = 1024L * 1024L * 1024L; break;
+		default:
+			return -1;
+		}
+	}
+
+	if (val > LONG_MAX / mult || val < LONG_MIN / mult)
+	{
+		return -1;
+	}
+
+	*out = val * mult;
+	return 0;
+}
+
+int
+parser_tok_int(int r, long *i, const char *token)
+{
+	if (parser_parse_int(token, i) != 0)
 	{
 		log_die(EX_CONFIG, "parser_tok_int: invalid integer '%s'", token);
 	}

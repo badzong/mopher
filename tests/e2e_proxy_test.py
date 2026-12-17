@@ -4681,6 +4681,86 @@ class TestNativeRspamd(unittest.TestCase):
             rspamd.close()
 
 
+class TestConfigAndACLSuffixes(unittest.TestCase):
+    """Verify integer suffixes (s, m, h, d, B, K, M, G) in mopherd.conf and mopherd.acl."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_suffix_")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_01_conf_and_acl_integer_suffixes(self):
+        """mopherd -C and live proxy accept 50M, 200K, 12h, 1d, 2G, 512B, etc. and reject bad/overflow suffixes."""
+        be = RecordingBackendMTA(allow_xforward=False)
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "suffix_ok",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'message_max_size = 50M\n'
+            f'message_memory_limit = 512K\n'
+            f'header_max_size = 1M\n'
+            f'smtp_max_line_length = 8192B\n'
+            f'smtp_timeout = 60s\n'
+            f'smtp_session_timeout = 10m\n'
+            f'greylist_deadline = 1d\n'
+            f'greylist_visa = 30d\n'
+            f'counter_expire_low = 12h\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n',
+            'eom 50M == 52428800 && 200K == 204800 && 2G == 2147483648 && '
+            '512B == 512 && 10s == 10 && 5m == 300 && 12h == 43200 && 1d == 86400 '
+            'add header "X-Suffix-OK" value "yes"\n'
+            'eom accept\n',
+            listen_port=p, rdns_lookup=0,
+        )
+
+        # 1. mopherd -C syntax check passes with all documented suffixes
+        chk = run_cmd([MOPHERD, "-C", "-c", h.conf_path], check=False)
+        self.assertEqual(chk.returncode, 0, f"mopherd -C failed:\n{chk.stdout}\n{chk.stderr}")
+
+        # 2. Live proxy advertises SIZE 52428800 (50M) and evaluates ACL suffixes accurately
+        h.start()
+        try:
+            cli = RawSMTPClient(p)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                code, lines = cli.cmd("EHLO suffix.test")
+                self.assertEqual(code, 250)
+                ehlo_text = "\n".join(lines)
+                self.assertIn("SIZE 52428800", ehlo_text, f"Expected SIZE 52428800 in EHLO:\n{ehlo_text}")
+                self.assertEqual(cli.cmd("MAIL FROM:<a@suffix.test>")[0], 250)
+                self.assertEqual(cli.cmd("RCPT TO:<b@dest.test>")[0], 250)
+                self.assertEqual(cli.cmd("DATA")[0], 354)
+                cli.send_raw("From: a@suffix.test\r\nSubject: Suffix\r\n\r\nHello\r\n.\r\n")
+                self.assertEqual(cli.read_reply()[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+            raw = be.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-Suffix-OK: yes\r\n", raw)
+
+            # 3. Negative checks: invalid suffix and integer overflow rejected by mopherd -C
+            for name, bad_line in (
+                ("bad_suffix_X", "message_max_size = 50X\n"),
+                ("bad_suffix_MB", "message_max_size = 50MB\n"),
+                ("bad_overflow", "message_max_size = 9999999999999G\n"),
+            ):
+                bad_conf = os.path.join(self.tmp.name, f"{name}.conf")
+                with open(bad_conf, "w") as f:
+                    f.write(
+                        f'acl_path = "{h.acl_path}"\n'
+                        f'control_socket = "unix:{self.tmp.name}/{name}.ctl"\n'
+                        f'{bad_line}'
+                    )
+                res = run_cmd([MOPHERD, "-C", "-c", bad_conf], check=False)
+                self.assertNotEqual(res.returncode, 0, f"Expected mopherd -C failure for {name}")
+        finally:
+            h.stop()
+            be.close()
+
+
 def main():
     global ENABLE_VALGRIND
     parser = argparse.ArgumentParser(description="Two-sided Python E2E test suite for mopherd SMTP proxy")

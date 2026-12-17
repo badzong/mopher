@@ -1927,6 +1927,28 @@ exp_test(int n)
 		var_delete(ms);
 	}
 
+	// Integer suffix parsing (s, m, h, d, B, K, M, G) & overflow rejection
+	{
+		long v = 0;
+		TEST_ASSERT(parser_parse_int("0", &v) == 0 && v == 0);
+		TEST_ASSERT(parser_parse_int("42", &v) == 0 && v == 42);
+		TEST_ASSERT(parser_parse_int("-10", &v) == 0 && v == -10);
+		TEST_ASSERT(parser_parse_int("10s", &v) == 0 && v == 10L);
+		TEST_ASSERT(parser_parse_int("5m", &v) == 0 && v == 300L);
+		TEST_ASSERT(parser_parse_int("12h", &v) == 0 && v == 43200L);
+		TEST_ASSERT(parser_parse_int("30d", &v) == 0 && v == 2592000L);
+		TEST_ASSERT(parser_parse_int("512B", &v) == 0 && v == 512L);
+		TEST_ASSERT(parser_parse_int("200K", &v) == 0 && v == 204800L);
+		TEST_ASSERT(parser_parse_int("50M", &v) == 0 && v == 52428800L);
+		TEST_ASSERT(parser_parse_int("2G", &v) == 0 && v == 2147483648L);
+		TEST_ASSERT(parser_parse_int("-4K", &v) == 0 && v == -4096L);
+		TEST_ASSERT(parser_parse_int("", &v) != 0);
+		TEST_ASSERT(parser_parse_int("50X", &v) != 0);
+		TEST_ASSERT(parser_parse_int("50MB", &v) != 0);
+		TEST_ASSERT(parser_parse_int("50k", &v) != 0);
+		TEST_ASSERT(parser_parse_int("9999999999999G", &v) != 0);
+	}
+
 	return;
 }
 

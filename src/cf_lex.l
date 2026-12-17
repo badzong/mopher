@@ -5,7 +5,7 @@
 
 include		include
 id		[a-zA-Z][a-zA-Z0-9_-]+
-integer		[+-]?[0-9]+
+integer		[+-]?[0-9]+[smhdBKMG]?
 float		[+-]?[0-9]+\.[0-9]+
 string		\"[^\"]*\"
 ip4		[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}
@@ -35,7 +35,9 @@ comment		#.*$
 			VAR_INT_T i;
 			var_t *v;
 
-			i = atol(cf_text);
+			if (parser_parse_int(cf_text, &i) != 0) {
+				cf_parser_error("invalid integer '%s'", cf_text);
+			}
 			if ((v = var_create(VT_INT, NULL, &i, VF_COPYDATA))
 			    == NULL) {
 				log_die(EX_CONFIG, "cf_lex.l: var_create failed");
