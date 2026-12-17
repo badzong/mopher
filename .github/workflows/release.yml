@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'mopher-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. mopher-0.7.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:bookworm-slim
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            autoconf \
+            automake \
+            ca-certificates \
+            git \
+            make
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Build source tarball
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#mopher-}"
+          DIST=mopher VERSION="${VERSION}" make configure
+          mkdir -p release-src
+          mkdir -p "mopher-${VERSION}"
+          cp -PRp CHANGES LICENSE Makefile README config config.h.in configure \
+            configure.ac contrib debian make doc src "mopher-${VERSION}/"
+          tar czf "release-src/mopher-${VERSION}.tar.gz" "mopher-${VERSION}"
+          rm -rf "mopher-${VERSION}"
+          ls -lh release-src/
+
+      - name: Upload source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-source
+          path: release-src/*.tar.gz
+
+  build:
+    name: Build Debian & binaries (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: debian:bookworm-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            autoconf \
+            automake \
+            bison \
+            build-essential \
+            ca-certificates \
+            debhelper \
+            default-libmysqlclient-dev \
+            dpkg-dev \
+            fakeroot \
+            flex \
+            git \
+            libdb-dev \
+            libidn2-dev \
+            libmariadb-dev-compat \
+            libmaxminddb-dev \
+            libmongoc-dev \
+            libpq-dev \
+            libsqlite3-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Build Debian package and binary tarball
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#mopher-}"
+          ARCH="${{ matrix.arch }}"
+
+          DEB_BUILD_OPTIONS=noddebs dpkg-buildpackage -us -uc -b
+
+          mkdir -p release-out
+          cp -v ../mopher_"${VERSION}"-*_"${ARCH}".deb release-out/
+
+          # Package the staged install tree (mopherd, mopherctl, mopher_*.so,
+          # systemd units, man pages, config templates) as a binary tarball.
+          STAGE="mopher-${VERSION}-linux-${ARCH}"
+          mkdir -p "${STAGE}"
+          cp -PRp debian/mopher/usr debian/mopher/etc "${STAGE}/"
+          cp -p README LICENSE CHANGES "${STAGE}/"
+          tar czf "release-out/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "${STAGE}"
+
+          # Smoke-check built package and binaries
+          dpkg-deb --info release-out/mopher_*_"${ARCH}".deb
+          dpkg-deb --contents release-out/mopher_*_"${ARCH}".deb
+          ./debian/mopher/usr/sbin/mopherd -v
+          ls -lh release-out/
+
+      - name: Upload ${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            release-out/*.deb
+            release-out/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and release notes
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#mopher-}"
+          (
+            cd release-assets
+            sha256sum mopher-*.tar.gz mopher_*.deb > SHA256SUMS
+            cat SHA256SUMS
+          )
+          awk -v ver="Version ${VERSION}" '
+            $0 == ver { found=1; print; next }
+            found && /^Version / { exit }
+            found { print }
+          ' CHANGES > release-notes.txt
+          if [ ! -s release-notes.txt ]; then
+            echo "Mopher ${VERSION}" > release-notes.txt
+          fi
+          cat release-notes.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#mopher-}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "Mopher ${VERSION}" \
+              --notes-file release-notes.txt
+          fi

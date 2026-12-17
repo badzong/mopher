@@ -1,5 +1,34 @@
 Recent changes to mopher's source.
 
+Version 0.7.0
+17.12.2026
+    Replaced libmilter with a standalone multi-threaded before-queue
+        SMTP/SMTPS proxy with OpenSSL TLS termination, lazy backend
+        recipient validation, per-domain backend routing, HAProxy PROXY
+        v1 / Postfix XFORWARD handoff, and RAM-to-disk message spilling.
+    Added zero-downtime SIGHUP and `mopherctl reload` support for TLS
+        certificates/keys and DKIM signing keys.
+    Added built-in SPF (RFC 7208), DKIM (RFC 6376/8463, verification plus
+        per-domain and dual RSA/Ed25519 signing with sender IP/CIDR and
+        FCrDNS-validated PTR restrictions), DMARC (RFC 7489), ARC
+        (RFC 8617), and Authentication-Results (RFC 8601) modules.
+    Added native Rspamd (/checkv2 HTTP) scanner module and MongoDB
+        database driver.
+    Migrated GeoIP module from legacy libGeoIP to MaxMind DB
+        (libmaxminddb / GeoLite2) and punycode to libidn2; updated Mozilla
+        Public Suffix List.
+    Prefixed all loadable modules as `mopher_<name>.so` and renamed
+        `sakila`/`lite` database drivers to `mysql`/`sqlite3`.
+    Removed deprecated p0f module; reorganized documentation into
+        `doc/man/` and `doc/markdown/`.
+    Normalized syslog severity levels codebase-wide (default `log_level`
+        and `acl_log_level` set to `LOG_INFO`, operational logs moved off
+        `LOG_ERR`, wired `log_level` directive in `mopherd.conf`).
+    Added Debian packaging (`debian/`), hardened systemd service units,
+        ELF/linker hardening, ClamAV/signal/integer-overflow security
+        fixes, and comprehensive C, Valgrind/Helgrind, ASan+UBSan,
+        integration, and E2E test suites.
+
 Version 0.6.0
 19.05.2015
     This release contains many new features and a variety of

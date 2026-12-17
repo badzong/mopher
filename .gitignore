@@ -72,3 +72,5 @@ doc/man/mopherctl.8
 doc/man/mopherd.8
 doc/man/mopherd.acl.5
 doc/man/mopherd.conf.5
+dist/
+tests/__pycache__/

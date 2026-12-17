@@ -3,7 +3,13 @@ mopher (0.7.0-1) unstable; urgency=medium
   * Standalone multi-threaded before-queue SMTP/SMTPS proxy with OpenSSL TLS
     termination, zero-downtime SIGHUP/mopherctl certificate and key reload,
     per-domain backend routing, SPF/DKIM (per-domain + dual RSA/Ed25519
-    signing)/DMARC/ARC, native Rspamd /checkv2 scanner module, and hardened
-    systemd service units.
+    signing with IP/CIDR and FCrDNS PTR restrictions)/DMARC/ARC, native Rspamd
+    /checkv2 scanner module, GeoIP2 (libmaxminddb), and hardened systemd
+    service units.
+  * Prefix loadable modules as mopher_<name>.so, rename sakila/lite to
+    mysql/sqlite3, and remove p0f.
+  * Normalize syslog severity levels (default log_level and acl_log_level to
+    LOG_INFO, wire up log_level in mopherd.conf, reserve LOG_ERR for errors).
+  * ELF/linker hardening and ClamAV/signal/overflow security fixes.
 
- -- Manuel Badzong <manuel@badzong.com>  Wed, 16 Dec 2026 22:00:00 +0100
+ -- Manuel Badzong <manuel@badzong.com>  Thu, 17 Dec 2026 15:00:00 +0100
