@@ -113,7 +113,7 @@ The truth table for `!` (NOT) and any expression *A*:
 
 The truth table for `&&` (AND), `||` (OR) and any expression *A* and *B*:
 
-| **A** | **B** | **A && B** | **A || B** |
+| **A** | **B** | **A && B** | **A \|\| B** |
 | --- | --- | --- | --- |
 | false | false | false | false |
 | false | null | false | null |
