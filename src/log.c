@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <syslog.h>
 #include <string.h>
+#include <time.h>
 
 #include <mopher.h>
 
@@ -27,6 +28,12 @@ log_init(const char *name, int level, int use_syslog, int foreground)
 	{
 		return;
 	}
+
+	/*
+	 * Initialize timezone state once on the main thread before worker
+	 * threads invoke syslog().
+	 */
+	tzset();
 
 	option = foreground ? LOG_PID | LOG_PERROR : LOG_PID;
 	openlog(name, option, LOG_MAIL);

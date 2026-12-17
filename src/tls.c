@@ -500,8 +500,31 @@ tls_conn_readline(tls_conn_t *tc, char *buf, size_t buf_size,
 				return TLS_LINE_BADCRLF;
 			}
 
-			if (len + 1 >= buf_size)
-				return TLS_LINE_TOOLONG;
+			if (len + 1 >= buf_size) {
+				/*
+				 * Drain the remainder of the oversized line up
+				 * to '\n' (bounded) so the trailing fragment
+				 * cannot be parsed as a separate SMTP command.
+				 */
+				size_t drained = 1;
+				const size_t max_drain = 65536;
+
+				buf[0] = '\0';
+				if (out_len)
+					*out_len = 0;
+
+				for (;;) {
+					while (tc->tc_rpos < tc->tc_rlen) {
+						char dc = tc->tc_rbuf[tc->tc_rpos++];
+						if (dc == '\n')
+							return TLS_LINE_TOOLONG;
+						if (++drained > max_drain)
+							return TLS_LINE_ERR;
+					}
+					if (tls_conn_fill(tc) <= 0)
+						return TLS_LINE_ERR;
+				}
+			}
 
 			buf[len++] = c;
 		}

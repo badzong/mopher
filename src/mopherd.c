@@ -6,9 +6,14 @@
 #include <unistd.h>
 #include <libgen.h>
 
+#ifdef WITH_OPENSSL
+#include <openssl/ssl.h>
+#endif
+
 #include <mopher.h>
 
 static char *mopherd_pidfile;
+static int mopherd_cleaned;
 
 static int
 mopherd_test(int arg_index, int argc, char **argv)
@@ -28,6 +33,12 @@ mopherd_test(int arg_index, int argc, char **argv)
 void
 mopherd_cleanup(void)
 {
+	if (mopherd_cleaned)
+	{
+		return;
+	}
+	mopherd_cleaned = 1;
+
 	proxy_clear();
 
 	/*
@@ -122,6 +133,15 @@ main(int argc, char **argv)
 		util_daemonize();
 	}
 
+#ifdef WITH_OPENSSL
+	/*
+	 * Initialize OpenSSL before registering mopherd_cleanup() so that
+	 * OpenSSL's OPENSSL_cleanup() atexit handler runs after our threads
+	 * have exited and called OPENSSL_thread_stop().
+	 */
+	OPENSSL_init_ssl(0, NULL);
+#endif
+
 	/*
 	 * Register mopherd_cleanup
 	 */
@@ -149,11 +169,12 @@ main(int argc, char **argv)
 	proxy_init();
 
 	/*
-	 * Check configuration and exit (atexit handles cleanup)
+	 * Check configuration and exit
 	 */
 	if (check_config)
 	{
 		printf("%s: configuration ok.\n", BINNAME);
+		mopherd_cleanup();
 
 		return 0;
 	}
@@ -163,6 +184,7 @@ main(int argc, char **argv)
 	r = proxy_run();
 
 	log_error("terminated");
+	mopherd_cleanup();
 
 	return r;
 }

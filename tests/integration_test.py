@@ -25,9 +25,17 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from valgrind_profile import (
+    SUPPORTED_TOOLS as VG_SUPPORTED_TOOLS,
+    build_valgrind_cmd,
+    check_valgrind_log as _check_vg_log,
+)
+
 MOPHERD = "/usr/sbin/mopherd"
 MOPHERCTL = "/usr/sbin/mopherctl"
 MODULE_DIR = "/usr/lib/mopher"
+VALGRIND_TOOL = "memcheck"
 
 
 def log(msg):
@@ -511,30 +519,15 @@ def check_binary_hardening():
 
 
 def valgrind_prefix(vg_log, enable_vg):
-    if not enable_vg:
-        return []
-    supp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "valgrind.supp")
-    cmd = [
-        "valgrind",
-        "--error-exitcode=99",
-        "--leak-check=full",
-        "--show-leak-kinds=definite",
-        "--errors-for-leak-kinds=definite",
-        "--track-origins=yes",
-        f"--log-file={vg_log}",
-    ]
-    if os.path.isfile(supp):
-        cmd.append(f"--suppressions={supp}")
-    return cmd
+    return build_valgrind_cmd(vg_log, enable_vg, tool=VALGRIND_TOOL)
 
 
 def check_valgrind_log(vg_log, label):
-    with open(vg_log, "r", errors="replace") as f:
-        text = f.read()
-    m = re.search(r"ERROR SUMMARY:\s*(\d+)\s+errors", text)
-    if not m or int(m.group(1)) != 0:
-        raise AssertionError(f"Valgrind reported errors for {label}:\n{text}")
-    log(f"Valgrind clean (0 errors) for {label}.")
+    _check_vg_log(vg_log, label, tool=VALGRIND_TOOL)
+    if VALGRIND_TOOL == "memcheck":
+        log(f"Valgrind (memcheck) clean (0 errors, 0 leaks, 0 leaked FDs) for {label}.")
+    else:
+        log(f"Valgrind ({VALGRIND_TOOL}) clean (0 errors) for {label}.")
 
 
 def test_config_and_acl_cli(tmpdir, enable_vg):
@@ -559,7 +552,14 @@ def test_config_and_acl_cli(tmpdir, enable_vg):
     vg_log = os.path.join(tmpdir, "vg_cli_ok.log")
     cmd = valgrind_prefix(vg_log, enable_vg) + [MOPHERD, "-C", "-c", valid_conf]
     res = run_cmd(cmd, check=False)
-    assert res.returncode == 0, f"mopherd -C failed:\n{res.stdout}\n{res.stderr}"
+    if res.returncode != 0:
+        vg_txt = ""
+        if enable_vg and os.path.exists(vg_log):
+            with open(vg_log, "r", errors="replace") as f:
+                vg_txt = "\nVALGRIND:\n" + f.read()
+        raise AssertionError(
+            f"mopherd -C failed ({res.returncode}):\n{res.stdout}\n{res.stderr}{vg_txt}"
+        )
     if enable_vg:
         check_valgrind_log(vg_log, "mopherd -C (valid)")
 
@@ -755,8 +755,16 @@ eom accept
 
         # 1. Control socket + mopherctl + format-string probes
         log("1. Testing mopherctl & control socket hardening...")
-        res = run_cmd([MOPHERCTL, "-c", conf_path, "greylist", "dump"])
+        vg_ctl_1 = os.path.join(tmpdir, "vg_mopherctl_1.log")
+        ctl_prefix_1 = (
+            valgrind_prefix(vg_ctl_1, enable_vg)
+            if (enable_vg and VALGRIND_TOOL == "memcheck")
+            else []
+        )
+        res = run_cmd(ctl_prefix_1 + [MOPHERCTL, "-c", conf_path, "greylist", "dump"])
         assert res.returncode == 0
+        if ctl_prefix_1:
+            check_valgrind_log(vg_ctl_1, "mopherctl greylist dump (initial)")
         for probe in (b"%n%s%p%x\n", b"   \t  \n", b"unknown_cmd %n%n\n"):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(5.0)
@@ -906,9 +914,28 @@ eom accept
             assert code == 451 and b"Greylisted" in msg, f"Got {code} {msg}"
         assert backend.conn_count == conns_before, "Greylisted RCPT must not connect to backend"
 
-        res = run_cmd([MOPHERCTL, "-c", conf_path, "greylist", "dump"])
+        vg_ctl_2 = os.path.join(tmpdir, "vg_mopherctl_2.log")
+        vg_ctl_3 = os.path.join(tmpdir, "vg_mopherctl_3.log")
+        ctl_prefix_2 = (
+            valgrind_prefix(vg_ctl_2, enable_vg)
+            if (enable_vg and VALGRIND_TOOL == "memcheck")
+            else []
+        )
+        ctl_prefix_3 = (
+            valgrind_prefix(vg_ctl_3, enable_vg)
+            if (enable_vg and VALGRIND_TOOL == "memcheck")
+            else []
+        )
+        res = run_cmd(ctl_prefix_2 + [MOPHERCTL, "-c", conf_path, "greylist", "dump"])
         assert "127.0.0.1: new@example.net > greylist-me@example.org" in res.stdout, res.stdout
-        run_cmd([MOPHERCTL, "-c", conf_path, "greylist", "pass", "127.0.0.1", "new@example.net", "greylist-me@example.org"])
+        if ctl_prefix_2:
+            check_valgrind_log(vg_ctl_2, "mopherctl greylist dump")
+        run_cmd(
+            ctl_prefix_3
+            + [MOPHERCTL, "-c", conf_path, "greylist", "pass", "127.0.0.1", "new@example.net", "greylist-me@example.org"]
+        )
+        if ctl_prefix_3:
+            check_valgrind_log(vg_ctl_3, "mopherctl greylist pass")
 
         with smtplib.SMTP("127.0.0.1", listen_port, timeout=10) as smtp:
             smtp.ehlo("grey.test")
@@ -1002,7 +1029,7 @@ eom accept
         errors = []
         def worker(idx):
             try:
-                with smtplib.SMTP("127.0.0.1", listen_port, timeout=15) as smtp:
+                with smtplib.SMTP("127.0.0.1", listen_port, timeout=(60 if enable_vg else 15)) as smtp:
                     smtp.ehlo(f"worker{idx}.test")
                     if idx % 2 == 0:
                         smtp.starttls(context=client_ssl_ctx)
@@ -1123,13 +1150,21 @@ control_socket = "unix:{ctrl_sock}"
 
 
 def main():
+    global VALGRIND_TOOL
     parser = argparse.ArgumentParser(description="mopher SMTP proxy integration test suite")
     parser.add_argument(
         "--valgrind",
         action="store_true",
-        help="Run mopherd under Valgrind memcheck and fail on any errors/definite leaks",
+        help="Run mopherd under hardened Valgrind profile and fail on any errors/leaks/leaked FDs",
+    )
+    parser.add_argument(
+        "--valgrind-tool",
+        choices=VG_SUPPORTED_TOOLS,
+        default="memcheck",
+        help="Valgrind tool to use with --valgrind (default: memcheck)",
     )
     args = parser.parse_args()
+    VALGRIND_TOOL = args.valgrind_tool
 
     check_binary_hardening()
     with tempfile.TemporaryDirectory(prefix="mopher_int_") as tmpdir:

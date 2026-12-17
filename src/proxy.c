@@ -90,8 +90,30 @@ static proxy_symbol_t proxy_symbols[] = {
 };
 
 /* Global proxy state */
-volatile sig_atomic_t proxy_running = 1;
+static int proxy_running_flag = 1;
+static pthread_mutex_t proxy_running_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile sig_atomic_t proxy_stop_requested = 0;
 static int proxy_initialized;
+
+int
+proxy_is_running(void)
+{
+	int running;
+
+	pthread_mutex_lock(&proxy_running_mutex);
+	running = proxy_running_flag;
+	pthread_mutex_unlock(&proxy_running_mutex);
+
+	return running;
+}
+
+static void
+proxy_set_running(int running)
+{
+	pthread_mutex_lock(&proxy_running_mutex);
+	proxy_running_flag = running;
+	pthread_mutex_unlock(&proxy_running_mutex);
+}
 
 static unsigned int proxy_random_seed;
 static pthread_mutex_t proxy_random_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1456,7 +1478,7 @@ proxy_run_session(proxy_session_t *ps)
 	}
 
 	/* --- SMTP Command Loop --- */
-	while (proxy_running) {
+	while (proxy_is_running()) {
 		smtp_cmd_t cmd;
 		int r;
 
@@ -2011,7 +2033,7 @@ proxy_sig_handler(int sig)
 {
 	char b = 1;
 	(void)sig;
-	proxy_running = 0;
+	proxy_stop_requested = 1;
 	if (proxy_wake_pipe[1] >= 0) {
 		ssize_t unused = write(proxy_wake_pipe[1], &b, 1);
 		(void)unused;
@@ -2713,13 +2735,14 @@ proxy_run(void)
 	if (pfds == NULL)
 		log_sys_die(EX_OSERR, "proxy_run: calloc");
 
-	proxy_running = 1;
+	proxy_stop_requested = 0;
+	proxy_set_running(1);
 	proxy_reload_pending = 0;
 	util_signal(SIGINT, proxy_sig_handler);
 	util_signal(SIGTERM, proxy_sig_handler);
 	util_signal(SIGHUP, proxy_hup_handler);
 
-	while (proxy_running) {
+	while (!proxy_stop_requested) {
 		int ready;
 		size_t i;
 
@@ -2773,6 +2796,7 @@ proxy_run(void)
 		}
 	}
 
+	proxy_set_running(0);
 	free(pfds);
 
 	log_info("proxy: shutting down, waiting for active connections");

@@ -40,9 +40,22 @@ static server_function_t server_functions[] = {
 static sht_t server_function_table;
 static int server_socket = -1;
 static int server_clients[MAX_CLIENTS];
-static volatile sig_atomic_t server_running;
+static int server_running;
+static pthread_mutex_t server_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int server_started;
 static pthread_t server_thread;
+
+static int
+server_is_running(void)
+{
+	int running;
+
+	pthread_mutex_lock(&server_mutex);
+	running = server_running;
+	pthread_mutex_unlock(&server_mutex);
+
+	return running;
+}
 
 static char server_table_empty[] = "table is empty\n";
 
@@ -607,7 +620,7 @@ server_main(void *arg)
 	/*
 	 * Main program loop
 	 */
-	while (server_running)
+	while (server_is_running())
 	{
 		int has_free_slot = 0;
 
@@ -791,14 +804,18 @@ server_init(void)
 		log_die(EX_SOFTWARE, "server_init: util_signal failed");
 	}
 
+	pthread_mutex_lock(&server_mutex);
 	server_running = 1;
+	pthread_mutex_unlock(&server_mutex);
 
 	/*
 	 * Start server thread
 	 */
 	if (util_thread_create(&server_thread, server_main, NULL))
 	{
+		pthread_mutex_lock(&server_mutex);
 		server_running = 0;
+		pthread_mutex_unlock(&server_mutex);
 		close(server_socket);
 		server_socket = -1;
 		log_error("server_init: util_thread_create failed");
@@ -818,7 +835,9 @@ server_clear(void)
 		return;
 	}
 
+	pthread_mutex_lock(&server_mutex);
 	server_running = 0;
+	pthread_mutex_unlock(&server_mutex);
 	server_started = 0;
 
 	if (pthread_kill(server_thread, SIGUSR2))

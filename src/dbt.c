@@ -26,6 +26,7 @@
 static sht_t *dbt_drivers;
 static sht_t *dbt_tables;
 static var_t *dbt_default_database;
+static int dbt_want_threads;
 static int dbt_threads_running;
 
 static int		dbt_janitor_running;
@@ -981,6 +982,26 @@ dbt_open_databases(void)
 		log_die(EX_SOFTWARE, "dbt_init: util_thread_create failed");
 	}
 
+	/*
+	 * Start sync/control threads only after all drivers, tables, and
+	 * databases have been initialized so control requests never observe
+	 * partially initialized database state.
+	 */
+	if (dbt_want_threads && !dbt_threads_running)
+	{
+		if (server_init())
+		{
+			log_die(EX_SOFTWARE, "dbt_open_databases: server_init failed");
+		}
+
+		if (client_init())
+		{
+			log_die(EX_SOFTWARE, "dbt_open_databases: client_init failed");
+		}
+
+		dbt_threads_running = 1;
+	}
+
 	return;
 }
 
@@ -1022,22 +1043,10 @@ dbt_init(int start_threads)
 	}
 
 	/*
-	 * Start sync threads
+	 * Defer starting sync/control threads until dbt_open_databases()
+	 * finishes initializing all drivers and table handles.
 	 */
-	if (start_threads)
-	{
-		if (server_init())
-		{
-			log_die(EX_SOFTWARE, "dbt_init: server_init failed");
-		}
-
-		if (client_init())
-		{
-			log_die(EX_SOFTWARE, "dbt_init: client_init failed");
-		}
-
-		dbt_threads_running = 1;
-	}
+	dbt_want_threads = start_threads ? 1 : 0;
 
 	return;
 }
@@ -1047,6 +1056,8 @@ void
 dbt_clear(void)
 {
 	int was_running = 0;
+
+	dbt_want_threads = 0;
 
 	if (dbt_threads_running)
 	{

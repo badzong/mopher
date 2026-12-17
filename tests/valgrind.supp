@@ -8,3 +8,25 @@
    fun:_dl_map_object_deps
    fun:dl_open_worker_begin
 }
+
+# Known Berkeley DB 5.3 internal behavior: B-tree page buffers allocated by
+# __memp_alloc leave unused inter-record slack space uninitialized when flushed
+# via __os_io / pwrite64.
+{
+   libdb5_pwrite_page_slack
+   Memcheck:Param
+   pwrite64(buf)
+   ...
+   fun:__os_io
+   ...
+   obj:*/libdb-5*.so*
+}
+
+# Known Berkeley DB 5.3 internal stack read inside __bam_stkrel during B-tree put
+{
+   libdb5_bam_stkrel_cond
+   Memcheck:Cond
+   fun:__bam_stkrel
+   ...
+   obj:*/libdb-5*.so*
+}

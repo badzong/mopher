@@ -90,7 +90,7 @@ typedef struct proxy_session {
 	VAR_INT_T               ps_eom_complete;
 } proxy_session_t;
 
-extern volatile sig_atomic_t proxy_running;
+int proxy_is_running(void);
 
 typedef int (*proxy_reload_cb_t)(void);
 

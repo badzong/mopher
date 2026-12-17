@@ -59,12 +59,12 @@ tarpit(proxy_stage_t stage, char *stagename, var_t *mailspec, void *data,
 
 		remaining -= (VAR_INT_T) nap_sec;
 
-		while ((nap_sec = sleep(nap_sec)) && proxy_running);
+		while ((nap_sec = sleep(nap_sec)) && proxy_is_running());
 
 		if (remaining <= 0)
 			break;
 
-		if (!proxy_running)
+		if (!proxy_is_running())
 		{
 			log_error("tarpit: mopher is shutting down");
 			return ACL_ERROR;

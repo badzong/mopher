@@ -1,0 +1,11 @@
+# Known third-party libp11-kit library destructor calling pthread_mutex_destroy
+# on statically initialized mutexes during _dl_fini after dlopen'd DB libraries
+# (e.g., libpq/libgnutls) unload.
+{
+   libp11_kit_fini_mutex_destroy
+   Helgrind:Misc
+   ...
+   obj:*/libp11-kit.so*
+   fun:_dl_call_fini
+   fun:_dl_fini
+}

@@ -37,9 +37,17 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from valgrind_profile import (
+    SUPPORTED_TOOLS as VG_SUPPORTED_TOOLS,
+    build_valgrind_cmd,
+    check_valgrind_log,
+)
+
 MOPHERD = "/usr/sbin/mopherd"
 MOPHERCTL = "/usr/sbin/mopherctl"
 ENABLE_VALGRIND = False
+VALGRIND_TOOL = "memcheck"
 
 
 def run_cmd(cmd, check=True, timeout=60):
@@ -550,20 +558,7 @@ class MopherProxyHarness:
             )
 
     def start(self):
-        cmd = []
-        if ENABLE_VALGRIND:
-            supp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "valgrind.supp")
-            cmd.extend([
-                "valgrind",
-                "--error-exitcode=99",
-                "--leak-check=full",
-                "--show-leak-kinds=definite",
-                "--errors-for-leak-kinds=definite",
-                "--track-origins=yes",
-                f"--log-file={self.vg_log}",
-            ])
-            if os.path.isfile(supp):
-                cmd.append(f"--suppressions={supp}")
+        cmd = build_valgrind_cmd(self.vg_log, ENABLE_VALGRIND, tool=VALGRIND_TOOL)
         cmd.extend([MOPHERD, "-f", "-c", self.conf_path])
         if self.log_level is not None:
             cmd.extend(["-d", str(self.log_level)])
@@ -639,11 +634,7 @@ class MopherProxyHarness:
                     f"STDOUT:\n{out}\nSTDERR:\n{err}{vg}"
                 )
             if ENABLE_VALGRIND and os.path.exists(self.vg_log):
-                with open(self.vg_log, "r", errors="replace") as f:
-                    text = f.read()
-                m = re.search(r"ERROR SUMMARY:\s*(\d+)\s+errors", text)
-                if not m or int(m.group(1)) != 0:
-                    raise AssertionError(f"Valgrind errors for {self.name}:\n{text}")
+                check_valgrind_log(self.vg_log, self.name, tool=VALGRIND_TOOL)
         else:
             self._collect_logs()
         self.proc = None
@@ -5349,11 +5340,18 @@ class TestACLTestFileSuite(unittest.TestCase):
 
 
 def main():
-    global ENABLE_VALGRIND
+    global ENABLE_VALGRIND, VALGRIND_TOOL
     parser = argparse.ArgumentParser(description="Two-sided Python E2E test suite for mopherd SMTP proxy")
-    parser.add_argument("--valgrind", action="store_true", help="Run mopherd instances under Valgrind")
+    parser.add_argument("--valgrind", action="store_true", help="Run mopherd instances under hardened Valgrind profile")
+    parser.add_argument(
+        "--valgrind-tool",
+        choices=VG_SUPPORTED_TOOLS,
+        default="memcheck",
+        help="Valgrind tool to use with --valgrind (default: memcheck)",
+    )
     args, remaining = parser.parse_known_args()
     ENABLE_VALGRIND = args.valgrind
+    VALGRIND_TOOL = args.valgrind_tool
 
     unittest.main(argv=[sys.argv[0]] + remaining, verbosity=2)
 

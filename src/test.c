@@ -139,7 +139,8 @@ test_threads(int threads, test_handler_t *handler)
 void
 test_run(int optind, int argc, char **argv)
 {
-	int test_start, seconds;
+	int test_start, seconds, nthreads;
+	const char *env_threads;
 	test_handler_t *handler;
 
 	test_handler_t multi_threaded_tests[] = {
@@ -183,6 +184,17 @@ test_run(int optind, int argc, char **argv)
 	util_signal(SIGPIPE, SIG_IGN);
 	test_start = time(NULL);
 
+	nthreads = TEST_THREADS;
+	env_threads = getenv("MOPHER_TEST_THREADS");
+	if (env_threads != NULL && *env_threads != '\0')
+	{
+		int v = atoi(env_threads);
+		if (v >= 1 && v <= 200)
+		{
+			nthreads = v;
+		}
+	}
+
 	// Multi-threaded tests
 	for(handler = multi_threaded_tests; handler->th_name; ++handler)
 	{
@@ -201,7 +213,7 @@ test_run(int optind, int argc, char **argv)
 		}
 
 		// Start test
-		test_threads(TEST_THREADS, handler);
+		test_threads(nthreads, handler);
 
 		// Finalize test
 		if (handler->th_clear != NULL)
