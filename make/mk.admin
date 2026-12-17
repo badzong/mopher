@@ -15,7 +15,7 @@ AUTOLIST+=		config.status
 AUTOLIST+=		config/Makefile
 AUTOLIST+=		configure
 AUTOLIST+=		make/mk.common
-AUTOLIST+=		man/Makefile
+AUTOLIST+=		doc/man/Makefile
 AUTOLIST+=		src/Makefile
 AUTOLIST+=		src/modules/Makefile
 OUT+=			$(AUTOLIST)
@@ -34,7 +34,7 @@ DISTLIST+=		config
 DISTLIST+=		config.h.in
 DISTLIST+=		configure
 DISTLIST+=		make
-DISTLIST+=		man
+DISTLIST+=		doc
 DISTLIST+=		src
 
 DISTDIR?=		$(DIST)-$(VERSION)
@@ -117,7 +117,7 @@ man-html: $(MANDOC)/.done
 	echo 'padding-left: 0.5ex; }'		>>$@/style.css; \
 	echo 'table.list {'			>>$@/style.css; \
 	echo 'padding-top: 1.5ex; }'		>>$@/style.css; \
-	for i in man/$(DIST)*.[0-9].in; do \
+	for i in doc/man/$(DIST)*.[0-9].in; do \
 		out=$@/$${i##*/}; \
 		out=$${out%.in}.html; \
 		sed -e 's|@PROGRAM_PATH@|/usr/sbin|g' \
@@ -130,7 +130,7 @@ man-html: $(MANDOC)/.done
 OUT+=	man-html
 .PHONY:	man-html
 
-README: man/mopher.7.in
+README: doc/man/mopher.7.in
 	groff -mdoc -Tascii $> $^ | col -bx | \
 		sed ":a;/^FILES\$$/{:b;N;/\n[A-Z]/!bb; \
 			s/.*\n//;ba};1d;\$$d;" >$@
@@ -139,7 +139,7 @@ man-mdate: # skip silently if git is not available
 	@git --version >/dev/null 2>&1 || exit 0; \
 	echo $@: updating modification dates; \
 	set -e; \
-	for i in man/$(DIST)*.[0-9].in; do \
+	for i in doc/man/$(DIST)*.[0-9].in; do \
 		temp=$$i-mdate; \
 		stat=$$(git log -1 -p "$$i"); \
 		case $$stat in *+.Dd*) continue;; esac; \

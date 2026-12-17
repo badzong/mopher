@@ -210,7 +210,6 @@ init DKIM_PASS != "pass" || DKIM_FAIL != "fail" || DKIM_NONE != "none" log "CONS
 init DMARC_PASS != "pass" || DMARC_FAIL != "fail" || DMARC_POLICY_REJECT != "reject" log "CONST DMARC ERROR"
 init ARC_PASS != "pass" || ARC_FAIL != "fail" || ARC_NONE != "none" log "CONST ARC ERROR"
 init RSPAMD_REJECT != "reject" || RSPAMD_GREYLIST != "greylist" || RSPAMD_NO_ACTION != "no action" log "CONST RSPAMD ERROR"
-init P0F_OK != 16 || P0F_NO_MATCH != 32 || P0F_BAD_QUERY != 0 log "CONST P0F ERROR"
 
 # Address ordering & non-mutating prefix operator
 init (10.0.0.1 < 10.0.0.2) != 1                    log "ADDR CMP ERROR 1"

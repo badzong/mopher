@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt MOPHER 7
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -91,8 +91,6 @@ The following list describes mopher's module features:
 Support for clamd queries.
 .It Sy Local: MaxMind GeoIP2
 Support for MaxMind GeoLite2/GeoIP2 (.mmdb) lookups.
-.It Sy Local: Passive OS Fingerprinting
-Support for p0f v3 queries.
 .It Sy Local: Rspamd
 Native HTTP/1.1
 .Sq /checkv2

@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt MOPHERD.CONF 5
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -663,25 +663,6 @@ The following directives control the general behaviour of
 .It Sy geoip_database Pq Qq /usr/share/GeoIP/GeoLite2-Country.mmdb
 Path to MaxMind GeoLite2/GeoIP2 Country (.mmdb) database file.
 .El
-.\".Pp
-.\".Em geoip
-.\"is disabled by default.
-.\" FIXME: related section is missing
-.Ss P0f Fingerprint Resolver
-.Em p0f
-submits addresses to a p0f version 3 server process and maps the
-evaluation results to
-.Xr mopherd.acl 5
-symbols.
-.Pp
-The following directives control the general behaviour of
-.Em p0f :
-.Bl -tag -width 4n
-.It Sy p0f_socket Pq Qq unix:/var/run/p0f/p0f.sock
-Socket used by
-.Xr mopherd 8
-to request OS fingerprints.
-.El
 .Ss Rspamd Content Scanner
 .Em rspamd
 submits complete messages and SMTP envelope/TLS metadata directly to Rspamd's
@@ -721,6 +702,207 @@ Socket used by
 .Xr mopherd 8
 to check incoming messages for their score and matching tests.
 .El
+.Sh EXAMPLES
+The following example pairs mopher's built-in post-delivery reputation counters
+.Pq Em counter_relay , counter_origin , counter_domain , counter_penpal
+and domain-based greylisting with custom paired read/write
+.Em hitlist
+dynamic tables stored in a single SQLite3 WAL database.
+Each custom table exposes a read-only
+.Sq _seen
+symbol
+.Pq Li create = 0, update = 0, count = 0
+for fast checks and a matching
+.Sq _learn
+or
+.Sq _strike
+symbol that updates the shared table only on clean delivery or abuse.
+See the matching ACL rules in
+.Xr mopherd.acl 5 .
+.Bd -literal -offset indent
+mopherd_user             = "mopher"
+mopherd_group            = "mopher"
+hostname                 = "mx.example.org"
+control_socket           = "unix:/run/mopher/control.sock"
+spool_dir                = "/var/spool/mopher"
+
+listen_socket            = ( "inet:25@0.0.0.0", "inet:25@::" )
+backend_socket           = "inet:10026@127.0.0.1"
+backend_xforward         = 1
+backend_tls              = "opportunistic"
+
+tls_cert                 = "/etc/mopher/tls/fullchain.pem"
+tls_key                  = "/etc/mopher/tls/privkey.pem"
+tls_min_version          = "TLSv1.2"
+
+strict_crlf              = 1
+rdns_lookup              = 1
+smtp_require_helo        = 1
+message_max_size         = 50M
+message_memory_limit     = 1M
+max_connections          = 512
+max_connections_per_ip   = 20
+tarpit_progress_interval = 1s
+
+authserv_id              = "mx.example.org"
+auth_results_header      = 1
+
+# Built-in counter and greylist retention
+counter_threshold        = 3
+counter_expire_low       = 7d
+counter_expire_high      = 90d
+greylist_deadline        = 1d
+greylist_visa            = 30d
+cleanup_interval         = 15m
+
+# Scanners, GeoIP2, and DNSBLs
+modules[geoip]           = 1
+geoip_database           = "/usr/share/GeoIP/GeoLite2-Country.mmdb"
+clamav_socket            = "unix:/run/clamav/clamd.ctl"
+rspamd_socket            = "inet:11333@127.0.0.1"
+rspamd_timeout           = 10
+
+dnsbl[bl_spamhaus]       = "zen.spamhaus.org"
+dnsbl[bl_spamcop]        = "bl.spamcop.net"
+dnsbl[bl_barracuda]      = "b.barracudacentral.org"
+
+# Persistent storage shared by state, greylist, counters, and hitlists
+# (switch driver to "postgresql" or "mysql" for multi-MX clusters)
+default_database = {
+	driver = "sqlite3",
+	path   = "/var/lib/mopher/mopher.db"
+}
+
+# 1. Per-recipient known sender countries (learned only on clean mail)
+hitlist[rcpt_country_seen] = {
+	keys         = ( "envrcpt_addr", "geoip_country_code" ),
+	table        = "rcpt_country",
+	value_field  = "hits",
+	expire_field = "expire",
+	create       = 0,
+	update       = 0,
+	count        = 0,
+	cleanup      = 0
+}
+hitlist[rcpt_country_learn] = {
+	keys         = ( "envrcpt_addr", "geoip_country_code" ),
+	table        = "rcpt_country",
+	value_field  = "hits",
+	expire_field = "expire",
+	create       = 1,
+	update       = 1,
+	count        = 1,
+	timeout      = 180d,
+	extend       = 1,
+	cleanup      = 1
+}
+
+# 2. Per-recipient known sender domains
+hitlist[rcpt_domain_seen] = {
+	keys         = ( "envrcpt_addr", "envfrom_domain" ),
+	table        = "rcpt_domain",
+	value_field  = "hits",
+	expire_field = "expire",
+	create       = 0,
+	update       = 0,
+	count        = 0,
+	cleanup      = 0
+}
+hitlist[rcpt_domain_learn] = {
+	keys         = ( "envrcpt_addr", "envfrom_domain" ),
+	table        = "rcpt_domain",
+	value_field  = "hits",
+	expire_field = "expire",
+	create       = 1,
+	update       = 1,
+	count        = 1,
+	timeout      = 180d,
+	extend       = 1,
+	cleanup      = 1
+}
+
+# 3. Per-recipient known DKIM signing domains (handles VERP bounce senders)
+hitlist[rcpt_dkim_seen] = {
+	keys         = ( "envrcpt_addr", "dkim_domain" ),
+	table        = "rcpt_dkim",
+	value_field  = "hits",
+	expire_field = "expire",
+	create       = 0,
+	update       = 0,
+	count        = 0,
+	cleanup      = 0
+}
+hitlist[rcpt_dkim_learn] = {
+	keys         = ( "envrcpt_addr", "dkim_domain" ),
+	table        = "rcpt_dkim",
+	value_field  = "hits",
+	expire_field = "expire",
+	create       = 1,
+	update       = 1,
+	count        = 1,
+	timeout      = 180d,
+	extend       = 1,
+	cleanup      = 1
+}
+
+# 4. Dynamic offender strike memory (24h sliding penalty)
+hitlist[offender_ip_seen] = {
+	keys         = ( "hostaddr_str" ),
+	table        = "offender_ip",
+	value_field  = "strikes",
+	expire_field = "expire",
+	create       = 0,
+	update       = 0,
+	count        = 0,
+	cleanup      = 0
+}
+hitlist[offender_ip_strike] = {
+	keys         = ( "hostaddr_str" ),
+	table        = "offender_ip",
+	value_field  = "strikes",
+	expire_field = "expire",
+	create       = 1,
+	update       = 1,
+	count        = 1,
+	timeout      = 24h,
+	extend       = 1,
+	cleanup      = 1
+}
+hitlist[offender_origin_seen] = {
+	keys         = ( "origin" ),
+	table        = "offender_origin",
+	value_field  = "strikes",
+	expire_field = "expire",
+	create       = 0,
+	update       = 0,
+	count        = 0,
+	cleanup      = 0
+}
+hitlist[offender_origin_strike] = {
+	keys         = ( "origin" ),
+	table        = "offender_origin",
+	value_field  = "strikes",
+	expire_field = "expire",
+	create       = 1,
+	update       = 1,
+	count        = 1,
+	timeout      = 24h,
+	extend       = 1,
+	cleanup      = 1
+}
+
+# 5. Fixed-window burst detectors (evaluated only for unknown senders)
+hitlist[unknown_conn_burst] = {
+	keys    = ( "hostaddr_str" ),
+	timeout = 5m,
+	extend  = 0
+}
+hitlist[unknown_sender_burst] = {
+	keys    = ( "origin", "envfrom_domain" ),
+	timeout = 15m,
+	extend  = 0
+}
+.Ed
 .Sh IMPLEMENTATION NOTES
 Third party distributors of binary packages may split a full mopher
 build into several complementary packages in order to make some

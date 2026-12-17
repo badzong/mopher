@@ -31,4 +31,4 @@ Description: Standalone before-queue SMTP/SMTPS mail proxy and ACL filter
  Built-in and loadable modules provide greylisting, tarpitting, DNSBL,
  FCrDNS, reputation counters, GeoIP2, SPF, DKIM (verification plus per-domain
  RSA and Ed25519 signing), DMARC, ARC, native Rspamd (/checkv2), SpamAssassin,
- ClamAV, and p0f integration, with zero-downtime certificate and key reloads.
+ and ClamAV integration, with zero-downtime certificate and key reloads.

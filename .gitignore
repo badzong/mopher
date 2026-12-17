@@ -6,7 +6,7 @@ config.status
 config/Makefile
 configure
 make/mk.common
-man/Makefile
+doc/man/Makefile
 src/Makefile
 src/modules/Makefile
 mopher-0.7.0.tar.gz
@@ -67,8 +67,8 @@ src/sql.o
 src/watchdog.o
 src/mopherctl
 src/mopherd
-man/mopher.7
-man/mopherctl.8
-man/mopherd.8
-man/mopherd.acl.5
-man/mopherd.conf.5
+doc/man/mopher.7
+doc/man/mopherctl.8
+doc/man/mopherd.8
+doc/man/mopherd.acl.5
+doc/man/mopherd.conf.5

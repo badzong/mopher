@@ -284,7 +284,7 @@ AC_SUBST([MOD_LIBS])
 AC_CONFIG_FILES([
 	config/Makefile
 	make/mk.common
-	man/Makefile
+	doc/man/Makefile
 	src/Makefile
 	src/modules/Makefile
 ])

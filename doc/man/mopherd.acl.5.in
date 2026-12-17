@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt MOPHERD.ACL 5
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -986,12 +986,6 @@ once delivery succeeds.
 Origin identifier used for greylisting
 .Pq address or domain .
 .\"
-.It Sy p0f_os_name Pq string, any
-Name of OS used by origin.
-.\"
-.It Sy p0f_os_flavor Pq string, any
-Flavor of OS used by origin.
-.\"
 .It Sy received Pq string, any
 Begin of connection timestamp.
 .\"
@@ -1139,6 +1133,215 @@ Returns type
 of
 .Em exp .
 .El
+.Sh EXAMPLES
+The following example pairs with the dynamic tables configured in
+.Xr mopherd.conf 5
+to keep regular, familiar email fast while applying mopher's full spam-defense
+stack against unknown or untypical constellations:
+.Bl -bullet -offset indent -compact
+.It
+Established MTAs
+.Pq Em counter_relay , counter_origin , counter_domain
+and known sender-recipient penpals
+.Pq Em counter_penpal
+skip DNSBL lookups, connect tarpitting, and domain-based greylisting completely.
+.It
+Hosts that already delivered clean mail at least once bypass connect tarpitting
+so proven MTAs are not slowed down.
+.It
+Unknown MTAs and untypical constellations
+.Pq unfamiliar GeoIP country or sender domain for the recipient, missing or forged FCrDNS, DNSBL listings, connection bursts, or prior offender strikes
+progressively incur tarpitting, stricter domain-based greylisting, tighter
+Rspamd thresholds, and dynamic 24-hour offender strikes.
+.It
+Malware scanning via ClamAV always fails closed, even on the fast path, and
+per-recipient profile tables are updated only after clean, low-score delivery.
+.El
+.Bd -literal -offset indent
+# Site-local defaults (adjust to your region and infrastructure)
+define HOME_COUNTRIES   ( "DE", "AT", "CH", "NL", "FR", "GB", "US" )
+define OWN_HOSTNAMES    ( "mx.example.org", "example.org" )
+
+# Helper subroutine: record strike against both IP and origin domain
+record_strike   set $strike_ip     = offender_ip_strike
+record_strike   set $strike_origin = offender_origin_strike
+record_strike   return
+
+# Stage 0: INIT -- per-connection state
+init    set $risk        = 0
+init    set $conn_risk   = 0
+init    set $known_mta   = 0
+init    set $fast_path   = 0
+init    set $rcpt_known  = 0
+init    set $geo_unusual = 0
+
+# Stage 1: CONNECT -- fast path for known MTAs vs. early rejection and tarpit
+connect hostaddr / 8 == 127.0.0.0 || hostaddr == ::1 || hostaddr / 24 == 10.10.0.0 accept
+
+# Repeat offenders are rejected immediately before HELO/DATA/backend
+connect offender_ip_seen >= 3
+        reject reply "550" xcode "5.7.1" message "Temporarily blocked due to repeated abuse"
+connect client_resolve != "OK" && offender_origin_seen >= 5
+        reject reply "550" xcode "5.7.1" message "Origin blocked due to repeated abuse"
+
+# Proven good MTA IP or FCrDNS-verified MTA domain (e.g. multi-IP cloud pools)
+# -> Skip DNSBL lookups, burst tracking, and connect tarpitting completely
+connect counter_relay >= 3 && offender_ip_seen is null
+        set $known_mta = 1
+connect counter_origin >= 5 && client_resolve == "OK" && offender_ip_seen is null
+        set $known_mta = 1
+connect $known_mta == 1
+        continue
+
+# Below this line, only unknown or previously-flagged hosts are evaluated
+connect offender_ip_seen >= 1                           set $risk = $risk + 3
+connect offender_origin_seen >= 1                       set $risk = $risk + 2
+
+connect client_resolve == "FORGED"                      set $risk = $risk + 3
+connect client_resolve == "FAIL"                        set $risk = $risk + 2
+connect client_resolve == "TEMP"                        set $risk = $risk + 1
+
+# DNSBL checks (lazy: never queried for known MTAs)
+connect !(bl_spamhaus is null) && !(bl_spamcop is null) call record_strike
+connect !(bl_spamhaus is null) && !(bl_spamcop is null)
+        reject reply "550" xcode "5.7.1" message "Rejected: listed on multiple DNSBLs"
+connect !(bl_spamhaus is null)                          set $risk = $risk + 4
+connect !(bl_spamcop is null)                           set $risk = $risk + 2
+connect !(bl_barracuda is null)                         set $risk = $risk + 2
+
+# Connection burst from an unknown IP
+connect unknown_conn_burst > 10                         set $risk = $risk + 3
+connect unknown_conn_burst > 30                         call record_strike
+connect unknown_conn_burst > 30
+        tempfail reply "421" xcode "4.7.0" message "Too many connections from unknown host"
+
+# Global unfamiliar country raises base risk (refined per recipient in envrcpt)
+connect !(geoip_country_code is null) && !(geoip_country_code in HOME_COUNTRIES)
+        set $risk = $risk + 1
+
+# Proportional connect tarpit -- only for hosts with zero prior clean deliveries
+connect (counter_relay >= 1 || (counter_origin >= 1 && client_resolve == "OK")) && offender_ip_seen is null && $risk < 3
+        set $conn_risk = $risk
+connect (counter_relay >= 1 || (counter_origin >= 1 && client_resolve == "OK")) && offender_ip_seen is null && $risk < 3
+        continue
+connect $risk >= 5                                      tarpit 30s
+connect $risk >= 3 && $risk < 5                         tarpit 20s
+connect $risk < 3                                       tarpit 10s
+connect                                                 set $conn_risk = $risk
+
+# Stage 2: HELO / EHLO -- hygiene checks for unknown hosts
+helo    $known_mta == 1                                 continue
+helo    lower(helo) in OWN_HOSTNAMES                    call record_strike
+helo    lower(helo) in OWN_HOSTNAMES
+        reject reply "550" xcode "5.7.1" message "Forged HELO impersonating local host"
+helo    helo !~ "\e\e."                                 set $risk = $risk + 2
+
+# Stage 3: ENVFROM -- domain reputation and SPF check for unknown origins
+envfrom set $risk        = $conn_risk
+envfrom set $fast_path   = 0
+envfrom set $rcpt_known  = 0
+envfrom set $geo_unusual = 0
+
+envfrom counter_domain >= 3 && offender_ip_seen is null set $fast_path = 1
+envfrom $fast_path == 1                                 continue
+
+envfrom spf == SPF_FAIL && $risk >= 4                   call record_strike
+envfrom spf == SPF_FAIL && $risk >= 4
+        reject reply "550" xcode "5.7.23" message "SPF fail from high-risk host"
+envfrom spf == SPF_FAIL                                 set $risk = $risk + 3
+envfrom spf == SPF_SOFTFAIL                             set $risk = $risk + 1
+envfrom spf_helo == SPF_FAIL                            set $risk = $risk + 1
+envfrom unknown_sender_burst > 15                       set $risk = $risk + 2
+
+# Stage 4: ENVRCPT -- constellation awareness and tiered domain-based greylisting
+# Fast Path A: proven penpal -> zero greylisting, zero tarpit
+envrcpt counter_penpal >= 1 && offender_ip_seen is null set $fast_path = 1
+envrcpt $fast_path == 1                                 continue
+
+# Read-only per-recipient profile lookups
+envrcpt rcpt_domain_seen >= 1                           set $rcpt_known = 1
+envrcpt !(geoip_country_code is null) && !(geoip_country_code in HOME_COUNTRIES) && rcpt_country_seen is null
+        set $geo_unusual = 1
+
+# Fast Path B: known MTA + known sender domain for recipient + familiar country
+envrcpt $known_mta == 1 && $rcpt_known == 1 && $geo_unusual == 0
+        set $fast_path = 1
+envrcpt $fast_path == 1                                 continue
+
+# Score untypical recipient constellations
+envrcpt $rcpt_known == 0                                set $risk = $risk + 1
+envrcpt $geo_unusual == 1                               set $risk = $risk + 2
+envrcpt $risk >= 6                                      tarpit 15s
+
+# Tiered domain-based greylisting (keyed on origin + envfrom + envrcpt)
+envrcpt $known_mta == 1 && $risk <= 2
+        greylist delay 2m attempts 1 deadline 6h visa 30d
+        reply "451" xcode "4.7.1" message "Greylisted temporarily, please retry shortly"
+envrcpt $known_mta == 1 && $risk <= 2                   continue
+
+envrcpt $risk <= 3
+        greylist delay 5m attempts 1 deadline 12h visa 14d
+        reply "451" xcode "4.7.1" message "Greylisted, please retry in a few minutes"
+envrcpt $risk <= 3                                      continue
+
+envrcpt $risk > 3
+        greylist delay 10m attempts 2 deadline 6h visa 7d
+        reply "451" xcode "4.7.1" message "Deferred due to suspicious sender profile"
+
+# Stage 5: EOM -- fail-closed malware, auth, adaptive Rspamd, and learning
+eom     clamav_clean is null
+        tempfail reply "451" xcode "4.3.0" message "Virus scanner temporarily unavailable"
+eom     clamav_clean == 0                               call record_strike
+eom     clamav_clean == 0
+        reject reply "550" xcode "5.7.1" message "Malware detected: " + clamav_virus
+
+# DMARC policy enforcement (respect ARC pass for legitimate forwarders)
+eom     dmarc == DMARC_FAIL && dmarc_disposition == DMARC_POLICY_REJECT && arc != ARC_PASS
+        call record_strike
+eom     dmarc == DMARC_FAIL && dmarc_disposition == DMARC_POLICY_REJECT && arc != ARC_PASS
+        reject reply "550" xcode "5.7.1" message "DMARC policy reject"
+eom     dmarc == DMARC_FAIL && dmarc_disposition == DMARC_POLICY_QUARANTINE && arc != ARC_PASS
+        set $risk = $risk + 3
+
+# DKIM trust boost for signing domains already known to this recipient
+eom     dkim == DKIM_PASS && dmarc != DMARC_FAIL && recipients == 1 && rcpt_dkim_seen >= 1
+        set $risk = $risk - 2
+eom     dkim == DKIM_PASS && spf == SPF_PASS && dmarc == DMARC_PASS && $risk > 0
+        set $risk = $risk - 1
+
+# Adaptive Rspamd thresholds
+eom     $fast_path == 1 && rspamd_action == RSPAMD_REJECT && rspamd_score >= 18.0
+        call record_strike
+eom     $fast_path == 1 && rspamd_action == RSPAMD_REJECT && rspamd_score >= 18.0
+        reject reply "550" xcode "5.7.1" message "Spam rejected (high confidence)"
+
+eom     $fast_path == 0 && (rspamd_action == RSPAMD_REJECT || ($risk >= 4 && rspamd_score >= 8.0))
+        call record_strike
+eom     $fast_path == 0 && (rspamd_action == RSPAMD_REJECT || ($risk >= 4 && rspamd_score >= 8.0))
+        reject reply "550" xcode "5.7.1" message "Rejected as spam"
+
+eom     $fast_path == 0 && (rspamd_action == RSPAMD_GREYLIST || ($risk >= 4 && rspamd_score >= 5.0))
+        tempfail reply "451" xcode "4.7.1" message "Temporarily deferred by content filter"
+
+# Second-stage EOM tarpit only for high-risk unknown hosts
+eom     $fast_path == 0 && counter_relay is null && $risk >= 4
+        tarpit 20s
+
+# Learn per-recipient profiles only on clean, low-score, single-recipient mail
+eom     clamav_clean == 1 && rspamd_spam == 0 && rspamd_score < 2.0 && dmarc != DMARC_FAIL && recipients == 1
+        set $learn_domain = rcpt_domain_learn
+eom     clamav_clean == 1 && rspamd_spam == 0 && rspamd_score < 2.0 && dmarc != DMARC_FAIL && recipients == 1 && !(geoip_country_code is null)
+        set $learn_country = rcpt_country_learn
+eom     clamav_clean == 1 && rspamd_spam == 0 && rspamd_score < 2.0 && dkim == DKIM_PASS && recipients == 1 && strlen(dkim_domain) > 0
+        set $learn_dkim = rcpt_dkim_learn
+
+# Diagnostic headers
+eom     add header "X-Mopher-Path" value ($fast_path == 1 ? "fast" : "inspected")
+eom     add header "X-Mopher-Risk" value cast(STRING, $risk)
+eom     !(geoip_country_code is null)
+        add header "X-Mopher-Country" value geoip_country_code
+eom     accept
+.Ed
 .Sh IMPLEMENTATION NOTES
 Third party distributors of binary packages may split a full mopher
 build into several complementary packages in order to make some

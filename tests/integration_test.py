@@ -8,7 +8,7 @@ across configuration parsing, ACL evaluation, control socket handling,
 SMTP/STARTTLS/SMTPS protocol handling, lazy backend validation at RCPT TO,
 RAM-to-disk message spilling, backend TLS/STARTTLS, XFORWARD/PROXY protocol,
 SQLite3/memdb persistence, and filter modules (base, string, random, counter,
-hitlist, clamav, spamd, p0f, geoip, greylist, msgmod, spf, dkim, dmarc, arc).
+hitlist, clamav, spamd, geoip, greylist, msgmod, spf, dkim, dmarc, arc).
 """
 
 import argparse
@@ -28,12 +28,6 @@ import time
 MOPHERD = "/usr/sbin/mopherd"
 MOPHERCTL = "/usr/sbin/mopherctl"
 MODULE_DIR = "/usr/lib/mopher"
-
-# p0f v3 protocol constants
-P0F_QUERY_MAGIC = 0x50304601
-P0F_RESP_MAGIC = 0x50304602
-P0F_STATUS_OK = 0x10
-P0F_STATUS_NOMATCH = 0x20
 
 
 def log(msg):
@@ -282,75 +276,6 @@ class MockSpamd:
         self.thread.join(timeout=2)
 
 
-class MockP0f:
-    def __init__(self, sock_path):
-        self.sock_path = sock_path
-        self.stop_evt = threading.Event()
-        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        if os.path.exists(sock_path):
-            os.unlink(sock_path)
-        self.srv.bind(sock_path)
-        self.srv.listen(32)
-        self.srv.settimeout(0.2)
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def _handle(self, conn):
-        with conn:
-            conn.settimeout(5.0)
-            q = b""
-            while len(q) < 21:
-                chunk = conn.recv(21 - len(q))
-                if not chunk:
-                    break
-                q += chunk
-            if len(q) != 21:
-                return
-            magic, addr_type, addr = struct.unpack("<IB16s", q)
-            assert magic == P0F_QUERY_MAGIC
-            ip = socket.inet_ntoa(addr[:4]) if addr_type == 4 else ""
-            if ip == "127.0.0.1":
-                os_name = b"Linux-32-bytes-no-nul-terminator"
-                assert len(os_name) == 32
-                os_flavor = b"6.1".ljust(32, b"\x00")
-                empty = b"\x00" * 32
-                resp = struct.pack(
-                    "<IIIIIIIIIhBB32s32s32s32s32s32s",
-                    P0F_RESP_MAGIC, P0F_STATUS_OK,
-                    1700000000, 1700000100, 5, 120, 7, 0, 0,
-                    4, 0, 0,
-                    os_name, os_flavor, empty, empty,
-                    b"Ethernet".ljust(32, b"\x00"), empty,
-                )
-            else:
-                empty = b"\x00" * 32
-                resp = struct.pack(
-                    "<IIIIIIIIIhBB32s32s32s32s32s32s",
-                    P0F_RESP_MAGIC, P0F_STATUS_NOMATCH,
-                    0, 0, 0, 0, 0, 0, 0,
-                    -1, 0, 0,
-                    empty, empty, empty, empty, empty, empty,
-                )
-            conn.sendall(resp)
-
-    def _run(self):
-        while not self.stop_evt.is_set():
-            try:
-                conn, _ = self.srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
-
-    def close(self):
-        self.stop_evt.set()
-        self.srv.close()
-        self.thread.join(timeout=2)
-        if os.path.exists(self.sock_path):
-            os.unlink(self.sock_path)
-
-
 class MockBackendMTA:
     """
     Programmable receiving MTA supporting plaintext, STARTTLS, implicit TLS,
@@ -569,7 +494,7 @@ def check_binary_hardening():
 
     expected_mods = [
         "mopher_base.so", "mopher_clamav.so", "mopher_counter.so", "mopher_dblog.so",
-        "mopher_dnsbl.so", "mopher_hitlist.so", "mopher_memdb.so", "mopher_p0f.so",
+        "mopher_dnsbl.so", "mopher_hitlist.so", "mopher_memdb.so",
         "mopher_random.so", "mopher_rspamd.so", "mopher_spamd.so", "mopher_string.so",
         "mopher_spf.so", "mopher_dkim.so", "mopher_dmarc.so", "mopher_arc.so",
         "mopher_bdb.so", "mopher_mysql.so", "mopher_pgsql.so", "mopher_mongodb.so",
@@ -691,9 +616,8 @@ def smtp_send_raw(port, lines, use_ssl=False, ssl_ctx=None):
 
 
 def test_live_proxy(tmpdir, cert_path, key_path, enable_vg):
-    log("Starting mock backends (Receiving MTA, clamd, spamd, p0f) & GeoIP MMDB...")
+    log("Starting mock backends (Receiving MTA, clamd, spamd) & GeoIP MMDB...")
     clamd_sock = os.path.join(tmpdir, "clamd.sock")
-    p0f_sock = os.path.join(tmpdir, "p0f.sock")
     ctrl_sock = os.path.join(tmpdir, "ctrl.sock")
     spool_dir = os.path.join(tmpdir, "spool")
     os.makedirs(spool_dir, exist_ok=True)
@@ -706,7 +630,6 @@ def test_live_proxy(tmpdir, cert_path, key_path, enable_vg):
     build_minimal_mmdb(mmdb_path)
     clamd = MockClamd(clamd_sock)
     spamd = MockSpamd()
-    p0f = MockP0f(p0f_sock)
     backend = MockBackendMTA(allow_xforward=True)
     backend.reject_rcpts.add("unknown@example.org")
     backend.reject_mail_from.add("backend-reject-from@example.com")
@@ -740,7 +663,6 @@ rdns_lookup = 0
 control_socket = "unix:{ctrl_sock}"
 clamav_socket = "unix:{clamd_sock}"
 spamd_socket = "inet:{spamd.port}@127.0.0.1"
-p0f_socket = "unix:{p0f_sock}"
 modules[geoip] = 1
 geoip_database = "{mmdb_path}"
 mopher_header = 1
@@ -790,7 +712,6 @@ connect 192.168.1.5 / 24 != 192.168.1.0 reject reply "550" message "prefix faile
 connect random() < 0 reject reply "550" message "random failed"
 connect geoip_country_code != "CH" reject reply "550" message "geoip cc failed"
 connect geoip_country_name != "Switzerland" reject reply "550" message "geoip cn failed"
-connect p0f_status != P0F_OK reject reply "550" message "p0f ok failed"
 connect continue
 
 envfrom envfrom_addr == "early-reject@example.com" reject reply "550" xcode "5.7.1" message "Early sender reject"
@@ -1129,7 +1050,6 @@ eom accept
         backend.close()
         clamd.close()
         spamd.close()
-        p0f.close()
 
 
 def test_backend_tls_and_proxy_proto(tmpdir, cert_path, key_path, enable_vg):

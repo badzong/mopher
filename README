@@ -123,9 +123,6 @@ DESCRIPTION
      Local: MaxMind GeoIP2
              Support for MaxMind GeoLite2/GeoIP2 (.mmdb) lookups.
 
-     Local: Passive OS Fingerprinting
-             Support for p0f v3 queries.
-
      Local: Rspamd
              Native HTTP/1.1 `/checkv2` content scanning over TCP or Unix
              socket exposing score, required score, action, spam verdict,

@@ -12,7 +12,6 @@ OUT_A+=			mopher_dblog.so
 OUT_A+=			mopher_dnsbl.so
 OUT_A+=			mopher_hitlist.so
 OUT_A+=			mopher_memdb.so
-OUT_A+=			mopher_p0f.so
 OUT_A+=			mopher_random.so
 OUT_A+=			mopher_rspamd.so
 OUT_A+=			mopher_spamd.so

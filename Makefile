@@ -2,7 +2,7 @@
 
 SUBDIR+=	src/modules
 SUBDIR+=	src
-SUBDIR+=	man
+SUBDIR+=	doc/man
 SUBDIR+=	config
 
 TARGETS+=	build
