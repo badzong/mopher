@@ -1,0 +1,53 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/buildflags.mk
+
+VERSION := $(shell dpkg-parsechangelog -S Version | sed 's/-.*//')
+
+%:
+	dh $@
+
+override_dh_autoreconf:
+	DIST=mopher VERSION=$(VERSION) autoconf
+
+override_dh_auto_configure:
+	./configure \
+		--prefix=/usr \
+		--sysconfdir=/etc \
+		--libdir=/usr/lib \
+		--sbindir=/usr/sbin \
+		--mandir=/usr/share/man \
+		CFLAGS="$(CFLAGS) $(CPPFLAGS)" \
+		LDFLAGS="$(LDFLAGS)"
+
+override_dh_auto_build:
+	$(MAKE) build
+
+override_dh_auto_test:
+	# Unit tests require -DDEBUG; run full test suite separately in CI.
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/mopher
+	install -d -m 0755 $(CURDIR)/debian/mopher/usr/lib/systemd/system
+	install -m 0644 contrib/systemd/mopherd.service \
+		$(CURDIR)/debian/mopher/usr/lib/systemd/system/mopherd.service
+	install -m 0644 contrib/systemd/mopherd@.service \
+		$(CURDIR)/debian/mopher/usr/lib/systemd/system/mopherd@.service
+	install -d -m 0755 $(CURDIR)/debian/mopher/var/lib/mopher
+	if [ ! -f $(CURDIR)/debian/mopher/etc/mopher/mopherd.conf ]; then \
+		sed -e 's|^#mopherd_user.*|mopherd_user = "mopher"|' \
+		    -e 's|^#mopherd_group.*|mopherd_group = "mopher"|' \
+		    -e 's|^#workdir_path.*|workdir_path = "/var/lib/mopher"|' \
+		    -e 's|^#control_socket.*|control_socket = "unix:/run/mopher/control.sock"|' \
+		    config/mopherd.conf.example \
+		    > $(CURDIR)/debian/mopher/etc/mopher/mopherd.conf; \
+		chmod 0644 $(CURDIR)/debian/mopher/etc/mopher/mopherd.conf; \
+	fi
+
+override_dh_installsystemd:
+	dh_installsystemd --no-start --no-enable
+
+override_dh_auto_clean:
+	if [ -f make/mk.common ]; then $(MAKE) clean || true; fi
+	$(MAKE) distclean || true

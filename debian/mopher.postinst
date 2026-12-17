@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group mopher >/dev/null 2>&1; then
+            addgroup --system mopher
+        fi
+        if ! getent passwd mopher >/dev/null 2>&1; then
+            adduser --system --ingroup mopher --home /var/lib/mopher \
+                --no-create-home --shell /usr/sbin/nologin \
+                --gecos "Mopher SMTP proxy" mopher
+        fi
+
+        install -d -o mopher -g mopher -m 0750 /var/lib/mopher
+        if [ -d /etc/mopher ]; then
+            chgrp mopher /etc/mopher
+            chmod 0750 /etc/mopher
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+exit 0

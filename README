@@ -23,13 +23,15 @@ DESCRIPTION
              accepted messages are transmitted during DATA; rejected or
              discarded messages never reach the backend DATA stage.
 
-     TLS Termination and Backend TLS
+     TLS Termination, Backend TLS, and Zero-Downtime Reload
              OpenSSL TLS termination with configurable minimum protocol
              version (TLSv1.2+), cipher suites, optional mandatory STARTTLS
              (tls_required), and optional client certificate verification
              (mTLS).  Backend connections support none, opportunistic,
              required STARTTLS, and implicit TLS with SNI and certificate
-             verification.
+             verification.  Sending SIGHUP or running `mopherctl reload`
+             validates and atomically swaps TLS certificates/keys and DKIM
+             signing keys without interrupting active sessions.
 
      Per-Domain Backend Routing and IP Handoff
              Messages can be routed to different receiving MTAs per recipient
@@ -79,8 +81,16 @@ DESCRIPTION
 
      Control Socket
              Communication with a running mopher daemon is available through
-             mopherctl(8) over its control socket for inspecting tables and
-             managing greylist entries.
+             mopherctl(8) over its control socket for inspecting tables,
+             managing greylist entries, and triggering live certificate/key
+             reloads (`mopherctl reload`).
+
+     Packaging, Systemd Hardening, and Fuzz Testing
+             Includes Debian packaging (`debian/` for `dpkg-buildpackage -us
+             -uc -b`), hardened systemd units (`contrib/systemd/mopherd.service`
+             and templated `mopherd@.service` with `CAP_NET_BIND_SERVICE`,
+             `ProtectSystem=strict`, and state in `/var/lib/mopher`), and
+             libFuzzer/ASan/UBSan harnesses (`tests/fuzz/run_fuzz.sh`).
 
      Users are encouraged to consult mopherd.conf(5) for all proxy and module
      configuration options, and mopherd.acl(5) for the rule language, stages,
@@ -93,7 +103,9 @@ DESCRIPTION
 
      Authentication: DKIM (RFC 6376 / RFC 8463)
              Built-in RSA and Ed25519 DKIM signature verification and outbound
-             DKIM signing.
+             DKIM signing, including per-domain key selection by RFC 5322 From
+             domain (exact or ".wildcard" suffix via `dkim_sign_domain`) and
+             dual-algorithm (RSA-SHA256 + Ed25519-SHA256) multi-signing.
 
      Authentication: DMARC (RFC 7489)
              Built-in DMARC alignment, organizational-domain policy lookup,
@@ -111,6 +123,11 @@ DESCRIPTION
 
      Local: Passive OS Fingerprinting
              Support for p0f v3 queries.
+
+     Local: Rspamd
+             Native HTTP/1.1 `/checkv2` content scanning over TCP or Unix
+             socket exposing score, required score, action, spam verdict,
+             rewritten subject, and matched symbols.
 
      Local: SpamAssassin
              Support for spamd queries.

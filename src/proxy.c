@@ -99,6 +99,16 @@ static const char proxy_alpha62[] =
     "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 static SSL_CTX *proxy_server_tls_ctx;
+static pthread_mutex_t proxy_tls_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile sig_atomic_t proxy_reload_pending = 0;
+
+typedef struct proxy_reload_node {
+	proxy_reload_cb_t         prn_cb;
+	struct proxy_reload_node *prn_next;
+} proxy_reload_node_t;
+
+static pthread_mutex_t proxy_reload_mutex = PTHREAD_MUTEX_INITIALIZER;
+static proxy_reload_node_t *proxy_reload_cbs;
 
 /* Backend route descriptor (global default or per-domain override) */
 typedef struct proxy_route {
@@ -110,6 +120,10 @@ typedef struct proxy_route {
 	backend_tls_mode_t   pr_tls_mode;
 	char                 pr_sni[256];
 	int                  pr_tls_verify;
+	char                 pr_tls_ca[512];
+	char                 pr_tls_ciphers[512];
+	char                 pr_tls_min_ver[32];
+	int                  pr_custom_tls;
 	int                  pr_xforward;
 	int                  pr_proxy_proto;
 	int                  pr_timeout;
@@ -655,6 +669,12 @@ proxy_session_clear_msg(proxy_session_t *ps)
 	vtable_remove(ps->ps_table, "spamd_spam");
 	vtable_remove(ps->ps_table, "spamd_score");
 	vtable_remove(ps->ps_table, "spamd_symbols");
+	vtable_remove(ps->ps_table, "rspamd_spam");
+	vtable_remove(ps->ps_table, "rspamd_score");
+	vtable_remove(ps->ps_table, "rspamd_required_score");
+	vtable_remove(ps->ps_table, "rspamd_action");
+	vtable_remove(ps->ps_table, "rspamd_symbols");
+	vtable_remove(ps->ps_table, "rspamd_subject");
 	vtable_remove(ps->ps_table, "clamav_clean");
 	vtable_remove(ps->ps_table, "clamav_virus");
 	vtable_remove(ps->ps_table, "spf");
@@ -903,8 +923,49 @@ proxy_lookup_route(const char *domain)
 	return &proxy_default_route;
 }
 
+static SSL_CTX *
+proxy_acquire_server_tls_ctx(void)
+{
+	SSL_CTX *ctx;
+
+	pthread_mutex_lock(&proxy_tls_mutex);
+	ctx = proxy_server_tls_ctx;
+	if (ctx != NULL)
+		SSL_CTX_up_ref(ctx);
+	pthread_mutex_unlock(&proxy_tls_mutex);
+	return ctx;
+}
+
+static int
+proxy_has_server_tls_ctx(void)
+{
+	int has;
+
+	pthread_mutex_lock(&proxy_tls_mutex);
+	has = (proxy_server_tls_ctx != NULL);
+	pthread_mutex_unlock(&proxy_tls_mutex);
+	return has;
+}
+
+static SSL_CTX *
+proxy_acquire_route_tls_ctx(proxy_route_t *route)
+{
+	SSL_CTX *ctx;
+
+	if (route == NULL)
+		route = &proxy_default_route;
+
+	pthread_mutex_lock(&proxy_tls_mutex);
+	ctx = route->pr_tls_ctx;
+	if (ctx != NULL)
+		SSL_CTX_up_ref(ctx);
+	pthread_mutex_unlock(&proxy_tls_mutex);
+	return ctx;
+}
+
 static void
-proxy_setup_backend_client(proxy_session_t *ps, proxy_route_t *route)
+proxy_setup_backend_client(proxy_session_t *ps, proxy_route_t *route,
+    SSL_CTX *tls_ctx)
 {
 	smtp_client_cfg_t cfg;
 	smtp_peer_meta_t peer;
@@ -923,7 +984,7 @@ proxy_setup_backend_client(proxy_session_t *ps, proxy_route_t *route)
 	    ((cf_backend_helo_name && *cf_backend_helo_name) ?
 	     cf_backend_helo_name : cf_hostname);
 	cfg.scc_sni_host = route->pr_sni;
-	cfg.scc_tls_ctx = route->pr_tls_ctx;
+	cfg.scc_tls_ctx = tls_ctx;
 	cfg.scc_tls_mode = route->pr_tls_mode;
 	cfg.scc_tls_verify = route->pr_tls_verify;
 	cfg.scc_xforward = route->pr_xforward;
@@ -1247,7 +1308,7 @@ proxy_send_ehlo_response(proxy_session_t *ps)
 	if (cf_message_max_size > 0)
 		snprintf(caps[n++], sizeof(caps[0]), "SIZE %ld",
 		    (long)cf_message_max_size);
-	if (proxy_server_tls_ctx != NULL && ps->ps_client.tc_ssl == NULL)
+	if (proxy_has_server_tls_ctx() && ps->ps_client.tc_ssl == NULL)
 		snprintf(caps[n++], sizeof(caps[0]), "STARTTLS");
 	snprintf(caps[n++], sizeof(caps[0]), "ENHANCEDSTATUSCODES");
 	if (cf_smtp_smtputf8)
@@ -1311,12 +1372,16 @@ proxy_run_session(proxy_session_t *ps)
 
 	/* Implicit TLS (SMTPS / port 465) handshake before MS_CONNECT/banner */
 	if (ps->ps_smtps) {
+		SSL_CTX *tls_ctx = proxy_acquire_server_tls_ctx();
+		int ok;
+
 		if (cf_tls_handshake_timeout > 0)
 			tls_conn_set_timeout(&ps->ps_client,
 			    (int)cf_tls_handshake_timeout);
-		if (proxy_server_tls_ctx == NULL ||
-		    tls_conn_accept(&ps->ps_client, proxy_server_tls_ctx) != 0)
-		{
+		ok = (tls_ctx != NULL &&
+		    tls_conn_accept(&ps->ps_client, tls_ctx) == 0);
+		tls_ctx_free(tls_ctx);
+		if (!ok) {
 			log_error("%s: implicit TLS handshake failed", ps->ps_id);
 			return;
 		}
@@ -1468,8 +1533,11 @@ proxy_run_session(proxy_session_t *ps)
 			}
 			break;
 
-		case SMTP_CMD_STARTTLS:
-			if (proxy_server_tls_ctx == NULL) {
+		case SMTP_CMD_STARTTLS: {
+			SSL_CTX *tls_ctx;
+			int tls_rc;
+
+			if (!proxy_has_server_tls_ctx()) {
 				if (proxy_send_reply_raw(ps, "454", "4.7.0",
 				    "TLS not available") != 0)
 					goto close_stage;
@@ -1486,14 +1554,26 @@ proxy_run_session(proxy_session_t *ps)
 				    "Cannot pipeline commands with STARTTLS");
 				goto close_stage;
 			}
+			tls_ctx = proxy_acquire_server_tls_ctx();
+			if (tls_ctx == NULL) {
+				if (proxy_send_reply_raw(ps, "454", "4.7.0",
+				    "TLS not available") != 0)
+					goto close_stage;
+				break;
+			}
 			if (proxy_send_reply_raw(ps, "220", "2.0.0",
 			    "Ready to start TLS") != 0)
+			{
+				tls_ctx_free(tls_ctx);
 				goto close_stage;
+			}
 
 			if (cf_tls_handshake_timeout > 0)
 				tls_conn_set_timeout(&ps->ps_client,
 				    (int)cf_tls_handshake_timeout);
-			if (tls_conn_accept(&ps->ps_client, proxy_server_tls_ctx) != 0)
+			tls_rc = tls_conn_accept(&ps->ps_client, tls_ctx);
+			tls_ctx_free(tls_ctx);
+			if (tls_rc != 0)
 				goto close_stage;
 			if (cf_smtp_timeout > 0)
 				tls_conn_set_timeout(&ps->ps_client,
@@ -1516,6 +1596,7 @@ proxy_run_session(proxy_session_t *ps)
 			    (char *)vtable_get(ps->ps_table, "tls_cipher") ?
 			    (char *)vtable_get(ps->ps_table, "tls_cipher") : "unknown");
 			break;
+		}
 
 		case SMTP_CMD_MAIL:
 			if (cf_smtp_require_helo && !ps->ps_helo_seen) {
@@ -1656,9 +1737,15 @@ proxy_run_session(proxy_session_t *ps)
 			/* Lazy-connect to receiving MTA at first allowed RCPT TO */
 			memset(&be_reply, 0, sizeof(be_reply));
 			if (!ps->ps_backend.sc_connected) {
+				SSL_CTX *be_tls_ctx = proxy_acquire_route_tls_ctx(route);
+				int conn_rc;
+
 				ps->ps_route = route;
-				proxy_setup_backend_client(ps, route);
-				if (smtp_client_connect(&ps->ps_backend, &be_reply) != 0) {
+				proxy_setup_backend_client(ps, route, be_tls_ctx);
+				conn_rc = smtp_client_connect(&ps->ps_backend, &be_reply);
+				ps->ps_backend.sc_cfg.scc_tls_ctx = NULL;
+				tls_ctx_free(be_tls_ctx);
+				if (conn_rc != 0) {
 					ps->ps_recipients--;
 					ps->ps_route = NULL;
 					if (proxy_send_smtp_reply(ps, &be_reply) != 0)
@@ -1932,6 +2019,176 @@ proxy_sig_handler(int sig)
 }
 
 static void
+proxy_hup_handler(int sig)
+{
+	char b = 'R';
+	(void)sig;
+	proxy_reload_pending = 1;
+	if (proxy_wake_pipe[1] >= 0) {
+		ssize_t unused = write(proxy_wake_pipe[1], &b, 1);
+		(void)unused;
+	}
+}
+
+int
+proxy_reload_callback(proxy_reload_cb_t cb)
+{
+	proxy_reload_node_t *node;
+
+	if (cb == NULL)
+		return -1;
+
+	node = (proxy_reload_node_t *)calloc(1, sizeof(*node));
+	if (node == NULL)
+		return -1;
+	node->prn_cb = cb;
+
+	pthread_mutex_lock(&proxy_reload_mutex);
+	node->prn_next = proxy_reload_cbs;
+	proxy_reload_cbs = node;
+	pthread_mutex_unlock(&proxy_reload_mutex);
+	return 0;
+}
+
+int
+proxy_reload(void)
+{
+	SSL_CTX *new_server_ctx = NULL;
+	SSL_CTX *old_server_ctx = NULL;
+	SSL_CTX *new_default_be_ctx = NULL;
+	SSL_CTX *old_default_be_ctx = NULL;
+	SSL_CTX **new_route_ctxs = NULL;
+	SSL_CTX **old_route_ctxs = NULL;
+	proxy_route_t *r;
+	size_t nroutes = 0, i;
+	proxy_reload_node_t *cb;
+	int rc = 0;
+
+	pthread_mutex_lock(&proxy_reload_mutex);
+
+	/* 1. Rebuild server TLS context (validate completely before swapping) */
+	if (cf_tls_cert && *cf_tls_cert && cf_tls_key && *cf_tls_key) {
+		new_server_ctx = tls_server_ctx_create(cf_tls_cert,
+		    cf_tls_key, cf_tls_ca, cf_tls_ciphers, cf_tls_min_version,
+		    (int)cf_tls_verify_client);
+		if (new_server_ctx == NULL) {
+			log_error("proxy_reload: failed to reload server TLS "
+			    "cert=%s key=%s; keeping existing context",
+			    cf_tls_cert, cf_tls_key);
+			pthread_mutex_unlock(&proxy_reload_mutex);
+			return -1;
+		}
+	}
+
+	/* 2. Rebuild default & per-domain backend TLS contexts */
+	if (proxy_default_route.pr_tls_mode != BACKEND_TLS_NONE) {
+		new_default_be_ctx = tls_client_ctx_create(
+		    proxy_default_route.pr_tls_ca[0] ? proxy_default_route.pr_tls_ca : NULL,
+		    proxy_default_route.pr_tls_ciphers[0] ? proxy_default_route.pr_tls_ciphers : NULL,
+		    proxy_default_route.pr_tls_min_ver[0] ? proxy_default_route.pr_tls_min_ver : NULL,
+		    proxy_default_route.pr_tls_verify);
+		if (new_default_be_ctx == NULL) {
+			log_error("proxy_reload: failed to reload default backend TLS; "
+			    "keeping existing contexts");
+			tls_ctx_free(new_server_ctx);
+			pthread_mutex_unlock(&proxy_reload_mutex);
+			return -1;
+		}
+	}
+
+	for (r = proxy_domain_routes; r != NULL; r = r->pr_next)
+		nroutes++;
+
+	if (nroutes > 0) {
+		new_route_ctxs = (SSL_CTX **)calloc(nroutes, sizeof(SSL_CTX *));
+		old_route_ctxs = (SSL_CTX **)calloc(nroutes, sizeof(SSL_CTX *));
+		if (new_route_ctxs == NULL || old_route_ctxs == NULL) {
+			free(new_route_ctxs);
+			free(old_route_ctxs);
+			tls_ctx_free(new_default_be_ctx);
+			tls_ctx_free(new_server_ctx);
+			pthread_mutex_unlock(&proxy_reload_mutex);
+			return -1;
+		}
+
+		for (r = proxy_domain_routes, i = 0; r != NULL; r = r->pr_next, i++) {
+			if (r->pr_tls_mode == BACKEND_TLS_NONE)
+				continue;
+			if (!r->pr_custom_tls && new_default_be_ctx != NULL) {
+				SSL_CTX_up_ref(new_default_be_ctx);
+				new_route_ctxs[i] = new_default_be_ctx;
+			} else {
+				new_route_ctxs[i] = tls_client_ctx_create(
+				    r->pr_tls_ca[0] ? r->pr_tls_ca : NULL,
+				    r->pr_tls_ciphers[0] ? r->pr_tls_ciphers : NULL,
+				    r->pr_tls_min_ver[0] ? r->pr_tls_min_ver : NULL,
+				    r->pr_tls_verify);
+				if (new_route_ctxs[i] == NULL) {
+					size_t j;
+					log_error("proxy_reload: failed to reload TLS for "
+					    "backend_route[\"%s\"]; keeping existing contexts",
+					    r->pr_domain);
+					for (j = 0; j < i; j++)
+						tls_ctx_free(new_route_ctxs[j]);
+					free(new_route_ctxs);
+					free(old_route_ctxs);
+					tls_ctx_free(new_default_be_ctx);
+					tls_ctx_free(new_server_ctx);
+					pthread_mutex_unlock(&proxy_reload_mutex);
+					return -1;
+				}
+			}
+		}
+	}
+
+	/* 3. Atomically swap all SSL_CTX pointers under proxy_tls_mutex */
+	pthread_mutex_lock(&proxy_tls_mutex);
+	if (new_server_ctx != NULL) {
+		old_server_ctx = proxy_server_tls_ctx;
+		proxy_server_tls_ctx = new_server_ctx;
+	}
+	if (new_default_be_ctx != NULL) {
+		old_default_be_ctx = proxy_default_route.pr_tls_ctx;
+		proxy_default_route.pr_tls_ctx = new_default_be_ctx;
+		proxy_default_route.pr_owns_tls_ctx = 1;
+	}
+	for (r = proxy_domain_routes, i = 0; r != NULL && new_route_ctxs != NULL;
+	    r = r->pr_next, i++)
+	{
+		if (new_route_ctxs[i] != NULL) {
+			old_route_ctxs[i] = r->pr_owns_tls_ctx ? r->pr_tls_ctx : NULL;
+			r->pr_tls_ctx = new_route_ctxs[i];
+			r->pr_owns_tls_ctx = 1;
+		}
+	}
+	pthread_mutex_unlock(&proxy_tls_mutex);
+
+	/* 4. Release old SSL_CTX references (active SSL sessions hold their own ref) */
+	tls_ctx_free(old_server_ctx);
+	tls_ctx_free(old_default_be_ctx);
+	if (old_route_ctxs != NULL) {
+		for (i = 0; i < nroutes; i++)
+			tls_ctx_free(old_route_ctxs[i]);
+		free(old_route_ctxs);
+	}
+	free(new_route_ctxs);
+
+	/* 5. Notify modules (e.g. DKIM key reload) */
+	for (cb = proxy_reload_cbs; cb != NULL; cb = cb->prn_next) {
+		if (cb->prn_cb() != 0)
+			rc = -1;
+	}
+
+	pthread_mutex_unlock(&proxy_reload_mutex);
+
+	if (rc == 0)
+		log_info("proxy: reloaded TLS certificates and signing keys");
+	else
+		log_error("proxy: reload completed with module errors");
+	return rc;
+}
+
+static void
 proxy_accept_one(int listen_fd, int smtps)
 {
 	struct sockaddr_storage src, dst;
@@ -2093,6 +2350,15 @@ proxy_init_routes(void)
 		snprintf(proxy_default_route.pr_helo_name,
 		    sizeof(proxy_default_route.pr_helo_name), "%s",
 		    cf_backend_helo_name);
+	if (cf_backend_tls_ca && *cf_backend_tls_ca)
+		snprintf(proxy_default_route.pr_tls_ca,
+		    sizeof(proxy_default_route.pr_tls_ca), "%s", cf_backend_tls_ca);
+	if (be_ciphers && *be_ciphers)
+		snprintf(proxy_default_route.pr_tls_ciphers,
+		    sizeof(proxy_default_route.pr_tls_ciphers), "%s", be_ciphers);
+	if (be_min_ver && *be_min_ver)
+		snprintf(proxy_default_route.pr_tls_min_ver,
+		    sizeof(proxy_default_route.pr_tls_min_ver), "%s", be_min_ver);
 
 	if (proxy_default_route.pr_tls_mode != BACKEND_TLS_NONE) {
 		proxy_default_route.pr_tls_ctx = tls_client_ctx_create(
@@ -2208,10 +2474,19 @@ proxy_init_routes(void)
 
 			proxy_route_set_default_sni(r);
 
+			r->pr_custom_tls = custom_tls;
+			if (tls_ca && *tls_ca)
+				snprintf(r->pr_tls_ca, sizeof(r->pr_tls_ca), "%s", tls_ca);
+			if (tls_ciph && *tls_ciph)
+				snprintf(r->pr_tls_ciphers, sizeof(r->pr_tls_ciphers), "%s", tls_ciph);
+			if (tls_min && *tls_min)
+				snprintf(r->pr_tls_min_ver, sizeof(r->pr_tls_min_ver), "%s", tls_min);
+
 			if (r->pr_tls_mode != BACKEND_TLS_NONE) {
 				if (!custom_tls && proxy_default_route.pr_tls_ctx != NULL) {
+					SSL_CTX_up_ref(proxy_default_route.pr_tls_ctx);
 					r->pr_tls_ctx = proxy_default_route.pr_tls_ctx;
-					r->pr_owns_tls_ctx = 0;
+					r->pr_owns_tls_ctx = 1;
 				} else {
 					r->pr_tls_ctx = tls_client_ctx_create(
 					    tls_ca, tls_ciph, tls_min, r->pr_tls_verify);
@@ -2395,6 +2670,14 @@ proxy_clear(void)
 	tls_ctx_free(proxy_server_tls_ctx);
 	proxy_server_tls_ctx = NULL;
 
+	pthread_mutex_lock(&proxy_reload_mutex);
+	while (proxy_reload_cbs != NULL) {
+		proxy_reload_node_t *cb_next = proxy_reload_cbs->prn_next;
+		free(proxy_reload_cbs);
+		proxy_reload_cbs = cb_next;
+	}
+	pthread_mutex_unlock(&proxy_reload_mutex);
+
 	if (proxy_ip_conns_init) {
 		sht_clear(&proxy_ip_conns);
 		proxy_ip_conns_init = 0;
@@ -2434,12 +2717,21 @@ proxy_run(void)
 		log_sys_die(EX_OSERR, "proxy_run: calloc");
 
 	proxy_running = 1;
+	proxy_reload_pending = 0;
 	util_signal(SIGINT, proxy_sig_handler);
 	util_signal(SIGTERM, proxy_sig_handler);
+	util_signal(SIGHUP, proxy_hup_handler);
 
 	while (proxy_running) {
 		int ready;
 		size_t i;
+
+		if (proxy_reload_pending) {
+			proxy_reload_pending = 0;
+			if (proxy_reload() != 0)
+				log_error("proxy: SIGHUP reload failed; "
+				    "continuing with previous certificates/keys");
+		}
 
 		proxy_reap_workers(0);
 
@@ -2467,6 +2759,13 @@ proxy_run(void)
 			char drain[64];
 			while (read(proxy_wake_pipe[0], drain, sizeof(drain)) > 0)
 				;
+		}
+
+		if (proxy_reload_pending) {
+			proxy_reload_pending = 0;
+			if (proxy_reload() != 0)
+				log_error("proxy: SIGHUP reload failed; "
+				    "continuing with previous certificates/keys");
 		}
 
 		for (i = 0; i < proxy_listener_count; i++) {

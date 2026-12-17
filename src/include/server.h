@@ -26,5 +26,6 @@ int server_quit(int sock, int argc, char **argv);
 int server_greylist_dump(int sock, int argc, char **argv);
 int server_greylist_pass(int sock, int argc, char **argv);
 int server_table_dump(int sock, int argc, char **argv);
+int server_reload(int sock, int argc, char **argv);
 
 #endif /* _SERVER_H_ */

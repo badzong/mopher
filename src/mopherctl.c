@@ -30,6 +30,7 @@ static moctl_command_t moctl_commands[] = {
 	{"dump", "table_dump", 2, 1},
 	{"greylist dump", "greylist_dump", 2, 1},
 	{"greylist pass", "greylist_pass", 5, 0},
+	{"reload", "reload", 1, 0},
 	{NULL, NULL, 0, 0}
 };
 
@@ -63,6 +64,9 @@ moctl_usage(void)
 	log_error("%s", "");
 	log_error("greylist pass <origin> <from> <rcpt>");
 	log_error("        Temporarily whitelist triplet.");
+	log_error("%s", "");
+	log_error("reload");
+	log_error("        Reload TLS certificates and DKIM signing keys.");
 	log_error("%s", "");
 
 	exit(EX_USAGE);

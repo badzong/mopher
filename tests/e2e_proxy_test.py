@@ -21,6 +21,7 @@ Usage:
 import argparse
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -37,6 +38,7 @@ import time
 import unittest
 
 MOPHERD = "/usr/sbin/mopherd"
+MOPHERCTL = "/usr/sbin/mopherctl"
 ENABLE_VALGRIND = False
 
 
@@ -2010,6 +2012,8 @@ eom accept
             "eom accept\n", listen_port=p,
         )
         h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
         try:
             with smtplib.SMTP("127.0.0.1", p, timeout=10) as s:
                 s.ehlo("c.test")
@@ -3256,6 +3260,8 @@ eom accept
             "eom accept\n", listen_port=p, rdns_lookup=0,
         )
         h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
         try:
             # 1. Attack #21: Global max_connections across distinct IPs (127.0.0.20..22 -> 23 gets 421)
             held = []
@@ -3686,6 +3692,8 @@ class TestProxyConfigAndRouting(unittest.TestCase):
             "eom accept\n", listen_port=p,
         )
         h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
         try:
             # 1. Exact route alpha.test -> be_alpha only
             with smtplib.SMTP("127.0.0.1", p, timeout=10) as s:
@@ -3757,6 +3765,8 @@ class TestProxyConfigAndRouting(unittest.TestCase):
             "eom accept\n", listen_port=p1,
         )
         h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
         try:
             ctx = ssl.create_default_context(cafile=self.pki["ca_crt"])
             for port in (p1, p2):
@@ -3808,6 +3818,8 @@ class TestProxyConfigAndRouting(unittest.TestCase):
             "eom accept\n", listen_port=p,
         )
         h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
         try:
             # 1. EHLO omits disabled extensions; strict_envelope rejects bare addr; max_recipients=2 defers 3rd with 452
             cli = RawSMTPClient(p)
@@ -3875,6 +3887,601 @@ class TestProxyConfigAndRouting(unittest.TestCase):
         finally:
             h.stop()
             be.close()
+
+
+class MockRspamdServer:
+    """In-process HTTP/1.1 /checkv2 mock Rspamd server for E2E testing."""
+
+    def __init__(self, handler_fn=None, required_password=None):
+        self.stop_evt = threading.Event()
+        self.lock = threading.Lock()
+        self.requests = []
+        self.handler_fn = handler_fn
+        self.required_password = required_password
+
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.port = self.srv.getsockname()[1]
+        self.srv.listen(32)
+        self.srv.settimeout(0.2)
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    def _accept_loop(self):
+        while not self.stop_evt.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._handle, args=(conn,), daemon=True)
+            t.start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(5.0)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            hdr_raw, rest = buf.split(b"\r\n\r\n", 1)
+            lines = hdr_raw.decode("utf-8", errors="replace").split("\r\n")
+            req_line = lines[0]
+            headers = {}
+            rcpts = []
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kl = k.strip().lower()
+                    vl = v.strip()
+                    if kl == "rcpt":
+                        rcpts.append(vl)
+                    else:
+                        headers[kl] = vl
+            clen = int(headers.get("content-length", "0"))
+            body = rest
+            while len(body) < clen:
+                chunk = conn.recv(min(8192, clen - len(body)))
+                if not chunk:
+                    break
+                body += chunk
+            body = body[:clen]
+
+            rec = {
+                "request_line": req_line,
+                "headers": headers,
+                "rcpts": rcpts,
+                "body": body.decode("utf-8", errors="replace"),
+            }
+            with self.lock:
+                self.requests.append(rec)
+
+            if self.required_password is not None:
+                if headers.get("password") != self.required_password:
+                    conn.sendall(
+                        b"HTTP/1.1 403 Forbidden\r\n"
+                        b"Content-Length: 12\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b"Unauthorized"
+                    )
+                    return
+
+            status = 200
+            chunked = False
+            payload = {
+                "score": 0.0,
+                "required_score": 15.0,
+                "action": "no action",
+                "symbols": {},
+            }
+            if self.handler_fn is not None:
+                res = self.handler_fn(rec)
+                if isinstance(res, tuple):
+                    status, payload, chunked = res
+                else:
+                    payload = res
+
+            raw_json = json.dumps(payload).encode("utf-8")
+            if status != 200:
+                resp = (
+                    f"HTTP/1.1 {status} Error\r\n"
+                    f"Content-Length: {len(raw_json)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("utf-8") + raw_json
+            elif chunked:
+                # Split across two HTTP/1.1 chunks to verify dechunking
+                mid = max(1, len(raw_json) // 2)
+                c1, c2 = raw_json[:mid], raw_json[mid:]
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                    + f"{len(c1):x}\r\n".encode("ascii") + c1 + b"\r\n"
+                    + f"{len(c2):x}\r\n".encode("ascii") + c2 + b"\r\n"
+                    + b"0\r\n\r\n"
+                )
+            else:
+                resp = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(raw_json)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("utf-8") + raw_json
+            conn.sendall(resp)
+        finally:
+            conn.close()
+
+    def close(self):
+        self.stop_evt.set()
+        self.srv.close()
+        self.thread.join(timeout=3)
+
+
+class TestTLSReload(unittest.TestCase):
+    """Zero-downtime TLS certificate reload via SIGHUP and mopherctl reload."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_reload_")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _gen_ca_and_cert(self, ca_crt, ca_key, prefix, cn):
+        key = os.path.join(self.tmp.name, f"{prefix}.key")
+        csr = os.path.join(self.tmp.name, f"{prefix}.csr")
+        crt = os.path.join(self.tmp.name, f"{prefix}.crt")
+        ext = os.path.join(self.tmp.name, f"{prefix}.ext")
+        with open(ext, "w") as f:
+            f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                    "extendedKeyUsage=serverAuth\n")
+        run_cmd([
+            "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key, "-out", csr, "-subj", f"/CN={cn}",
+        ])
+        run_cmd([
+            "openssl", "x509", "-req", "-in", csr,
+            "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+            "-out", crt, "-days", "1", "-extfile", ext,
+        ])
+        return crt, key
+
+    def _fetch_peer_cn(self, port, ca_crt):
+        ctx = ssl.create_default_context(cafile=ca_crt)
+        cli = RawSMTPClient(port)
+        try:
+            self.assertEqual(cli.read_reply()[0], 220)
+            self.assertEqual(cli.cmd("EHLO probe.test")[0], 250)
+            cli.starttls(ctx)
+            cert = cli.sock.getpeercert()
+            cli.cmd("QUIT")
+            for rdn in cert.get("subject", ()):
+                for k, v in rdn:
+                    if k == "commonName":
+                        return v
+            return None
+        finally:
+            cli.close()
+
+    def test_01_sighup_and_mopherctl_reload_zero_downtime(self):
+        """SIGHUP and mopherctl reload swap TLS certs without breaking in-flight TLS sessions; bad certs keep old ctx."""
+        ca_key = os.path.join(self.tmp.name, "ca.key")
+        ca_crt = os.path.join(self.tmp.name, "ca.crt")
+        run_cmd([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", ca_key, "-out", ca_crt,
+            "-days", "1", "-nodes", "-subj", "/CN=Reload Test CA",
+        ])
+
+        cert_a, key_a = self._gen_ca_and_cert(ca_crt, ca_key, "a", "cert-a.mopher.test")
+        cert_b, key_b = self._gen_ca_and_cert(ca_crt, ca_key, "b", "cert-b.mopher.test")
+        cert_c, key_c = self._gen_ca_and_cert(ca_crt, ca_key, "c", "cert-c.mopher.test")
+
+        live_crt = os.path.join(self.tmp.name, "live.crt")
+        live_key = os.path.join(self.tmp.name, "live.key")
+        shutil.copyfile(cert_a, live_crt)
+        shutil.copyfile(key_a, live_key)
+
+        be = RecordingBackendMTA(allow_xforward=False)
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "tls_reload",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'tls_cert = "{live_crt}"\n'
+            f'tls_key = "{live_key}"\n',
+            "eom accept\n", listen_port=p,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            # 1. Start an in-flight STARTTLS session on Cert A and hold it open
+            ctx = ssl.create_default_context(cafile=ca_crt)
+            inflight = RawSMTPClient(p)
+            try:
+                self.assertEqual(inflight.read_reply()[0], 220)
+                self.assertEqual(inflight.cmd("EHLO inflight.test")[0], 250)
+                inflight.starttls(ctx)
+                inflight_cn = dict(x[0] for x in inflight.sock.getpeercert()["subject"])["commonName"]
+                self.assertEqual(inflight_cn, "cert-a.mopher.test")
+                self.assertEqual(inflight.cmd("EHLO inflight.test")[0], 250)
+                self.assertEqual(inflight.cmd("MAIL FROM:<s@example.com>")[0], 250)
+
+                # 2. Replace live cert/key with Cert B and send SIGHUP
+                shutil.copyfile(cert_b, live_crt)
+                shutil.copyfile(key_b, live_key)
+                h.proc.send_signal(signal.SIGHUP)
+
+                # Poll until new connection presents Cert B
+                deadline = time.time() + 5.0
+                got_cn = None
+                while time.time() < deadline:
+                    got_cn = self._fetch_peer_cn(p, ca_crt)
+                    if got_cn == "cert-b.mopher.test":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(got_cn, "cert-b.mopher.test")
+
+                # 3. Complete the in-flight Cert-A session seamlessly!
+                self.assertEqual(inflight.cmd("RCPT TO:<r@example.org>")[0], 250)
+                self.assertEqual(inflight.cmd("DATA")[0], 354)
+                inflight.send_raw("Subject: In-flight across SIGHUP\r\n\r\nSurvived reload!\r\n.\r\n")
+                self.assertEqual(inflight.read_reply()[0], 250)
+                inflight.cmd("QUIT")
+            finally:
+                inflight.close()
+
+            self.assertEqual(len(be.messages), 1)
+            self.assertIn("Survived reload!", be.messages[0]["raw"].decode("utf-8"))
+
+            # 4. Replace live cert/key with Cert C and reload via mopherctl reload
+            shutil.copyfile(cert_c, live_crt)
+            shutil.copyfile(key_c, live_key)
+            res = run_cmd([MOPHERCTL, "-s", f"unix:{h.ctrl_sock}", "reload"])
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(self._fetch_peer_cn(p, ca_crt), "cert-c.mopher.test")
+
+            # 5. Write a corrupt cert/key mismatch -> mopherctl reload fails AND Cert C stays active!
+            shutil.copyfile(cert_a, live_crt)  # mismatched with key_c!
+            bad_res = run_cmd([MOPHERCTL, "-s", f"unix:{h.ctrl_sock}", "reload"], check=False)
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertEqual(self._fetch_peer_cn(p, ca_crt), "cert-c.mopher.test")
+        finally:
+            h.stop()
+            be.close()
+
+
+class TestMultiDomainDualDKIM(unittest.TestCase):
+    """Per-domain & dual-algorithm (RSA-SHA256 + Ed25519-SHA256) DKIM signing + DMARC alignment."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_dkim_multi_")
+        self.dns = None
+
+    def tearDown(self):
+        if self.dns is not None:
+            self.dns.stop()
+        self.tmp.cleanup()
+
+    def _gen_rsa_key(self, name):
+        priv = os.path.join(self.tmp.name, f"{name}.rsa.key")
+        pub = os.path.join(self.tmp.name, f"{name}.rsa.pub")
+        run_cmd(["openssl", "genrsa", "-out", priv, "2048"])
+        run_cmd(["openssl", "rsa", "-in", priv, "-pubout", "-out", pub])
+        return priv, _pem_pubkey_to_b64(pub)
+
+    def _gen_ed25519_key(self, name):
+        priv = os.path.join(self.tmp.name, f"{name}.ed25519.key")
+        pub = os.path.join(self.tmp.name, f"{name}.ed25519.pub")
+        run_cmd(["openssl", "genpkey", "-algorithm", "ED25519", "-out", priv])
+        run_cmd(["openssl", "pkey", "-in", priv, "-pubout", "-out", pub])
+        # Extract raw 32-byte Ed25519 public key (RFC 8463 p= format: last 32 bytes of SPKI DER)
+        der = base64.b64decode(_pem_pubkey_to_b64(pub))
+        raw_b64 = base64.b64encode(der[-32:]).decode("ascii")
+        return priv, raw_b64
+
+    def test_01_per_domain_dual_rsa_ed25519_signing_and_verification(self):
+        """Dual RSA+Ed25519 signing for alpha.test, single key for beta.test, wildcard .wild.test, and reload."""
+        alpha_rsa_key, alpha_rsa_pub = self._gen_rsa_key("alpha")
+        alpha_ed_key, alpha_ed_pub = self._gen_ed25519_key("alpha")
+        beta_rsa_key, beta_rsa_pub = self._gen_rsa_key("beta")
+        beta_rsa_key2, beta_rsa_pub2 = self._gen_rsa_key("beta2")
+        wild_rsa_key, wild_rsa_pub = self._gen_rsa_key("wild")
+
+        live_beta_key = os.path.join(self.tmp.name, "live_beta.key")
+        shutil.copyfile(beta_rsa_key, live_beta_key)
+
+        dns_lines = [
+            _format_dnsmasq_txt("rsa1._domainkey.alpha.test", f"v=DKIM1; k=rsa; p={alpha_rsa_pub}"),
+            _format_dnsmasq_txt("ed1._domainkey.alpha.test", f"v=DKIM1; k=ed25519; p={alpha_ed_pub}"),
+            _format_dnsmasq_txt("_dmarc.alpha.test", "v=DMARC1; p=reject; adkim=s; aspf=r"),
+            _format_dnsmasq_txt("b1._domainkey.beta.test", f"v=DKIM1; k=rsa; p={beta_rsa_pub}"),
+            _format_dnsmasq_txt("_dmarc.beta.test", "v=DMARC1; p=reject; adkim=s"),
+            _format_dnsmasq_txt("w1._domainkey.wild.test", f"v=DKIM1; k=rsa; p={wild_rsa_pub}"),
+            _format_dnsmasq_txt("_dmarc.wild.test", "v=DMARC1; p=reject; adkim=r"),
+        ]
+        self.dns = DnsmasqHarness(self.tmp.name, dns_lines)
+        self.dns.start()
+
+        # 1. Outbound signing proxy
+        be_out = RecordingBackendMTA(allow_xforward=False)
+        p_out = get_free_port()
+        h_out = MopherProxyHarness(
+            self.tmp.name, "dkim_sign",
+            f'listen_socket = "inet:{p_out}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_out.port}@127.0.0.1"\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n'
+            f'dkim_sign_domain["alpha.test"] = (\n'
+            f'    {{ selector = "rsa1", algorithm = "rsa-sha256", key = "{alpha_rsa_key}" }},\n'
+            f'    {{ selector = "ed1",  algorithm = "ed25519-sha256", key = "{alpha_ed_key}" }}\n'
+            f')\n'
+            f'dkim_sign_domain["beta.test"] = {{\n'
+            f'    selector = "b1", algorithm = "rsa-sha256", key = "{live_beta_key}"\n'
+            f'}}\n'
+            f'dkim_sign_domain[".wild.test"] = {{\n'
+            f'    selector = "w1", algorithm = "rsa-sha256", key = "{wild_rsa_key}"\n'
+            f'}}\n',
+            "eom accept\n", listen_port=p_out,
+        )
+        # 2. Inbound verifying proxy (verifies both RSA & Ed25519 + DMARC alignment via dnsmasq!)
+        be_in = RecordingBackendMTA(allow_xforward=False)
+        p_in = get_free_port()
+        h_in = MopherProxyHarness(
+            self.tmp.name, "dkim_verify",
+            f'listen_socket = "inet:{p_in}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be_in.port}@127.0.0.1"\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n',
+            'eom add header "X-DKIM" value dkim\n'
+            'eom add header "X-DKIM-Count" value ((dkim_count == 2) ? "2" : ((dkim_count == 1) ? "1" : "0"))\n'
+            'eom add header "X-DKIM-Valid" value ((dkim_valid == 2) ? "2" : ((dkim_valid == 1) ? "1" : "0"))\n'
+            'eom add header "X-DMARC" value dmarc\n'
+            'eom accept\n',
+            listen_port=p_in,
+        )
+
+        h_out.start()
+        h_in.start()
+        try:
+            def send_raw_msg(port, sender, rcpt, raw_msg):
+                cli = RawSMTPClient(port)
+                try:
+                    self.assertEqual(cli.read_reply()[0], 220)
+                    self.assertEqual(cli.cmd("EHLO mta.test")[0], 250)
+                    self.assertEqual(cli.cmd(f"MAIL FROM:<{sender}>")[0], 250)
+                    self.assertEqual(cli.cmd(f"RCPT TO:<{rcpt}>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    cli.send_raw(raw_msg + "\r\n.\r\n")
+                    self.assertEqual(cli.read_reply()[0], 250)
+                    cli.cmd("QUIT")
+                finally:
+                    cli.close()
+
+            # A. alpha.test -> dual RSA-SHA256 + Ed25519-SHA256 signatures
+            send_raw_msg(
+                p_out, "alice@alpha.test", "bob@dest.test",
+                "From: Alice <alice@alpha.test>\r\n"
+                "To: Bob <bob@dest.test>\r\n"
+                "Subject: Dual Algo Test\r\n"
+                "Date: Wed, 16 Dec 2026 22:00:00 +0000\r\n"
+                "Message-ID: <dual1@alpha.test>\r\n\r\n"
+                "Hello dual RSA + Ed25519!"
+            )
+            signed_alpha = be_out.messages[-1]["raw"].decode("utf-8")
+            sigs = [ln for ln in signed_alpha.split("\r\n") if ln.lower().startswith("dkim-signature:")]
+            self.assertEqual(len(sigs), 2, f"Expected 2 DKIM-Signature headers, got:\n{signed_alpha}")
+            self.assertIn("a=rsa-sha256", signed_alpha)
+            self.assertIn("s=rsa1", signed_alpha)
+            self.assertIn("a=ed25519-sha256", signed_alpha)
+            self.assertIn("s=ed1", signed_alpha)
+            self.assertIn("d=alpha.test", signed_alpha)
+
+            # Verify signed_alpha on inbound proxy -> BOTH signatures pass + DMARC passes!
+            send_raw_msg(p_in, "alice@alpha.test", "bob@dest.test", signed_alpha.rstrip("\r\n"))
+            verified_alpha = be_in.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-DKIM: pass\r\n", verified_alpha)
+            self.assertIn("X-DKIM-Count: 2\r\n", verified_alpha)
+            self.assertIn("X-DKIM-Valid: 2\r\n", verified_alpha)
+            self.assertIn("X-DMARC: pass\r\n", verified_alpha)
+
+            # B. beta.test -> signed with beta.test key ONLY
+            send_raw_msg(
+                p_out, "bob@beta.test", "dest@dest.test",
+                "From: bob@beta.test\r\nSubject: Beta\r\nMessage-ID: <b1@beta.test>\r\n\r\nBeta body"
+            )
+            signed_beta = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("d=beta.test", signed_beta)
+            self.assertIn("s=b1", signed_beta)
+            self.assertNotIn("d=alpha.test", signed_beta)
+            send_raw_msg(p_in, "bob@beta.test", "dest@dest.test", signed_beta.rstrip("\r\n"))
+            verified_beta = be_in.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-DKIM: pass\r\n", verified_beta)
+            self.assertIn("X-DMARC: pass\r\n", verified_beta)
+
+            # C. sub.wild.test -> wildcard .wild.test signs with d=wild.test, relaxed DMARC passes!
+            send_raw_msg(
+                p_out, "news@sub.wild.test", "dest@dest.test",
+                "From: news@sub.wild.test\r\nSubject: Wild\r\nMessage-ID: <w1@sub.wild.test>\r\n\r\nWild body"
+            )
+            signed_wild = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("d=wild.test", signed_wild)
+            self.assertIn("s=w1", signed_wild)
+            send_raw_msg(p_in, "news@sub.wild.test", "dest@dest.test", signed_wild.rstrip("\r\n"))
+            verified_wild = be_in.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-DKIM: pass\r\n", verified_wild)
+            self.assertIn("X-DMARC: pass\r\n", verified_wild)
+
+            # D. Unconfigured domain -> NOT signed (no misaligned DKIM-Signature added)
+            send_raw_msg(
+                p_out, "other@unknown.test", "dest@dest.test",
+                "From: other@unknown.test\r\nSubject: None\r\n\r\nNo sig"
+            )
+            unsigned_msg = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertNotIn("DKIM-Signature:", unsigned_msg)
+
+            # E. Hot-reload DKIM key for beta.test via mopherctl reload -> old DNS pubkey now fails!
+            shutil.copyfile(beta_rsa_key2, live_beta_key)
+            res = run_cmd([MOPHERCTL, "-s", f"unix:{h_out.ctrl_sock}", "reload"])
+            self.assertEqual(res.returncode, 0)
+            send_raw_msg(
+                p_out, "bob@beta.test", "dest@dest.test",
+                "From: bob@beta.test\r\nSubject: Rotated\r\nMessage-ID: <b2@beta.test>\r\n\r\nRotated key"
+            )
+            signed_beta_rotated = be_out.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("d=beta.test", signed_beta_rotated)
+            send_raw_msg(p_in, "bob@beta.test", "dest@dest.test", signed_beta_rotated.rstrip("\r\n"))
+            verified_rotated = be_in.messages[-1]["raw"].decode("utf-8")
+            # Since DNS still holds beta_rsa_pub (key #1), signature made with key #2 must fail verification,
+            # proving the reloaded private key was actually activated!
+            self.assertIn("X-DKIM: fail\r\n", verified_rotated)
+        finally:
+            h_in.stop()
+            h_out.stop()
+            be_in.close()
+            be_out.close()
+
+
+class TestNativeRspamd(unittest.TestCase):
+    """End-to-end tests for the native Rspamd (/checkv2) module."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_rspamd_")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_01_rspamd_ham_greylist_spam_chunked_and_error(self):
+        """Native rspamd.so sends full metadata + raw message, parses JSON & chunked replies, exposes ACL symbols."""
+        def rspamd_handler(rec):
+            body = rec["body"]
+            if "X-Test-Case: spam" in body:
+                return (
+                    200,
+                    {
+                        "score": 18.25,
+                        "required_score": 15.0,
+                        "action": "reject",
+                        "subject": "***SPAM*** Buy now",
+                        "symbols": {
+                            "GTUBE": {"name": "GTUBE", "score": 1000.0},
+                            "BAYES_SPAM": {"name": "BAYES_SPAM", "score": 5.1},
+                        },
+                    },
+                    True,  # Test Transfer-Encoding: chunked decoding too!
+                )
+            if "X-Test-Case: greylist" in body:
+                return (
+                    200,
+                    {
+                        "score": 4.5,
+                        "required_score": 15.0,
+                        "action": "greylist",
+                        "symbols": {"GREYLIST_CHECK": {"score": 0.0}},
+                    },
+                    False,
+                )
+            if "X-Test-Case: error" in body:
+                return (500, {"error": "internal"}, False)
+            return (
+                200,
+                {
+                    "score": -1.25,
+                    "required_score": 15.0,
+                    "action": "no action",
+                    "symbols": {"DKIM_SIGNED": {"score": -0.1}, "HAM_RULE": {"score": -1.15}},
+                },
+                False,
+            )
+
+        rspamd = MockRspamdServer(handler_fn=rspamd_handler, required_password="s3cr3t-password")
+        be = RecordingBackendMTA(allow_xforward=False)
+        p = get_free_port()
+        h = MopherProxyHarness(
+            self.tmp.name, "rspamd",
+            f'listen_socket = "inet:{p}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'rspamd_socket = "inet:{rspamd.port}@127.0.0.1"\n'
+            f'rspamd_password = "s3cr3t-password"\n'
+            f'rspamd_timeout = 5\n',
+            'eom rspamd_action == RSPAMD_REJECT && "GTUBE" in rspamd_symbols && rspamd_spam == 1 '
+            'reject reply "550" xcode "5.7.1" message "Rejected by Rspamd"\n'
+            'eom rspamd_action == RSPAMD_GREYLIST '
+            'tempfail reply "451" xcode "4.7.1" message "Greylisted by Rspamd"\n'
+            'eom add header "X-Rspamd-Action" value rspamd_action\n'
+            'eom "HAM_RULE" in rspamd_symbols && rspamd_spam == 0 && rspamd_score < 0.0 '
+            'add header "X-Rspamd-Ham" value "yes"\n'
+            'eom accept\n',
+            listen_port=p,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+        try:
+            def send_case(tc_hdr, rcpts=("rcpt1@example.org",)):
+                cli = RawSMTPClient(p)
+                try:
+                    self.assertEqual(cli.read_reply()[0], 220)
+                    self.assertEqual(cli.cmd("EHLO sender.rspamd.test")[0], 250)
+                    self.assertEqual(cli.cmd("MAIL FROM:<sender@example.com>")[0], 250)
+                    for r in rcpts:
+                        self.assertEqual(cli.cmd(f"RCPT TO:<{r}>")[0], 250)
+                    self.assertEqual(cli.cmd("DATA")[0], 354)
+                    cli.send_raw(
+                        f"From: sender@example.com\r\n"
+                        f"Subject: Rspamd Test\r\n"
+                        f"X-Test-Case: {tc_hdr}\r\n\r\n"
+                        f"Body for {tc_hdr}\r\n.\r\n"
+                    )
+                    code, lines = cli.read_reply()
+                    cli.cmd("QUIT")
+                    return code, lines
+                finally:
+                    cli.close()
+
+            # 1. Ham -> accepted with X-Rspamd-Action & X-Rspamd-Ham headers, full metadata sent to Rspamd
+            c, _ = send_case("ham", rcpts=("u1@example.org", "u2@example.org"))
+            self.assertEqual(c, 250)
+            self.assertEqual(len(be.messages), 1)
+            msg0 = be.messages[0]["raw"].decode("utf-8")
+            self.assertIn("X-Rspamd-Action: no action\r\n", msg0)
+            self.assertIn("X-Rspamd-Ham: yes\r\n", msg0)
+            self.assertIn("rspamd_score=-1.25", msg0)
+
+            req0 = rspamd.requests[0]
+            self.assertEqual(req0["request_line"], "POST /checkv2 HTTP/1.1")
+            self.assertEqual(req0["headers"].get("ip"), "127.0.0.1")
+            self.assertEqual(req0["headers"].get("helo"), "sender.rspamd.test")
+            self.assertEqual(req0["headers"].get("from"), "sender@example.com")
+            self.assertEqual(req0["headers"].get("password"), "s3cr3t-password")
+            self.assertEqual(req0["rcpts"], ["u1@example.org", "u2@example.org"])
+            self.assertIn("Body for ham", req0["body"])
+
+            # 2. Greylist -> 451 4.7.1, never delivered to backend
+            c, lines = send_case("greylist")
+            self.assertEqual(c, 451)
+            self.assertIn("Greylisted by Rspamd", lines[0])
+            self.assertEqual(len(be.messages), 1)
+
+            # 3. Spam (chunked JSON response!) -> 550 5.7.1, never delivered to backend
+            c, lines = send_case("spam")
+            self.assertEqual(c, 550)
+            self.assertIn("Rejected by Rspamd", lines[0])
+            self.assertEqual(len(be.messages), 1)
+
+            # 4. Rspamd 500 error -> graceful 451 tempfail (ACL error), no crash, not delivered
+            c, _ = send_case("error")
+            self.assertEqual(c, 451)
+            self.assertEqual(len(be.messages), 1)
+        finally:
+            h.stop()
+            be.close()
+            rspamd.close()
 
 
 def main():

@@ -1,0 +1,34 @@
+Source: mopher
+Section: mail
+Priority: optional
+Maintainer: Manuel Badzong <manuel@badzong.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ autoconf,
+ bison,
+ flex,
+ pkg-config,
+ libssl-dev,
+ libidn2-dev,
+ libsqlite3-dev,
+ libdb-dev,
+ libpq-dev,
+ default-libmysqlclient-dev | libmariadb-dev,
+ libmongoc-dev,
+ libmaxminddb-dev
+Standards-Version: 4.6.2
+Homepage: https://github.com/badzong/mopher
+Rules-Requires-Root: no
+
+Package: mopher
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, adduser
+Description: Standalone before-queue SMTP/SMTPS mail proxy and ACL filter
+ Mopher is a multi-threaded before-queue SMTP and SMTPS proxy with TLS
+ termination, lazy backend recipient validation, per-domain backend routing,
+ and an expressive ACL policy engine.
+ .
+ Built-in and loadable modules provide greylisting, tarpitting, DNSBL,
+ FCrDNS, reputation counters, GeoIP2, SPF, DKIM (verification plus per-domain
+ RSA and Ed25519 signing), DMARC, ARC, native Rspamd (/checkv2), SpamAssassin,
+ ClamAV, and p0f integration, with zero-downtime certificate and key reloads.

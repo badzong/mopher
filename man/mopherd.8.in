@@ -37,6 +37,18 @@ Read configuration from
 Create a PID file in
 .Ar pidfile .
 .El
+.Sh SIGNALS
+.Bl -tag -width Ds
+.It Dv SIGHUP
+Reload TLS certificates/keys (both client-facing and backend CA stores) and
+DKIM signing keys without interrupting active connections.
+If any certificate or key fails validation, the previous contexts remain active.
+The same reload can also be triggered synchronously via
+.Ic mopherctl reload .
+.It Dv SIGTERM , SIGINT
+Stop accepting new connections, wait for active SMTP sessions to finish, and
+exit cleanly.
+.El
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa @CONFIG_PATH@/mopherd.conf

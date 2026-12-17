@@ -186,6 +186,7 @@ void auth_dkim_out_free(auth_dkim_out_t *out);
 int auth_dkim_sign(const auth_dkim_sign_cfg_t *cfg, const char *headers,
     size_t headers_len, const char *body, size_t body_len,
     char **sig_value_out);
+int auth_dkim_validate_key(const char *private_key_pem, const char *algorithm);
 
 /* Internal shared DKIM/ARC cryptographic & canonicalization helpers */
 auth_sig_alg_t auth_alg_parse(const char *alg);

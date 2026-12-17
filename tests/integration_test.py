@@ -569,7 +569,7 @@ def check_binary_hardening():
 
     expected_mods = [
         "base.so", "clamav.so", "counter.so", "dblog.so", "dnsbl.so",
-        "hitlist.so", "memdb.so", "p0f.so", "random.so", "spamd.so",
+        "hitlist.so", "memdb.so", "p0f.so", "random.so", "rspamd.so", "spamd.so",
         "string.so", "spf.so", "dkim.so", "dmarc.so", "arc.so",
         "bdb.so", "sakila.so", "pgsql.so", "mongodb.so", "lite.so", "geoip.so",
     ]

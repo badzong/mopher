@@ -1,0 +1,52 @@
+[Unit]
+Description=Mopher Before-Queue SMTP Proxy (instance %i)
+Documentation=man:mopherd(8) man:mopherd.conf(5) man:mopherd.acl(5)
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mopher
+Group=mopher
+ExecStartPre=/usr/sbin/mopherd -C -c /etc/mopher/%i.conf
+ExecStart=/usr/sbin/mopherd -f -c /etc/mopher/%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# Writable state and runtime directories (shared /var/lib/mopher and per-instance)
+StateDirectory=mopher mopher/%i
+StateDirectoryMode=0750
+RuntimeDirectory=mopher mopher/%i
+RuntimeDirectoryMode=0750
+
+# Bind to privileged ports (25/465/587) without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Filesystem, privilege, and kernel sandboxing
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @obsolete @debug
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

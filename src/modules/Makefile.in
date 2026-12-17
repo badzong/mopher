@@ -14,6 +14,7 @@ OUT_A+=			hitlist.so
 OUT_A+=			memdb.so
 OUT_A+=			p0f.so
 OUT_A+=			random.so
+OUT_A+=			rspamd.so
 OUT_A+=			spamd.so
 OUT_A+=			string.so
 OUT_A+=			@MOD_SPF@

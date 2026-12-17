@@ -1,7 +1,9 @@
-# mopherd user and group
+# mopherd user, group, state directory, and control socket
 #
-#mopherd_user    = "mopherd"
-#mopherd_group   = "mopherd"
+#mopherd_user    = "mopher"
+#mopherd_group   = "mopher"
+#workdir_path    = "/var/lib/mopher"
+#control_socket  = "unix:/run/mopher/control.sock"
 
 # SMTP proxy listeners (single URI or list of URIs) and greeting
 #
@@ -135,3 +137,23 @@
 #
 #dnsbl[bl_example] = "rbl.example.tld"
 #dnsbl[bl_blacklist] = "bl.blacklist.tld"
+
+# Per-domain and dual-algorithm (RSA + Ed25519) DKIM signing
+# Matches RFC 5322 From: domain (exact or ".wildcard.tld" suffix).
+# Reload keys without restart via SIGHUP or `mopherctl reload`.
+#
+#dkim_sign_domain["example.org"] = (
+#    { selector = "rsa2026", algorithm = "rsa-sha256",     key = "/etc/mopher/dkim/example.org.rsa.key" },
+#    { selector = "ed2026",  algorithm = "ed25519-sha256", key = "/etc/mopher/dkim/example.org.ed25519.key" }
+#)
+#dkim_sign_domain[".sub.example.net"] = {
+#    selector = "s1",
+#    algorithm = "rsa-sha256",
+#    key = "/etc/mopher/dkim/sub.example.net.key"
+#}
+
+# Native Rspamd (/checkv2 HTTP API over TCP or Unix socket)
+#
+#rspamd_socket   = "inet:11333@127.0.0.1"
+#rspamd_password = ""
+#rspamd_timeout  = 10

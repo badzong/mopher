@@ -19,8 +19,12 @@ The following list describes mopher's core features:
 .Bl -tag -width Ds
 .It Sy Before-Queue SMTP/SMTPS Proxy & TLS
 Mopher listens on one or more SMTP/STARTTLS sockets and optional implicit-TLS
-(SMTPS) sockets with OpenSSL TLS termination, optional mandatory STARTTLS, and
-client certificate (mTLS) inspection.
+(SMTPS) sockets with OpenSSL TLS termination, zero-downtime certificate and key
+reloads via
+.Dv SIGHUP
+or
+.Ic mopherctl reload ,
+optional mandatory STARTTLS, and client certificate (mTLS) inspection.
 Backend connections support none, opportunistic, required STARTTLS, and
 implicit TLS with SNI and certificate verification, Postfix XFORWARD, HAProxy
 PROXY v1, round-robin failover, and per-domain routing via
@@ -71,9 +75,8 @@ Like with custom logging, all symbols available at a particular stage
 are also available when defining a custom header and its content.
 .It Sy Control Socket
 Communication with a running mopher daemon is possible through its
-control socket.
-Available actions are currently limited to the printing of tables and
-modifying of greylist items.
+control socket, supporting table dumps, greylist whitelisting, and live
+TLS certificate and DKIM key reloads.
 .El
 .Pp
 Successfully configuring and running mopher requires a basic
@@ -90,12 +93,18 @@ Support for clamd queries.
 Support for MaxMind GeoLite2/GeoIP2 (.mmdb) lookups.
 .It Sy Local: Passive OS Fingerprinting
 Support for p0f v3 queries.
+.It Sy Local: Rspamd
+Native HTTP/1.1
+.Sq /checkv2
+integration over TCP or Unix socket exposing score, action, spam flag,
+rewritten subject, and matched symbols.
 .It Sy Local: SpamAssassin
 Support for spamd queries.
 .It Sy Network: Black- and Whitelists
 Support for IPv4 and IPv6 DNSBL queries.
 .It Sy Authentication: SPF, DKIM, DMARC, and ARC
-Built-in SPF (RFC 7208), DKIM verify/sign (RFC 6376 / RFC 8463), DMARC
+Built-in SPF (RFC 7208), DKIM verify and per-domain / dual-algorithm
+(RSA-SHA256 + Ed25519-SHA256) signing (RFC 6376 / RFC 8463), DMARC
 (RFC 7489), ARC verify/seal (RFC 8617), and Authentication-Results (RFC 8601).
 .It Sy Tracking: Hitlists and Counters
 Configurable multi-key rate-limiting hitlists and post-delivery relay, origin,

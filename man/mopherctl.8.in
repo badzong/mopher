@@ -1,4 +1,4 @@
-.Dd January  6, 2015
+.Dd December 16, 2026
 .Dt MOPHERCTL 8
 .Os @PACKAGE_STRING@
 .Sh NAME
@@ -40,6 +40,9 @@ Print raw content of
 Print formatted content of the greylist-table.
 .It greylist pass Ar origin Ar from Ar rcpt
 Temporarily whitelist triplet.
+.It reload
+Reload server/backend TLS certificates and DKIM signing keys without dropping
+active SMTP sessions.
 .El
 .Sh FILES
 .Bl -tag -width Ds

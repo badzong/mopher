@@ -11,6 +11,10 @@
 #include <signal.h>
 #include <string.h>
 
+#ifdef WITH_OPENSSL
+#include <openssl/crypto.h>
+#endif
+
 #include <mopher.h>
 
 #define MAX_CLIENTS 10
@@ -24,6 +28,7 @@ static server_function_t server_functions[] = {
 	{ "table_dump",	        "Dump table",		        server_table_dump },
 	{ "greylist_dump",	"Dump greylist tuples",		server_greylist_dump },
 	{ "greylist_pass",	"Let tuple pass greylistung",	server_greylist_pass },
+	{ "reload",		"Reload TLS certificates and signing keys", server_reload },
 	{ "help",		"Print this message",		server_help },
 	{ "quit",		"close connection",		server_quit },
 #ifdef DEBUG
@@ -442,6 +447,25 @@ server_greylist_pass(int sock, int argc, char **argv)
 
 
 int
+server_reload(int sock, int argc, char **argv)
+{
+	int rc;
+
+	(void)sock;
+	(void)argc;
+	(void)argv;
+
+	rc = proxy_reload();
+#ifdef WITH_OPENSSL
+	OPENSSL_thread_stop();
+#endif
+	if (rc != 0)
+		return -1;
+	return 1;
+}
+
+
+int
 server_quit(int sock, int argc, char **argv)
 {
 	return 0;
@@ -709,6 +733,10 @@ server_main(void *arg)
 			server_clients[i] = -1;
 		}
 	}
+
+#ifdef WITH_OPENSSL
+	OPENSSL_thread_stop();
+#endif
 
 	pthread_exit(NULL);
 

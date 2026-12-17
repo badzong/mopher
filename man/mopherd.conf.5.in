@@ -448,7 +448,52 @@ Selector
 .Pq s=
 for outbound DKIM signing.
 .It Sy dkim_sign Pq 0
-Set to 1 to sign accepted messages at EOM.
+Set to 1 to sign accepted messages at EOM using the scalar
+.Em dkim_domain ,
+.Em dkim_selector ,
+and
+.Em dkim_key
+directives (also used as fallback if
+.Em dkim_sign_domain
+is configured).
+.It Sy dkim_sign_domain[domain] Pq unset
+Per-domain outbound DKIM signing table indexed by quoted domain name or
+.Sq .wildcard
+suffix (longest suffix wins; exact match takes precedence).
+Matched against the RFC 5322
+.Sq From
+header domain (messages with multiple distinct From domains are not signed).
+Each entry is either a single signing profile table or a list of profile tables,
+allowing multiple signatures (such as RSA-SHA256 and Ed25519-SHA256) to be added
+to the same message:
+.Bd -literal -offset indent
+dkim_sign_domain["example.org"] = (
+	{ selector = "rsa2026", algorithm = "rsa-sha256",
+	  key = "/etc/mopher/dkim/example.org.rsa.key" },
+	{ selector = "ed2026", algorithm = "ed25519-sha256",
+	  key = "/etc/mopher/dkim/example.org.ed25519.key" }
+)
+dkim_sign_domain[".corp.example"] = {
+	selector = "s1",
+	key      = "/etc/mopher/dkim/corp.key"
+}
+.Ed
+.Pp
+Each profile requires
+.Em selector
+and
+.Em key ,
+and accepts optional
+.Em algorithm ,
+.Em canonicalization ,
+.Em sign_headers ,
+and
+.Em domain
+(defaults to the entry key without any leading dot).
+Signing keys can be hot-reloaded via
+.Dv SIGHUP
+or
+.Ic mopherctl reload .
 .It Sy dkim_sign_headers Pq unset
 Optional colon-separated list of headers to include in
 .Sq h= .
@@ -582,6 +627,31 @@ The following directives control the general behaviour of
 Socket used by
 .Xr mopherd 8
 to request OS fingerprints.
+.El
+.Ss Rspamd Content Scanner
+.Em rspamd
+submits complete messages and SMTP envelope/TLS metadata directly to Rspamd's
+HTTP/1.1
+.Sq /checkv2
+endpoint over TCP or Unix socket and maps the JSON verdict to
+.Xr mopherd.acl 5
+symbols.
+.Pp
+The following directives control
+.Em rspamd :
+.Bl -tag -width 4n
+.It Sy rspamd_socket Pq Qq inet:11333@127.0.0.1
+Socket URI (or list of URIs for round-robin failover) for the Rspamd normal
+worker, e.g.
+.Qq inet:11333@127.0.0.1
+or
+.Qq unix:/run/rspamd/rspamd.sock .
+.It Sy rspamd_password Pq Qq ""
+Optional
+.Sq Password
+header value for authenticated Rspamd workers.
+.It Sy rspamd_timeout Pq 10
+Per-request send/receive timeout in seconds.
 .El
 .Ss SpamAssassin Resolver
 .Em spamd

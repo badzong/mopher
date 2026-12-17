@@ -994,6 +994,38 @@ done:
 	return rc;
 }
 
+int
+auth_dkim_validate_key(const char *private_key_pem, const char *algorithm)
+{
+	BIO *bio;
+	EVP_PKEY *pkey;
+	auth_sig_alg_t alg;
+	int ok = 0;
+
+	if (private_key_pem == NULL || *private_key_pem == '\0')
+		return -1;
+
+	alg = auth_alg_parse(algorithm ? algorithm : "rsa-sha256");
+	if (alg == AUTH_ALG_UNKNOWN)
+		return -1;
+
+	bio = BIO_new_mem_buf(private_key_pem, -1);
+	if (bio == NULL)
+		return -1;
+	pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+	BIO_free(bio);
+	if (pkey == NULL)
+		return -1;
+
+	if (alg == AUTH_ALG_ED25519_SHA256)
+		ok = (EVP_PKEY_base_id(pkey) == EVP_PKEY_ED25519);
+	else
+		ok = (EVP_PKEY_base_id(pkey) == EVP_PKEY_RSA);
+
+	EVP_PKEY_free(pkey);
+	return ok ? 0 : -1;
+}
+
 #else /* !WITH_OPENSSL */
 
 int
@@ -1024,6 +1056,13 @@ auth_sign_pem_bytes(const char *private_key_pem, auth_sig_alg_t alg,
 {
 	(void)private_key_pem; (void)alg; (void)data; (void)data_len;
 	*b64_sig_out = NULL;
+	return -1;
+}
+
+int
+auth_dkim_validate_key(const char *private_key_pem, const char *algorithm)
+{
+	(void)private_key_pem; (void)algorithm;
 	return -1;
 }
 

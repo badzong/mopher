@@ -92,9 +92,13 @@ typedef struct proxy_session {
 
 extern volatile sig_atomic_t proxy_running;
 
+typedef int (*proxy_reload_cb_t)(void);
+
 void proxy_init(void);
 void proxy_clear(void);
 int proxy_run(void);
+int proxy_reload_callback(proxy_reload_cb_t cb);
+int proxy_reload(void);
 
 int proxy_set_reply(var_t *mailspec, char *code, char *xcode, char *message);
 int proxy_client_alive(var_t *mailspec);

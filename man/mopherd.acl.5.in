@@ -957,6 +957,33 @@ List of envelope recipient addresses.
 .It Sy recipients Pq int, envrcpt*
 Number of recipients.
 .\"
+.It Sy rspamd_action Pq string, eom
+Recommended Rspamd action string from
+.Sq /checkv2 .
+Comparable with the pre-defined constants:
+.Sy RSPAMD_NO_ACTION ,
+.Sy RSPAMD_GREYLIST ,
+.Sy RSPAMD_ADD_HEADER ,
+.Sy RSPAMD_REWRITE_SUBJECT ,
+.Sy RSPAMD_SOFT_REJECT ,
+.Sy RSPAMD_REJECT .
+.\"
+.It Sy rspamd_required_score Pq float, eom
+Rspamd reject threshold score returned for the message.
+.\"
+.It Sy rspamd_score Pq float, eom
+Rspamd spam score of the current message.
+.\"
+.It Sy rspamd_spam Pq int, eom
+1 if Rspamd classified the message as spam (action is add header, rewrite
+subject, soft reject, or reject, or score >= required_score), 0 otherwise.
+.\"
+.It Sy rspamd_subject Pq string, eom
+Optional rewritten subject returned by Rspamd, or empty string if none.
+.\"
+.It Sy rspamd_symbols Pq list, eom
+List of matched Rspamd symbol names for the current message.
+.\"
 .It Sy spamd_score Pq float, eom
 SpamAssassin score of current message.
 .\"
