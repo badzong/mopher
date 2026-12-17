@@ -1,9 +1,9 @@
-cleanup_interval      = 1
-greylist_visa         = 2
-greylist_deadline     = 3
+cleanup_interval      = 1s
+greylist_visa         = 2s
+greylist_deadline     = 3s
 
-dblog = 1
-dblog_expire = 1
+modules[dblog]        = 1
+dblog_expire          = 1s
 
 table[state]          = {
     driver            = "bdb",

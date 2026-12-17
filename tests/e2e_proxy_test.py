@@ -507,24 +507,34 @@ class RawSMTPClient:
 class MopherProxyHarness:
     """Manages a live mopherd instance with isolated temp config/spool/Valgrind log."""
 
-    def __init__(self, tmpdir, name, conf_body, acl_body,
+    def __init__(self, tmpdir, name, conf_body, acl_body=None,
                  listen_port=None, smtps_port=None, listen_host="127.0.0.1",
-                 rdns_lookup=0):
+                 rdns_lookup=0, acl_path=None, log_level=None):
         self.tmpdir = tmpdir
         self.name = name
         self.listen_port = listen_port
         self.smtps_port = smtps_port
         self.listen_host = listen_host
+        self.log_level = log_level
         self.spool_dir = os.path.join(tmpdir, f"spool_{name}")
         os.makedirs(self.spool_dir, exist_ok=True)
         self.ctrl_sock = os.path.join(tmpdir, f"ctrl_{name}.sock")
         self.conf_path = os.path.join(tmpdir, f"{name}.conf")
-        self.acl_path = os.path.join(tmpdir, f"{name}.acl")
         self.vg_log = os.path.join(tmpdir, f"vg_{name}.log")
+        self.stdout_log = os.path.join(tmpdir, f"stdout_{name}.log")
+        self.stderr_log = os.path.join(tmpdir, f"stderr_{name}.log")
+        self._stdout_f = None
+        self._stderr_f = None
         self.proc = None
+        self.last_stdout = ""
+        self.last_stderr = ""
 
-        with open(self.acl_path, "w") as f:
-            f.write(acl_body)
+        if acl_path is not None:
+            self.acl_path = acl_path
+        else:
+            self.acl_path = os.path.join(tmpdir, f"{name}.acl")
+            with open(self.acl_path, "w") as f:
+                f.write(acl_body if acl_body is not None else "")
         with open(self.conf_path, "w") as f:
             f.write(
                 f'mopherd_user = "root"\n'
@@ -555,9 +565,13 @@ class MopherProxyHarness:
             if os.path.isfile(supp):
                 cmd.append(f"--suppressions={supp}")
         cmd.extend([MOPHERD, "-f", "-c", self.conf_path])
+        if self.log_level is not None:
+            cmd.extend(["-d", str(self.log_level)])
 
+        self._stdout_f = open(self.stdout_log, "w+")
+        self._stderr_f = open(self.stderr_log, "w+")
         self.proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            cmd, stdout=self._stdout_f, stderr=self._stderr_f, text=True
         )
 
         ports = [p for p in (self.listen_port, self.smtps_port) if p]
@@ -565,7 +579,7 @@ class MopherProxyHarness:
         for p in ports:
             while time.time() < deadline:
                 if self.proc.poll() is not None:
-                    out, err = self.proc.communicate()
+                    out, err = self._collect_logs()
                     raise AssertionError(
                         f"mopherd ({self.name}) exited early ({self.proc.returncode})\n"
                         f"STDOUT:\n{out}\nSTDERR:\n{err}"
@@ -578,17 +592,43 @@ class MopherProxyHarness:
             else:
                 raise AssertionError(f"Timed out waiting for mopherd ({self.name}) port {p}")
 
+    def _collect_logs(self):
+        for f in (self._stdout_f, self._stderr_f):
+            if f is not None:
+                try:
+                    f.flush()
+                    f.close()
+                except OSError:
+                    pass
+        self._stdout_f = None
+        self._stderr_f = None
+        out = ""
+        err = ""
+        if os.path.exists(self.stdout_log):
+            with open(self.stdout_log, "r", errors="replace") as f:
+                out = f.read()
+        if os.path.exists(self.stderr_log):
+            with open(self.stderr_log, "r", errors="replace") as f:
+                err = f.read()
+        self.last_stdout = out
+        self.last_stderr = err
+        return out, err
+
     def stop(self):
         if self.proc is None:
             return
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
             try:
-                out, err = self.proc.communicate(timeout=30)
+                self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                out, err = self.proc.communicate(timeout=5)
-                raise AssertionError(f"mopherd ({self.name}) hung on SIGTERM")
+                self.proc.wait(timeout=5)
+                out, err = self._collect_logs()
+                raise AssertionError(
+                    f"mopherd ({self.name}) hung on SIGTERM\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+                )
+            out, err = self._collect_logs()
             if self.proc.returncode != 0:
                 vg = ""
                 if ENABLE_VALGRIND and os.path.exists(self.vg_log):
@@ -604,6 +644,8 @@ class MopherProxyHarness:
                 m = re.search(r"ERROR SUMMARY:\s*(\d+)\s+errors", text)
                 if not m or int(m.group(1)) != 0:
                     raise AssertionError(f"Valgrind errors for {self.name}:\n{text}")
+        else:
+            self._collect_logs()
         self.proc = None
 
 
@@ -4814,6 +4856,496 @@ class TestConfigAndACLSuffixes(unittest.TestCase):
             finally:
                 h.stop()
                 be.close()
+
+
+class MockClamdServer:
+    """Minimal ClamAV clamd zINSTREAM mock server on loopback TCP."""
+
+    def __init__(self, virus_marker=b"EICAR-TEST-VIRUS",
+                 virus_name="Eicar-Test-Signature"):
+        self.virus_marker = virus_marker
+        self.virus_name = virus_name
+        self.stop_evt = threading.Event()
+        self.lock = threading.Lock()
+        self.scanned = []
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.port = self.srv.getsockname()[1]
+        self.srv.listen(32)
+        self.srv.settimeout(0.2)
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _recv_exact(conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _handle(self, conn):
+        conn.settimeout(5.0)
+        try:
+            cmd = self._recv_exact(conn, 10)
+            if cmd != b"zINSTREAM\x00":
+                conn.sendall(b"UNKNOWN COMMAND\x00")
+                return
+            payload = bytearray()
+            while True:
+                hdr = self._recv_exact(conn, 4)
+                if hdr is None:
+                    return
+                (chunk_len,) = struct.unpack("!I", hdr)
+                if chunk_len == 0:
+                    break
+                data = self._recv_exact(conn, chunk_len)
+                if data is None:
+                    return
+                payload.extend(data)
+            raw = bytes(payload)
+            with self.lock:
+                self.scanned.append(raw)
+            if self.virus_marker in raw:
+                conn.sendall(f"stream: {self.virus_name} FOUND\x00".encode("ascii"))
+            else:
+                conn.sendall(b"stream: OK\x00")
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self):
+        while not self.stop_evt.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def close(self):
+        self.stop_evt.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
+
+
+class TestACLTestFileSuite(unittest.TestCase):
+    """
+    End-to-end execution of the repository's config/mopherd.acl.test self-test ACL
+    (and config/mopherd.conf.test syntax verification).
+
+    Drives every expression assertion, stage hook, control-flow construct, action,
+    and module feature defined in config/mopherd.acl.test against a live mopherd
+    proxy with local DNS, TLS, Rspamd, and ClamAV mocks, then asserts zero ERROR
+    lines were logged by the ACL self-checks.
+    """
+
+    REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ACL_TEST_PATH = os.path.join(REPO_ROOT, "config", "mopherd.acl.test")
+    CONF_TEST_PATH = os.path.join(REPO_ROOT, "config", "mopherd.conf.test")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mopher_e2e_acltest_")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_01_syntax_check_acl_and_conf_test_files(self):
+        """Both config/mopherd.acl.test and config/mopherd.conf.test pass mopherd -C."""
+        self.assertTrue(os.path.isfile(self.ACL_TEST_PATH), f"Missing {self.ACL_TEST_PATH}")
+        self.assertTrue(os.path.isfile(self.CONF_TEST_PATH), f"Missing {self.CONF_TEST_PATH}")
+
+        # 1. Check config/mopherd.acl.test with minimal config
+        min_conf = os.path.join(self.tmp.name, "acl_only.conf")
+        with open(min_conf, "w") as f:
+            f.write(
+                f'mopherd_user = "root"\n'
+                f'mopherd_group = "root"\n'
+                f'acl_path = "{self.ACL_TEST_PATH}"\n'
+                f'control_socket = "unix:{self.tmp.name}/acl_only.ctl"\n'
+                f'spool_dir = "{self.tmp.name}"\n'
+            )
+        res = run_cmd([MOPHERD, "-C", "-c", min_conf], check=False)
+        self.assertEqual(res.returncode, 0, f"mopherd -C on mopherd.acl.test failed:\n{res.stdout}\n{res.stderr}")
+
+        # 2. Check config/mopherd.conf.test (rewriting /tmp/*.bdb into tmpdir)
+        with open(self.CONF_TEST_PATH, "r") as f:
+            conf_test_body = f.read()
+        conf_test_body = conf_test_body.replace('"/tmp/', f'"{self.tmp.name}/')
+        full_conf = os.path.join(self.tmp.name, "conf_test.conf")
+        with open(full_conf, "w") as f:
+            f.write(
+                f'mopherd_user = "root"\n'
+                f'mopherd_group = "root"\n'
+                f'acl_path = "{self.ACL_TEST_PATH}"\n'
+                f'control_socket = "unix:{self.tmp.name}/conf_test.ctl"\n'
+                f'spool_dir = "{self.tmp.name}"\n'
+                + conf_test_body
+            )
+        res = run_cmd([MOPHERD, "-C", "-c", full_conf], check=False)
+        self.assertEqual(res.returncode, 0, f"mopherd -C on mopherd.conf.test failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_02_full_acl_test_file_e2e(self):
+        """Run config/mopherd.acl.test live across all stages, modules, actions, and self-checks."""
+        pki = generate_pki(self.tmp.name)
+        keys, dns_lines = _build_standard_dns_zone(self.tmp.name)
+        dns = DnsmasqHarness(self.tmp.name, dns_lines)
+        dns.start()
+
+        def rspamd_handler(rec):
+            if "X-ACL-Rspamd-Case: spam" in rec["body"]:
+                return (
+                    200,
+                    {
+                        "score": 20.0,
+                        "required_score": 15.0,
+                        "action": "reject",
+                        "symbols": {"GTUBE": {"score": 1000.0}},
+                    },
+                    False,
+                )
+            return (
+                200,
+                {
+                    "score": -0.5,
+                    "required_score": 15.0,
+                    "action": "no action",
+                    "symbols": {"HAM": {"score": -0.5}},
+                },
+                False,
+            )
+
+        rspamd = MockRspamdServer(handler_fn=rspamd_handler)
+        clamd = MockClamdServer()
+        be = RecordingBackendMTA(allow_xforward=True)
+        listen_port = get_free_port()
+
+        conf = (
+            f'listen_socket = "inet:{listen_port}@127.0.0.1"\n'
+            f'backend_socket = "inet:{be.port}@127.0.0.1"\n'
+            f'backend_xforward = 1\n'
+            f'tls_cert = "{pki["srv_crt"]}"\n'
+            f'tls_key = "{pki["srv_key"]}"\n'
+            f'tls_ca = "{pki["ca_crt"]}"\n'
+            f'authserv_id = "proxy.mopher.test"\n'
+            f'rspamd_socket = "inet:{rspamd.port}@127.0.0.1"\n'
+            f'rspamd_timeout = 5\n'
+            f'clamav_socket = "inet:{clamd.port}@127.0.0.1"\n'
+            f'connect_retries = 0\n'
+            f'tarpit_progress_interval = 1\n'
+            f'add_received_header = 0\n'
+            f'mopher_header = 0\n'
+        )
+        h = MopherProxyHarness(
+            self.tmp.name, "acltest", conf,
+            acl_path=self.ACL_TEST_PATH,
+            listen_port=listen_port,
+            rdns_lookup=1,
+            log_level=7,
+        )
+        h.start()
+        if ENABLE_VALGRIND:
+            time.sleep(0.3)
+
+        def send_msg(mail_from, rcpt_to, raw_data, helo="client.acl.test",
+                     use_starttls=False, source_address=None):
+            cli = RawSMTPClient(listen_port, source_address=source_address)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                self.assertEqual(cli.cmd(f"EHLO {helo}")[0], 250)
+                if use_starttls:
+                    ctx = ssl.create_default_context(cafile=pki["ca_crt"])
+                    cli.starttls(ctx)
+                    self.assertEqual(cli.cmd(f"EHLO {helo}")[0], 250)
+                code, lines = cli.cmd(f"MAIL FROM:<{mail_from}>")
+                if code != 250:
+                    cli.cmd("QUIT")
+                    return "mail_from", code, lines
+                code, lines = cli.cmd(f"RCPT TO:<{rcpt_to}>")
+                if code != 250:
+                    cli.cmd("QUIT")
+                    return "rcpt_to", code, lines
+                code, lines = cli.cmd("DATA")
+                if code != 354:
+                    cli.cmd("QUIT")
+                    return "data", code, lines
+                cli.send_raw(raw_data)
+                if not raw_data.endswith(b"\r\n.\r\n"):
+                    cli.send_raw(b"\r\n.\r\n")
+                code, lines = cli.read_reply()
+                cli.cmd("QUIT")
+                return "eom", code, lines
+            finally:
+                cli.close()
+
+        try:
+            # 1. Baseline plaintext message (runs all init..eom + close self-checks)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "bob@acl.test",
+                b"From: alice@acl.test\r\nTo: bob@acl.test\r\nSubject: Baseline\r\n\r\nHello world.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250), f"Baseline failed: {stage} {code} {lines}")
+            self.assertIn(b"X-ACL-Test-Suite: pass\r\n", be.messages[-1]["raw"])
+            self.assertNotIn(b"X-ACL-TLS:", be.messages[-1]["raw"])
+
+            # 2. STARTTLS message (verifies tls_active, protocol == "ESMTPS", tls_version, tls_cipher)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "bob@acl.test",
+                b"From: alice@acl.test\r\nSubject: TLS\r\n\r\nEncrypted body.\r\n.\r\n",
+                use_starttls=True,
+            )
+            self.assertEqual((stage, code), ("eom", 250), f"STARTTLS failed: {stage} {code} {lines}")
+            tls_raw = be.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-ACL-Test-Suite: pass\r\n", tls_raw)
+            self.assertRegex(tls_raw, r"X-ACL-TLS: TLSv1\.\d/ESMTPS\r\n")
+
+            # 3. UNKNOWN command + ABORT (RSET after MAIL FROM) + CLOSE stage checks
+            cli = RawSMTPClient(listen_port)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                self.assertEqual(cli.cmd("EHLO probe.acl.test")[0], 250)
+                self.assertEqual(cli.cmd("FOOBAR arg1")[0], 502)
+                self.assertEqual(cli.cmd("MAIL FROM:<abort@acl.test>")[0], 250)
+                self.assertEqual(cli.cmd("RSET")[0], 250)
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+
+            # 4. HELO reject, MAIL FROM reject/tempfail, early accept, RCPT reject
+            cli = RawSMTPClient(listen_port)
+            try:
+                self.assertEqual(cli.read_reply()[0], 220)
+                code, lines = cli.cmd("EHLO reject-helo.acl.test")
+                self.assertEqual(code, 550)
+                self.assertIn("ACL test HELO reject", lines[0])
+                cli.cmd("QUIT")
+            finally:
+                cli.close()
+
+            stage, code, lines = send_msg(
+                "reject-from@acl.test", "bob@acl.test", b"Subject: x\r\n\r\nhi\r\n.\r\n"
+            )
+            self.assertEqual((stage, code), ("mail_from", 550))
+            self.assertIn("ACL test MAIL FROM reject", lines[0])
+
+            stage, code, lines = send_msg(
+                "tempfail-from@acl.test", "bob@acl.test", b"Subject: x\r\n\r\nhi\r\n.\r\n"
+            )
+            self.assertEqual((stage, code), ("mail_from", 451))
+            self.assertIn("ACL test MAIL FROM tempfail", lines[0])
+
+            # Early accept in envfrom short-circuits subsequent ACL stages (so X-ACL-Test-Suite is NOT added)
+            before_early = len(be.messages)
+            stage, code, lines = send_msg(
+                "accept-early@acl.test", "bob@acl.test",
+                b"From: accept-early@acl.test\r\nSubject: Early\r\n\r\nBypassed EOM.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            self.assertEqual(len(be.messages), before_early + 1)
+            self.assertNotIn(b"X-ACL-Test-Suite: pass", be.messages[-1]["raw"])
+
+            stage, code, lines = send_msg(
+                "alice@acl.test", "reject-rcpt@acl.test", b"Subject: x\r\n\r\nhi\r\n.\r\n"
+            )
+            self.assertEqual((stage, code), ("rcpt_to", 550))
+            self.assertIn("ACL test RCPT reject", lines[0])
+
+            # 5. Discard at EOM (250 to client, NOT delivered to backend)
+            before_discard = len(be.messages)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "discard@acl.test",
+                b"From: alice@acl.test\r\nSubject: Discard\r\n\r\nDrop me.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            self.assertEqual(len(be.messages), before_discard)
+
+            # 6. Tarpit (1s delay + tarpit_delayed >= 1)
+            t0 = time.monotonic()
+            stage, code, lines = send_msg(
+                "alice@acl.test", "tarpit@acl.test",
+                b"From: alice@acl.test\r\nSubject: Tarpit\r\n\r\nSlow.\r\n.\r\n",
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual((stage, code), ("eom", 250))
+            self.assertGreaterEqual(elapsed, 0.9)
+            tarpit_raw = be.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-ACL-Tarpit: 1\r\n", tarpit_raw)
+            self.assertIn("X-ACL-Test-Suite: pass\r\n", tarpit_raw)
+
+            # 7. Greylist (delay 1s attempts 1 -> 1st 451, sleep 1.2s, 2nd passes with greylist_delayed >= 1)
+            stage, code, lines = send_msg(
+                "grey-sender@acl.test", "greylist@acl.test",
+                b"From: grey-sender@acl.test\r\nSubject: Grey1\r\n\r\nAttempt 1.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("rcpt_to", 451))
+            self.assertIn("ACL test greylisted", lines[0])
+            time.sleep(1.2)
+            stage, code, lines = send_msg(
+                "grey-sender@acl.test", "greylist@acl.test",
+                b"From: grey-sender@acl.test\r\nSubject: Grey2\r\n\r\nAttempt 2.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250), f"Greylist retry failed: {stage} {code} {lines}")
+            grey_raw = be.messages[-1]["raw"].decode("utf-8")
+            m = re.search(r"X-ACL-Greylist: (\d+)\r\n", grey_raw)
+            self.assertIsNotNone(m, f"Missing X-ACL-Greylist:\n{grey_raw}")
+            self.assertGreaterEqual(int(m.group(1)), 1)
+
+            # 8. Message modification (insert/change/delete header, change from, add/delete rcpt, change body)
+            stage, code, lines = send_msg(
+                "orig@acl.test", "msgmod@acl.test",
+                b"From: orig@acl.test\r\n"
+                b"X-ACL-Edit: original\r\n"
+                b"X-ACL-Delete: remove-me\r\n"
+                b"Subject: MsgMod\r\n\r\n"
+                b"Original body.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            mod_msg = be.messages[-1]
+            self.assertEqual(mod_msg["from"], "rewritten@acl.test")
+            self.assertEqual(mod_msg["rcpts"], ["added@acl.test"])
+            mod_raw = mod_msg["raw"].decode("utf-8")
+            self.assertTrue(mod_raw.startswith("X-ACL-Inserted: top\r\n"), f"Inserted header not at top:\n{mod_raw}")
+            self.assertIn("X-ACL-Edit: modified\r\n", mod_raw)
+            self.assertNotIn("X-ACL-Delete:", mod_raw)
+            self.assertIn("X-ACL-Test-Suite: pass\r\n", mod_raw)
+            self.assertEqual(mod_msg["body_raw"], b"ACL test replaced body.\r\n")
+
+            # 9. Email authentication (SPF + DKIM + DMARC + ARC + Authentication-Results)
+            auth_hdrs = [
+                ("From", "alice@dmarc-reject.test"),
+                ("To", "auth-check@acl.test"),
+                ("Subject", "Auth Check"),
+            ]
+            auth_body = b"Authenticated message body.\r\n"
+            dkim_sig = _dkim_sign_simple_simple(
+                self.tmp.name, keys["dmarc_priv"], auth_hdrs, auth_body,
+                domain="dmarc-reject.test", selector="dk1",
+            )
+            auth_raw_in = (
+                f"{dkim_sig}\r\n"
+                f"From: alice@dmarc-reject.test\r\n"
+                f"To: auth-check@acl.test\r\n"
+                f"Subject: Auth Check\r\n\r\n"
+            ).encode("ascii") + auth_body + b".\r\n"
+            stage, code, lines = send_msg(
+                "alice@dmarc-reject.test", "auth-check@acl.test",
+                auth_raw_in,
+                helo="mail.good-rdns.test",
+                source_address=("127.0.0.10", 0),
+            )
+            self.assertEqual((stage, code), ("eom", 250), f"Auth check failed: {stage} {code} {lines}")
+            auth_out = be.messages[-1]["raw"].decode("utf-8")
+            self.assertIn("X-ACL-SPF: pass\r\n", auth_out)
+            self.assertIn("X-ACL-DKIM: pass\r\n", auth_out)
+            self.assertIn("X-ACL-DMARC: pass\r\n", auth_out)
+            self.assertIn("X-ACL-ARC: none\r\n", auth_out)
+            self.assertIn("X-ACL-AuthRes:", auth_out)
+            self.assertIn("spf=pass", auth_out)
+            self.assertIn("dkim=pass", auth_out)
+            self.assertIn("dmarc=pass", auth_out)
+
+            # 10. Rspamd (ham accepted with header, spam rejected with 550)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "rspamd-check@acl.test",
+                b"From: alice@acl.test\r\nSubject: Ham\r\nX-ACL-Rspamd-Case: ham\r\n\r\nClean text.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            self.assertIn("X-ACL-Rspamd: no action:0\r\n", be.messages[-1]["raw"].decode("utf-8"))
+
+            before_spam = len(be.messages)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "rspamd-check@acl.test",
+                b"From: alice@acl.test\r\nSubject: Spam\r\nX-ACL-Rspamd-Case: spam\r\n\r\nBuy now!\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 550))
+            self.assertIn("ACL test Rspamd reject", lines[0])
+            self.assertEqual(len(be.messages), before_spam)
+
+            # 11. ClamAV (clean -> pass + header, virus -> 550 reject, clamd down -> 451 fail-closed)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "clamav-check@acl.test",
+                b"From: alice@acl.test\r\nSubject: Clean\r\n\r\nSafe document.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            self.assertIn("X-ACL-ClamAV: clean\r\n", be.messages[-1]["raw"].decode("utf-8"))
+
+            before_virus = len(be.messages)
+            stage, code, lines = send_msg(
+                "alice@acl.test", "clamav-check@acl.test",
+                b"From: alice@acl.test\r\nSubject: Virus\r\n\r\nEICAR-TEST-VIRUS payload.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 550))
+            self.assertIn("ACL test ClamAV virus: Eicar-Test-Signature", lines[0])
+            self.assertEqual(len(be.messages), before_virus)
+
+            clamd.close()
+            stage, code, lines = send_msg(
+                "alice@acl.test", "clamav-check@acl.test",
+                b"From: alice@acl.test\r\nSubject: Down\r\n\r\nScanner stopped.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 451))
+            self.assertIn("ACL test ClamAV unavailable", lines[0])
+            self.assertEqual(len(be.messages), before_virus)
+
+            # 12. Post-delivery counters (counter_relay & counter_penpal increment after delivery)
+            stage, code, lines = send_msg(
+                "penpal-sender@acl.test", "counter-check@acl.test",
+                b"From: penpal-sender@acl.test\r\nSubject: C1\r\n\r\nFirst.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            c1_raw = be.messages[-1]["raw"].decode("utf-8")
+            m_r1 = re.search(r"X-ACL-Counter-Relay: (\d+)\r\n", c1_raw)
+            m_p1 = re.search(r"X-ACL-Counter-Penpal: (\d+)\r\n", c1_raw)
+            self.assertIsNotNone(m_r1)
+            self.assertIsNotNone(m_p1)
+            r1, p1 = int(m_r1.group(1)), int(m_p1.group(1))
+
+            stage, code, lines = send_msg(
+                "penpal-sender@acl.test", "counter-check@acl.test",
+                b"From: penpal-sender@acl.test\r\nSubject: C2\r\n\r\nSecond.\r\n.\r\n",
+            )
+            self.assertEqual((stage, code), ("eom", 250))
+            c2_raw = be.messages[-1]["raw"].decode("utf-8")
+            m_r2 = re.search(r"X-ACL-Counter-Relay: (\d+)\r\n", c2_raw)
+            m_p2 = re.search(r"X-ACL-Counter-Penpal: (\d+)\r\n", c2_raw)
+            self.assertIsNotNone(m_r2)
+            self.assertIsNotNone(m_p2)
+            r2, p2 = int(m_r2.group(1)), int(m_p2.group(1))
+            self.assertEqual(r2, r1 + 1, f"counter_relay did not increment: {r1} -> {r2}")
+            self.assertEqual(p2, p1 + 1, f"counter_penpal did not increment: {p1} -> {p2}")
+        finally:
+            h.stop()
+            be.close()
+            clamd.close()
+            rspamd.close()
+            dns.stop()
+
+        # Verify mopherd captured ACL logs and ZERO self-test ERROR lines were emitted!
+        log_output = h.last_stderr + "\n" + h.last_stdout
+        self.assertIn(
+            "acl.test init checks completed",
+            log_output,
+            f"Expected ACL debug sentinel in mopherd logs:\n{log_output}",
+        )
+        error_lines = [
+            line for line in log_output.splitlines()
+            if re.search(r"\bERROR\b", line)
+        ]
+        self.assertEqual(
+            error_lines, [],
+            "config/mopherd.acl.test logged ERROR(s):\n" + "\n".join(error_lines),
+        )
 
 
 def main():

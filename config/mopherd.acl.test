@@ -165,11 +165,91 @@ init "FOO" + "99" ~ "^F" + ".*9$" ~ "" + "1" != 1  log "PRECEDENCE ERROR 11"
 # Ternary conditions
 init 1 ? 0: 1 != 0                                 log "TERNARY CONDITION ERROR 1"
 init 0 ? 0: 1 != 1                                 log "TERNARY CONDITION ERROR 2"
-init nil() ? 0: 1 != 1                            log "TERNARY CONDITION ERROR 3"
+init nil() ? 0: 1 != 1                             log "TERNARY CONDITION ERROR 3"
 
-# Detect early init abort
-init set $init_abort = 0
+# Integer size and time suffixes (s, m, h, d, B, K, M, G)
+init 10s != 10                                     log "SUFFIX ERROR 1"
+init 5m != 300                                     log "SUFFIX ERROR 2"
+init 12h != 43200                                  log "SUFFIX ERROR 3"
+init 2d != 172800                                  log "SUFFIX ERROR 4"
+init 512B != 512                                   log "SUFFIX ERROR 5"
+init 200K != 204800                                log "SUFFIX ERROR 6"
+init 50M != 52428800                               log "SUFFIX ERROR 7"
+init 2G != 2147483648                              log "SUFFIX ERROR 8"
+init 1h + 30m + 45s != 5445                        log "SUFFIX ERROR 9"
+init 2M - 512K != 1572864                          log "SUFFIX ERROR 10"
+init -4K != -4096                                  log "SUFFIX ERROR 11"
+
+# Modulo and negative arithmetic
+init 17 % 5 != 2                                   log "MODULO ERROR 1"
+init 20 % 4 != 0                                   log "MODULO ERROR 2"
+init -10 + 3 != -7                                 log "NEG ARITH ERROR 1"
+init -3 * -4 != 12                                 log "NEG ARITH ERROR 2"
+init -10 / 2 != -5                                 log "NEG ARITH ERROR 3"
+
+# Additional built-in functions (lower, mailaddr, type, cast, random)
+init lower("HeLLo-WoRLD.ORG") != "hello-world.org" log "FUNC LOWER ERROR 1"
+init lower("") != ""                               log "FUNC LOWER ERROR 2"
+init mailaddr("Alice <alice@example.org>") != "alice@example.org" log "FUNC MAILADDR ERROR 1"
+init mailaddr("<>") != ""                          log "FUNC MAILADDR ERROR 2"
+init type(42) != "INT"                             log "FUNC TYPE ERROR 1"
+init type(3.14) != "FLOAT"                         log "FUNC TYPE ERROR 2"
+init type("abc") != "STRING"                       log "FUNC TYPE ERROR 3"
+init type(127.0.0.1) != "ADDR"                     log "FUNC TYPE ERROR 4"
+init type(TEST_LIST) != "LIST"                     log "FUNC TYPE ERROR 5"
+init cast(INT, "42") != 42                         log "FUNC CAST ERROR 1"
+init cast(FLOAT, "2.5") != 2.5                     log "FUNC CAST ERROR 2"
+init cast(STRING, 123) != "123"                    log "FUNC CAST ERROR 3"
+init size(TEST_LIST) != 3                          log "FUNC SIZE ERROR 1"
+init random() < 0                                  log "FUNC RANDOM ERROR 1"
+
+# Static constants (log levels, auth, scanners)
+init LOG_EMERG != 0 || LOG_ERR != 3 || LOG_DEBUG != 7 log "CONST LOG ERROR"
+init SPF_PASS != "pass" || SPF_FAIL != "fail" || SPF_SOFTFAIL != "softfail" log "CONST SPF ERROR"
+init DKIM_PASS != "pass" || DKIM_FAIL != "fail" || DKIM_NONE != "none" log "CONST DKIM ERROR"
+init DMARC_PASS != "pass" || DMARC_FAIL != "fail" || DMARC_POLICY_REJECT != "reject" log "CONST DMARC ERROR"
+init ARC_PASS != "pass" || ARC_FAIL != "fail" || ARC_NONE != "none" log "CONST ARC ERROR"
+init RSPAMD_REJECT != "reject" || RSPAMD_GREYLIST != "greylist" || RSPAMD_NO_ACTION != "no action" log "CONST RSPAMD ERROR"
+init P0F_OK != 16 || P0F_NO_MATCH != 32 || P0F_BAD_QUERY != 0 log "CONST P0F ERROR"
+
+# Address ordering & non-mutating prefix operator
+init (10.0.0.1 < 10.0.0.2) != 1                    log "ADDR CMP ERROR 1"
+init (192.168.1.1 > 10.0.0.1) != 1                 log "ADDR CMP ERROR 2"
+init (::1 < 2001:db8::1) != 1                      log "ADDR CMP ERROR 3"
+init set $orig_ip = 192.168.1.77
+init $orig_ip / 24 != 192.168.1.0                  log "ADDR PREFIX IMMUT ERROR 1"
+init $orig_ip != 192.168.1.77                      log "ADDR PREFIX IMMUT ERROR 2"
+
+# Explicit log level syntax
+init 1                                             log "acl.test init checks completed" level LOG_DEBUG
+
+# Stage tracking sentinels & init abort detection
+init set $seen_init = 1
+init set $seen_connect = 0
+init set $seen_helo = 0
+init set $seen_envfrom = 0
+init set $seen_envrcpt = 0
+init set $seen_data = 0
+init set $seen_header = 0
+init set $seen_eoh = 0
+init set $seen_body = 0
+init set $hdr_count = 0
+init set $body_chunks = 0
+init stagename != "init"                           log "STAGE INIT ERROR"
+
+# Jump (transfers control to target table and finishes the stage with CONTINUE)
+init_jump_target set $jump_ran = 1
+init_jump_target set $init_abort = 0
+init set $jump_ran = 0
+init set $jump_after = 0
+init jump init_jump_target
+init set $jump_after = 1
+
 connect $init_abort                                log "INIT ABORT ERROR"
+connect $jump_ran != 1                             log "JUMP ERROR 1"
+connect $jump_after != 0                           log "JUMP ERROR 2"
+connect set $seen_connect = 1
+connect stagename != "connect"                     log "STAGE CONNECT ERROR"
 
 # Native server/connection symbols (replacing Sendmail macros)
 connect strlen(server_name) == 0                   log "SYM ERROR server_name"
@@ -181,6 +261,9 @@ connect !isset local_port                          log "SYM ERROR local_port"
 connect !isset hostport                            log "SYM ERROR hostport"
 connect !isset client_resolve                      log "SYM ERROR client_resolve"
 connect !isset tls_active                          log "SYM ERROR tls_active"
+connect !isset tls_verify                          log "SYM ERROR tls_verify"
+connect !isset origin                              log "SYM ERROR origin"
+connect !isset ipv6                                log "SYM ERROR ipv6"
 
 # Symbols
 connect !isset id                                  log "SYM ERROR 1"
@@ -190,15 +273,115 @@ connect !isset received                            log "SYM ERROR 4"
 connect !isset hostaddr                            log "SYM ERROR 5"
 connect !isset hostaddr_str                        log "SYM ERROR 6"
 connect !isset hostname                            log "SYM ERROR 7"
-helo    !isset helo                                log "SYM ERROR 8"
+
+# HELO stage
+helo set $seen_helo = 1
+helo stagename != "helo"                           log "STAGE HELO ERROR"
+helo !isset helo                                   log "SYM ERROR 8"
+helo tls_active == 1 && (protocol != "ESMTPS" || strlen(tls_version) == 0 || strlen(tls_cipher) == 0 || tls_cipher_bits < 128) log "TLS SYM ERROR"
+helo helo == "reject-helo.acl.test"                reject reply "550" xcode "5.7.1" message "ACL test HELO reject"
+
+# ENVFROM stage
+envfrom set $seen_envfrom = 1
+envfrom stagename != "envfrom"                     log "STAGE ENVFROM ERROR"
 envfrom !isset envfrom                             log "SYM ERROR 9"
+envfrom !isset envfrom_addr                        log "SYM ERROR envfrom_addr"
+envfrom !isset envfrom_domain                      log "SYM ERROR envfrom_domain"
+envfrom envfrom_addr == "reject-from@acl.test"     reject reply "550" xcode "5.7.1" message "ACL test MAIL FROM reject"
+envfrom envfrom_addr == "tempfail-from@acl.test"   tempfail reply "451" xcode "4.3.0" message "ACL test MAIL FROM tempfail"
+envfrom envfrom_addr == "accept-early@acl.test"    accept
+
+# ENVRCPT stage
+envrcpt set $seen_envrcpt = 1
+envrcpt stagename != "envrcpt"                     log "STAGE ENVRCPT ERROR"
 envrcpt !isset envrcpt                             log "SYM ERROR 10"
-data    !isset recipients                          log "SYM ERROR 11"
-data    !isset recipient_list                      log "SYM ERROR 12"
-header  !isset header_name                         log "SYM ERROR 13"
-header  !isset header_value                        log "SYM ERROR 14"
-eoh     !isset headers                             log "SYM ERROR 15"
-eoh     !isset headers_size                        log "SYM ERROR 16"
-eom     !isset body_size                           log "SYM ERROR 17"
-eom     !isset message_size                        log "SYM ERROR 18"
-eom     !isset queue_id                            log "SYM ERROR 19"
+envrcpt !isset envrcpt_addr                        log "SYM ERROR envrcpt_addr"
+envrcpt !isset envrcpt_domain                      log "SYM ERROR envrcpt_domain"
+envrcpt envrcpt_addr == "reject-rcpt@acl.test"     reject reply "550" xcode "5.7.1" message "ACL test RCPT reject"
+envrcpt envrcpt_addr == "greylist@acl.test"        greylist delay 1s attempts 1 deadline 1m visa 1m reply "451" xcode "4.7.1" message "ACL test greylisted"
+envrcpt envrcpt_addr == "tarpit@acl.test"          tarpit 1s
+
+# DATA stage
+data set $seen_data = 1
+data stagename != "data"                           log "STAGE DATA ERROR"
+data !isset recipients                             log "SYM ERROR 11"
+data !isset recipient_list                         log "SYM ERROR 12"
+data !isset queue_id                               log "SYM ERROR data queue_id"
+
+# HEADER stage
+header set $seen_header = 1
+header set $hdr_count = $hdr_count + 1
+header stagename != "header"                       log "STAGE HEADER ERROR"
+header !isset header_name                          log "SYM ERROR 13"
+header !isset header_value                         log "SYM ERROR 14"
+
+# EOH stage
+eoh set $seen_eoh = 1
+eoh stagename != "eoh"                             log "STAGE EOH ERROR"
+eoh !isset headers                                 log "SYM ERROR 15"
+eoh !isset headers_size                            log "SYM ERROR 16"
+eoh $hdr_count < 1                                 log "HEADER COUNT ERROR"
+
+# BODY stage
+body set $seen_body = 1
+body set $body_chunks = $body_chunks + 1
+body stagename != "body"                           log "STAGE BODY ERROR"
+
+# UNKNOWN / ABORT / CLOSE stages
+unknown !isset unknown_command                     log "STAGE UNKNOWN ERROR 1"
+unknown strlen(unknown_command) == 0               log "STAGE UNKNOWN ERROR 2"
+abort stagename != "abort"                         log "STAGE ABORT ERROR"
+close stagename != "close"                         log "STAGE CLOSE ERROR"
+close !isset eom_complete                          log "SYM ERROR close eom_complete"
+
+# EOM stage: symbol & stage sentinel verification
+eom stagename != "eom"                             log "STAGE EOM ERROR"
+eom !isset body_size                               log "SYM ERROR 17"
+eom !isset message_size                            log "SYM ERROR 18"
+eom !isset queue_id                                log "SYM ERROR 19"
+eom eom_complete != 1                              log "SYM ERROR eom_complete"
+eom $seen_init != 1 || $seen_connect != 1 || $seen_helo != 1 || $seen_envfrom != 1 || $seen_envrcpt != 1 || $seen_data != 1 || $seen_header != 1 || $seen_eoh != 1 || $seen_body != 1 log "STAGE PROGRESSION ERROR"
+
+# EOM feature actions (triggered selectively by recipient address)
+eom envrcpt_addr == "discard@acl.test"             discard
+
+eom envrcpt_addr == "tarpit@acl.test" && tarpit_delayed < 1 log "TARPIT DELAY ERROR"
+eom envrcpt_addr == "tarpit@acl.test"              add header "X-ACL-Tarpit" value cast(STRING, tarpit_delayed)
+
+eom envrcpt_addr == "greylist@acl.test" && greylist_delayed < 1 log "GREYLIST DELAY ERROR"
+eom envrcpt_addr == "greylist@acl.test"            add header "X-ACL-Greylist" value cast(STRING, greylist_delayed)
+
+eom envrcpt_addr == "msgmod@acl.test"              insert header "X-ACL-Inserted" value "top" index 0
+eom envrcpt_addr == "msgmod@acl.test"              change header "X-ACL-Edit" value "modified" index 1
+eom envrcpt_addr == "msgmod@acl.test"              delete header "X-ACL-Delete"
+eom envrcpt_addr == "msgmod@acl.test"              change from "rewritten@acl.test"
+eom envrcpt_addr == "msgmod@acl.test"              add rcpt "added@acl.test"
+eom envrcpt_addr == "msgmod@acl.test"              delete rcpt "<msgmod@acl.test>"
+eom envrcpt_addr == "msgmod@acl.test"              change body "ACL test replaced body."
+
+# Email authentication (SPF, DKIM, DMARC, ARC, Authentication-Results)
+eom envrcpt_addr == "auth-check@acl.test"          add header "X-ACL-SPF" value spf
+eom envrcpt_addr == "auth-check@acl.test"          add header "X-ACL-DKIM" value dkim
+eom envrcpt_addr == "auth-check@acl.test"          add header "X-ACL-DMARC" value dmarc
+eom envrcpt_addr == "auth-check@acl.test"          add header "X-ACL-ARC" value arc
+eom envrcpt_addr == "auth-check@acl.test"          add header "X-ACL-AuthRes" value auth_results
+
+# Rspamd content scanner
+eom envrcpt_addr == "rspamd-check@acl.test" && rspamd_action == RSPAMD_REJECT reject reply "550" xcode "5.7.1" message "ACL test Rspamd reject"
+eom envrcpt_addr == "rspamd-check@acl.test"        add header "X-ACL-Rspamd" value rspamd_action + ":" + cast(STRING, rspamd_spam)
+
+# ClamAV fail-closed check (unreachable clamd -> tempfail; virus -> reject; clean -> stamp)
+eom envrcpt_addr == "clamav-check@acl.test" && clamav_clean is null tempfail reply "451" xcode "4.3.0" message "ACL test ClamAV unavailable"
+eom envrcpt_addr == "clamav-check@acl.test" && clamav_clean == 0 reject reply "550" xcode "5.7.1" message "ACL test ClamAV virus: " + clamav_virus
+eom envrcpt_addr == "clamav-check@acl.test" && clamav_clean == 1 add header "X-ACL-ClamAV" value "clean"
+
+# Post-delivery reputation counters
+eom envrcpt_addr == "counter-check@acl.test"       add header "X-ACL-Counter-Relay" value (counter_relay is null ? "0" : cast(STRING, counter_relay))
+eom envrcpt_addr == "counter-check@acl.test"       add header "X-ACL-Counter-Penpal" value (counter_penpal is null ? "0" : cast(STRING, counter_penpal))
+
+# TLS confirmation header
+eom tls_active == 1                                add header "X-ACL-TLS" value tls_version + "/" + protocol
+
+# Final sentinel header proving full ACL evaluation succeeded
+eom                                                add header "X-ACL-Test-Suite" value "pass"
+eom                                                accept
