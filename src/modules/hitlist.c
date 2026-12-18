@@ -247,6 +247,12 @@ hitlist_db_open(hitlist_t *hl, var_t *attrs)
 		hl->hl_dbt.dbt_validate = dbt_common_validate;
 		hl->hl_dbt.dbt_cleanup_interval = hl->hl_cleanup? 0: -1;
 
+		if (hl->hl_table != NULL &&
+		    cf_get(VT_TABLE, "table", hl->hl_name, NULL) == NULL)
+		{
+			hl->hl_dbt.dbt_config_key = hl->hl_table;
+		}
+
 		if (strlen(hl->hl_expire_field))
 		{
 			snprintf(hl->hl_dbt.dbt_expire_field,

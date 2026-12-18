@@ -1182,6 +1182,140 @@ control_socket = "unix:{ctrl_sock}"
             be.close()
 
 
+def test_hitlist_shared_table_cleanup_and_dump(tmpdir, enable_vg):
+    """Verify paired hitlists sharing an aliased SQL table survive janitor cleanup and mopherctl dump."""
+    log("Testing paired hitlists with aliased SQL table (janitor expire + mopherctl dump)...")
+    be = MockBackendMTA(allow_xforward=False)
+    listen_port = get_free_port()
+    conf_path = os.path.join(tmpdir, "hitlist_alias.conf")
+    acl_path = os.path.join(tmpdir, "hitlist_alias.acl")
+    ctrl_sock = os.path.join(tmpdir, "ctrl_hitlist_alias.sock")
+    db_path = os.path.join(tmpdir, "hitlist_alias.sqlite3")
+
+    with open(conf_path, "w") as f:
+        f.write(f"""
+mopherd_user = "root"
+mopherd_group = "root"
+hostname = "proxy.mopher.test"
+acl_path = "{acl_path}"
+listen_socket = "inet:{listen_port}@127.0.0.1"
+backend_socket = "inet:{be.port}@127.0.0.1"
+rdns_lookup = 0
+control_socket = "unix:{ctrl_sock}"
+cleanup_interval = 1
+
+default_database = {{
+    driver = "sqlite3",
+    path = "{db_path}"
+}}
+
+hitlist[rcpt_dkim_seen] = {{
+    keys         = ( "envrcpt_addr", "envfrom_domain" ),
+    table        = "rcpt_dkim",
+    value_field  = "hits",
+    expire_field = "expire",
+    create       = 0,
+    update       = 0,
+    count        = 0,
+    cleanup      = 0
+}}
+hitlist[rcpt_dkim_learn] = {{
+    keys         = ( "envrcpt_addr", "envfrom_domain" ),
+    table        = "rcpt_dkim",
+    value_field  = "hits",
+    expire_field = "expire",
+    create       = 1,
+    update       = 1,
+    count        = 1,
+    timeout      = 2,
+    extend       = 1,
+    cleanup      = 1
+}}
+""")
+
+    with open(acl_path, "w") as f:
+        f.write("""
+eom envfrom_addr == "learn@example.com" set $seen = (rcpt_dkim_seen is null ? 0 : rcpt_dkim_seen)
+eom envfrom_addr == "learn@example.com" set $learned = rcpt_dkim_learn
+eom envfrom_addr == "learn@example.com" add header "X-Alias-Seen" value cast(STRING, $seen)
+eom envfrom_addr == "learn@example.com" add header "X-Alias-Learned" value cast(STRING, $learned)
+eom envfrom_addr == "check@example.com" set $seen = (rcpt_dkim_seen is null ? 0 : rcpt_dkim_seen)
+eom envfrom_addr == "check@example.com" add header "X-Alias-Seen" value cast(STRING, $seen)
+eom accept
+""")
+
+    vg_log = os.path.join(tmpdir, "vg_hitlist_alias.log")
+    cmd = valgrind_prefix(vg_log, enable_vg) + [MOPHERD, "-f", "-c", conf_path]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for_tcp_port(listen_port, proc, timeout=(30.0 if enable_vg else 10.0))
+
+        # 1. First message: unseen -> learn inserts into SQL table "rcpt_dkim"
+        with smtplib.SMTP("127.0.0.1", listen_port, timeout=10) as smtp:
+            smtp.ehlo("alias.test")
+            smtp.sendmail(
+                "learn@example.com",
+                ["bob@example.org"],
+                "Subject: Learn 1\r\n\r\nBody.\r\n",
+            )
+        m1 = be.messages[-1]["data"]
+        assert b"X-Alias-Seen: 0\r\n" in m1, m1
+        assert b"X-Alias-Learned: 1\r\n" in m1, m1
+
+        # 2. Immediate read-only check sees the learned entry (hits == 1)
+        with smtplib.SMTP("127.0.0.1", listen_port, timeout=10) as smtp:
+            smtp.ehlo("alias.test")
+            smtp.sendmail(
+                "check@example.com",
+                ["bob@example.org"],
+                "Subject: Check 1\r\n\r\nBody.\r\n",
+            )
+        m2 = be.messages[-1]["data"]
+        assert b"X-Alias-Seen: 1\r\n" in m2, m2
+
+        # 3. mopherctl dump on both aliased hitlist names exercises sql_db_walk()
+        for tbl in ("rcpt_dkim_learn", "rcpt_dkim_seen"):
+            res = run_cmd([MOPHERCTL, "-c", conf_path, "dump", tbl])
+            assert res.returncode == 0, f"mopherctl dump {tbl} failed: {res.stderr}"
+            assert "bob@example.org" in res.stdout and "example.com" in res.stdout, (
+                f"Expected learned row in dump of {tbl}, got: {res.stdout!r}"
+            )
+
+        # 4. Wait for timeout=2s and janitor cleanup_interval=1s to expire the row.
+        # Previously sql_db_expire queried "rcpt_dkim_learn" instead of "rcpt_dkim" and died.
+        deadline = time.time() + (15.0 if enable_vg else 8.0)
+        expired = False
+        while time.time() < deadline:
+            assert proc.poll() is None, "mopherd crashed during aliased hitlist janitor cleanup!"
+            time.sleep(0.5)
+            with smtplib.SMTP("127.0.0.1", listen_port, timeout=10) as smtp:
+                smtp.ehlo("alias.test")
+                smtp.sendmail(
+                    "check@example.com",
+                    ["bob@example.org"],
+                    "Subject: Check Expire\r\n\r\nBody.\r\n",
+                )
+            if b"X-Alias-Seen: 0\r\n" in be.messages[-1]["data"]:
+                expired = True
+                break
+        assert expired, "Janitor did not expire record from aliased hitlist table rcpt_dkim"
+
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 0, f"mopherd exited {proc.returncode}:\n{out}\n{err}"
+        if enable_vg:
+            check_valgrind_log(vg_log, "hitlist_shared_table_cleanup_and_dump")
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate(timeout=5)
+        be.close()
+
+
 def main():
     global VALGRIND_TOOL
     parser = argparse.ArgumentParser(description="mopher SMTP proxy integration test suite")
@@ -1205,6 +1339,7 @@ def main():
         test_config_and_acl_cli(tmpdir, args.valgrind)
         test_live_proxy(tmpdir, cert_path, key_path, args.valgrind)
         test_backend_tls_and_proxy_proto(tmpdir, cert_path, key_path, args.valgrind)
+        test_hitlist_shared_table_cleanup_and_dump(tmpdir, args.valgrind)
 
     log("ALL INTEGRATION TESTS PASSED!")
 

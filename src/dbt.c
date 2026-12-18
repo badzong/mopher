@@ -640,9 +640,9 @@ dbt_janitor_cleanup(time_t now, dbt_t *dbt)
 	log_debug("dbt_janitor_cleanup: cleaning up \"%s\"", dbt->dbt_name);
 
 	/*
-	 * Check if driver is registered
+	 * Check if database is fully opened and driver is registered
 	 */
-	if (dbt->dbt_driver == NULL)
+	if (!dbt->dbt_open || dbt->dbt_driver == NULL)
 	{
 		log_debug("dbt_janitor_cleanup: database \"%s\" not connected "
 		    "yet", dbt->dbt_name);
@@ -901,18 +901,21 @@ dbt_open_database(dbt_t *dbt)
 	{
 		if(pthread_mutexattr_init(&dbt->dbt_mutexattr))
 		{
+			dbt->dbt_driver = NULL;
 			log_error("dbt_open_database: pthread_mutexattr_init failed");
 			return -1;
 		}
 		if(pthread_mutexattr_settype(&dbt->dbt_mutexattr, PTHREAD_MUTEX_RECURSIVE))
 		{
 			pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
+			dbt->dbt_driver = NULL;
 			log_error("dbt_open_database: pthread_mutexattr_settype failed");
 			return -1;
 		}
 		if(pthread_mutex_init(&dbt->dbt_mutex, &dbt->dbt_mutexattr))
 		{
 			pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
+			dbt->dbt_driver = NULL;
 			log_error("dbt_open_database: pthread_mutex_init failed");
 			return -1;
 		}
@@ -930,6 +933,7 @@ dbt_open_database(dbt_t *dbt)
 			pthread_mutex_destroy(&dbt->dbt_mutex);
 			pthread_mutexattr_destroy(&dbt->dbt_mutexattr);
 		}
+		dbt->dbt_driver = NULL;
 		log_error("dbt_open_database: can't open \"%s\"",
 			dbt->dbt_name);
 		return -1;
@@ -942,7 +946,22 @@ dbt_open_database(dbt_t *dbt)
 			dbt->dbt_scheme);
 	}
 
-	dbt->dbt_open = 1;
+	/*
+	 * Publish dbt_open under dbt_janitor_mutex so the janitor thread
+	 * never observes a half-initialized database.
+	 */
+	if (pthread_mutex_lock(&dbt_janitor_mutex))
+	{
+		log_sys_error("dbt_open_database: pthread_mutex_lock");
+	}
+	else
+	{
+		dbt->dbt_open = 1;
+		if (pthread_mutex_unlock(&dbt_janitor_mutex))
+		{
+			log_sys_error("dbt_open_database: pthread_mutex_unlock");
+		}
+	}
 
 	return 0;
 }
@@ -1112,7 +1131,26 @@ dbt_clear(void)
 dbt_t *
 dbt_lookup(char *name)
 {
-	return sht_lookup(dbt_tables, name);
+	dbt_t *table;
+
+	if (pthread_mutex_lock(&dbt_janitor_mutex))
+	{
+		log_sys_error("dbt_lookup: pthread_mutex_lock");
+		return NULL;
+	}
+
+	table = sht_lookup(dbt_tables, name);
+	if (table != NULL && !table->dbt_open)
+	{
+		table = NULL;
+	}
+
+	if (pthread_mutex_unlock(&dbt_janitor_mutex))
+	{
+		log_sys_error("dbt_lookup: pthread_mutex_unlock");
+	}
+
+	return table;
 }
 
 

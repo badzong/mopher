@@ -885,6 +885,17 @@ sql_db_del(dbt_t *dbt, var_t *record)
 	return 0;
 }
 
+static char *
+sql_tablename(dbt_t *dbt)
+{
+	if (dbt->dbt_scheme != NULL && dbt->dbt_scheme->v_name != NULL)
+	{
+		return dbt->dbt_scheme->v_name;
+	}
+
+	return dbt->dbt_name;
+}
+
 int
 sql_db_walk(dbt_t *dbt, dbt_db_callback_t callback)
 {
@@ -898,8 +909,9 @@ sql_db_walk(dbt_t *dbt, dbt_db_callback_t callback)
 	void *conn = dbt->dbt_handle;
 	sql_t *sql = &dbt->dbt_driver->dd_sql;
 	var_t *scheme = dbt->dbt_scheme;
+	char *tablename = sql_tablename(dbt);
 
-	if (sql_select_all(sql, conn, query, sizeof query, dbt->dbt_name, scheme))
+	if (sql_select_all(sql, conn, query, sizeof query, tablename, scheme))
 	{
 		log_error("sql_db_walk: sql_select_all failed");
 		goto error;
@@ -957,9 +969,10 @@ sql_db_expire(dbt_t *dbt)
 
 	void *conn = dbt->dbt_handle;
 	sql_t *sql = &dbt->dbt_driver->dd_sql;
+	char *tablename = sql_tablename(dbt);
 
 	// Prepare query string
-	if (sql_cleanup(sql, conn, query, sizeof query, dbt->dbt_name, dbt->dbt_expire_field))
+	if (sql_cleanup(sql, conn, query, sizeof query, tablename, dbt->dbt_expire_field))
 	{
 		log_error("sql_db_cleanup: sql_cleanup failed");
 		return -1;
@@ -1013,6 +1026,11 @@ sql_open(sql_t *sql, void *conn, var_t *scheme)
 		if (res)
 		{
 			sql->sql_free_result(res);
+		}
+		if (sql->sql_table_exists(conn, tablename))
+		{
+			log_debug("sql_open: table %s created concurrently", tablename);
+			return;
 		}
 		log_die(EX_SOFTWARE, "sql_open: sql_exec failed");
 	}
