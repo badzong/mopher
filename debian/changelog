@@ -1,3 +1,16 @@
+mopher (0.7.2-1) unstable; urgency=medium
+
+  * Fix SQL table name resolution in sql_db_expire() and sql_db_walk() for
+    hitlists using an aliased `table = "..."` setting, preventing fatal
+    janitor cleanup and mopherctl dump errors.
+  * Guard concurrent CREATE TABLE in sql_open() and synchronize lazy
+    dbt_open_database() / dbt_lookup() with dbt_janitor_mutex.
+  * Fall back hitlist dbt_config_key to the aliased table name when no
+    per-hitlist table[] config block exists.
+  * Add integration regression tests for aliased hitlist cleanup and dump.
+
+ -- Manuel Badzong <manuel@badzong.com>  Fri, 18 Dec 2026 17:15:00 +0100
+
 mopher (0.7.1-1) unstable; urgency=medium
 
   * Fix ACL operator precedence in src/acl_yacc.y: raise `is null` above

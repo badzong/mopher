@@ -1,6 +1,6 @@
 # mopherd.acl(5)
 
-*mopher 0.7.1 — December 17, 2026*
+*mopher 0.7.2 — December 17, 2026*
 
 ## NAME
 

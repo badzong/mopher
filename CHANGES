@@ -1,5 +1,24 @@
 Recent changes to mopher's source.
 
+Version 0.7.2
+18.12.2026
+    Fixed fatal database crash on paired/aliased SQL hitlists:
+        - `sql_db_expire()` and `sql_db_walk()` now resolve the SQL table
+          name from `dbt_scheme->v_name` (falling back to `dbt_name`) so
+          hitlists configured with `table = "<shared_table>"` and
+          `cleanup = 1` (or dumped via `mopherctl dump`) query the shared
+          table instead of failing with `no such table`.
+        - Hardened `sql_open()` against concurrent `CREATE TABLE` races
+          when paired hitlists open the same table on a fresh database.
+        - Synchronized lazy `dbt_open_database()` publication and
+          `dbt_lookup()` with `dbt_janitor_mutex` so the janitor and
+          control socket never observe a half-initialized database.
+        - Fall back `dbt_config_key` to `hl_table` in `hitlist_db_open()`
+          when no explicit `table[<hitlist_name>]` block is configured.
+    Added integration regression tests covering aliased hitlist janitor
+        expiration and `mopherctl dump` under native, Valgrind Memcheck,
+        and Helgrind.
+
 Version 0.7.1
 17.12.2026
     Fixed ACL operator precedence in `src/acl_yacc.y`:
